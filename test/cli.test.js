@@ -155,3 +155,61 @@ test('import rejects content-bearing documents and does not store them', async t
   assert.ok(!result.stderr.includes('PRIVATE'));
   await assert.rejects(stat(join(root, 'data', 'slopify-wrapped', 'imported.json')), { code: 'ENOENT' });
 });
+
+test('tool counts scan all three agents, export with privacy, and deduplicate across imports', async t => {
+  const { root, claudeDir, codexDir, run, flags } = await workspace(t);
+  const time = '2026-03-14T12:00:00Z';
+  const content = [{ type: 'tool_use', id: 'claude-call', name: 'Bash', input: { command: 'PRIVATE_COMMAND' } }];
+  const row = { type: 'assistant', sessionId: 'claude-session', timestamp: time, message: { content } };
+  await writeFile(join(claudeDir, 'tools.jsonl'), [row, row].map(record => JSON.stringify(record)).join('\n'));
+  await writeFile(join(codexDir, 'tools.jsonl'), JSON.stringify({ type: 'response_item', timestamp: time,
+    payload: { type: 'function_call', call_id: 'codex-call', name: 'mcp__acme-private__search', arguments: 'PRIVATE_ARGS' } }));
+  const session = join(root, '.copilot', 'session-state', 'copilot-session');
+  await mkdir(session, { recursive: true });
+  await writeFile(join(session, 'events.jsonl'), JSON.stringify({ type: 'tool.execution_start', timestamp: time,
+    data: { toolCallId: 'copilot-call', toolName: 'grep_search', arguments: { pattern: 'PRIVATE_PATTERN' } } }));
+  const first = run(...flags);
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /3 RECORDED TOOL CALLS/);
+  for (const agent of ['claude-code', 'codex', 'copilot-cli']) assert.ok(first.stdout.includes(agent));
+  const output = run('export', 'tools.json', '--no-tools', ...flags);
+  assert.equal(output.status, 0, output.stderr);
+  const text = await readFile(join(root, 'tools.json'), 'utf8');
+  const data = JSON.parse(text);
+  assert.equal(data.toolEvents.length, 3);
+  for (const forbidden of ['Bash', 'acme-private', 'grep_search', 'PRIVATE', 'arguments', 'command', 'claude-call']) {
+    assert.ok(!text.includes(forbidden), forbidden);
+  }
+  assert.equal(run('import', 'tools.json').status, 0);
+  assert.match(run('import', 'tools.json').stdout, /0 new tool calls/);
+  const after = run(...flags);
+  assert.equal(after.status, 0, after.stderr);
+  assert.match(after.stdout, /3 RECORDED TOOL CALLS/);
+  assert.ok(!after.stdout.includes('acme-private'));
+  assert.ok(!after.stdout.includes('grep_search'));
+});
+
+test('tool/MCP config and flags mask names; legacy imports upgrade without losing usage', async t => {
+  const { root, claudeDir, run, flags } = await workspace(t);
+  const row = claude();
+  row.message.content = [{ type: 'tool_use', id: 'one', name: 'mcp__acme-private__search' },
+    { type: 'tool_use', id: 'two', name: 'Bash' }];
+  await writeFile(join(claudeDir, 'tools.jsonl'), JSON.stringify(row));
+  for (const option of [['--no-mcp'], ['--exclude-mcp', 'acme-*'], ['--exclude-tool', 'mcp__*']]) {
+    const result = run('export', ...option, ...flags);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!result.stdout.includes('acme-private'));
+    assert.equal(JSON.parse(result.stdout).toolEvents.length, 2);
+  }
+  await writeFile(join(root, '.slopifyrc'), JSON.stringify({ tools: false, mcp: false, excludeTools: ['B*'], excludeMcp: ['acme-*'] }));
+  assert.ok(!run(...flags).stdout.includes('Bash'));
+  const exportData = JSON.parse(run('export', ...flags).stdout);
+  await writeFile(join(root, 'legacy.json'), JSON.stringify({ schemaVersion: 1, events: exportData.events }));
+  const imported = run('import', 'legacy.json');
+  assert.equal(imported.status, 0, imported.stderr);
+  const stored = JSON.parse(await readFile(join(root, 'data', 'slopify-wrapped', 'imported.json'), 'utf8'));
+  assert.equal(stored.schemaVersion, 2);
+  assert.equal(stored.events.length, 1);
+  assert.deepEqual(stored.toolEvents, []);
+  assert.match(run(...flags).stdout, /570 TOKENS/);
+});

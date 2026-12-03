@@ -170,3 +170,15 @@ test('bad Copilot database rows are skipped without losing good rows', async t =
   assert.equal(result.events.length, 1);
   assert.equal(result.diagnostics.invalidRecords, 2);
 });
+
+test('Copilot tool events do not suppress SQLite token fallback', async t => {
+  const { writeLog, writeDatabase, run } = await fixture(t);
+  writeDatabase([['session-a']]);
+  await writeLog('session-a', [{ type: 'tool.execution_start', timestamp: '2026-03-14T12:00:00Z',
+    data: { toolCallId: 'one', toolName: 'grep_search', arguments: { pattern: 'PRIVATE_PATTERN' } } }]);
+  const result = await run();
+  assert.equal(result.events.length, 1);
+  assert.equal(result.toolEvents.length, 1);
+  assert.equal(result.diagnostics.copilotDatabaseSessions, 1);
+  assert.equal(summarize(result.events, { toolEvents: result.toolEvents }).toolCalls, 1);
+});

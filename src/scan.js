@@ -5,8 +5,9 @@ import { basename, dirname, join } from 'node:path';
 import { createClaudeParser } from './adapters/claude.js';
 import { createCodexParser } from './adapters/codex.js';
 import { createCopilotParser, canonicalizeCopilot } from './adapters/copilot.js';
+import { createToolParser } from './adapters/tools.js';
 import { readCopilotDatabase } from './copilot-database.js';
-import { mergeEvents } from './core.js';
+import { mergeEvents, mergeToolEvents } from './core.js';
 
 async function* logFiles(directory, diagnostics) {
   let entries;
@@ -26,8 +27,9 @@ async function* logFiles(directory, diagnostics) {
 export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], copilotDbs = [], machineId }) {
   const diagnostics = { files: 0, malformedLines: 0, invalidRecords: 0,
     unreadableFiles: 0, counterResets: 0, forkedSessions: 0,
-    copilotDatabaseErrors: 0, copilotDatabaseSessions: 0 };
+    copilotDatabaseErrors: 0, copilotDatabaseSessions: 0, invalidToolRecords: 0 };
   const events = [];
+  const toolEvents = [];
   const seen = new Set();
   const copilotEvents = [];
   for (const [agent, roots] of [['claude-code', claudeDirs], ['codex', codexDirs], ['copilot-cli', copilotDirs]]) {
@@ -44,6 +46,7 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
         const parse = agent === 'claude-code' ? createClaudeParser(fallback)
           : agent === 'copilot-cli' ? createCopilotParser(basename(dirname(path)))
             : createCodexParser(fallback, diagnostics);
+        const parseTools = createToolParser(agent, agent === 'copilot-cli' ? basename(dirname(path)) : fallback, diagnostics);
         const stream = createReadStream(path, { encoding: 'utf8' });
         const lines = createInterface({ input: stream, crlfDelay: Infinity });
         try {
@@ -56,6 +59,8 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
               const event = parse(record);
               if (event) (agent === 'copilot-cli' ? copilotEvents : events).push({ ...event, machineId });
             } catch { diagnostics.invalidRecords++; }
+            try { toolEvents.push(...parseTools(record).map(event => ({ ...event, machineId }))); }
+            catch { diagnostics.invalidToolRecords++; }
           }
         } catch { diagnostics.unreadableFiles++; }
         finally { lines.close(); stream.destroy(); }
@@ -77,5 +82,5 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
     seenDatabases.add(canonical);
     events.push(...await readCopilotDatabase(canonical, { machineId, diagnostics, excludedSessions }));
   }
-  return { events: mergeEvents(events), diagnostics };
+  return { events: mergeEvents(events), toolEvents: mergeToolEvents(toolEvents), diagnostics };
 }

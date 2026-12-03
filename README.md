@@ -2,7 +2,7 @@
 
 Your AI coding year, wrapped. A local CLI that combines Claude Code, Codex, and GitHub Copilot CLI usage into a terminal recap, with portable stats you can merge across machines.
 
-**Status: first working foundation.** Token summaries and JSON import/export work. API-price estimates, gratitude tax, animated reveals, and share-card images are planned. Nothing has been published to npm yet.
+**Status: first working foundation.** Token summaries, tool-call counts, and deduplicated JSON import/export work. API-price estimates, gratitude tax, animated reveals, and share-card images are planned. Nothing has been published to npm yet.
 
 ## Try it
 
@@ -52,6 +52,20 @@ Copilot uses per-call usage events only; checkpoints, shutdown totals, assistant
 
 The runtime makes **no network calls**, has no telemetry, and never sends logs to a model. JSON lines are read incrementally; conversation content is discarded after each line is examined. Only allowlisted usage fields survive normalization. No project paths, prompt text, response text, tool arguments, or raw source IDs are stored or exported.
 
+## Tool counts
+
+The recap shows recorded tool calls, counts by agent, the top five tool names, and detected MCP calls. Tool counts are independent of tokens: tool-only sessions still appear, and tool records do not add API requests or tokens.
+
+| Agent | Counted records |
+| --- | --- |
+| Claude Code | Assistant `message.content[]` blocks with `type: tool_use` |
+| Codex | `response_item` function/custom calls, local shell, web search, image generation, tool search |
+| Copilot CLI | `tool.execution_start` |
+
+Each recorded attempt counts once, including failed attempts. Results, completion/progress mirrors, and permission requests do not add calls. A retry with a new call ID is another call. Native IDs are hashed; arguments, commands, results, and permission details are never retained. Missing IDs use a conservative fallback that may merge indistinguishable calls.
+
+Counts cover available JSONL history. A zero count means no supported records were found, not proof that no tools ran. Copilot's SQLite index supplies token usage only. See [tool counting details](docs/tool-counts.md) for duplicate handling, MCP recognition, and parser limits.
+
 ## Counting rules
 
 - All four token buckets count: uncached input, cache reads, cache writes, and output.
@@ -71,9 +85,14 @@ These are observed local logs, not a billing ledger. Missing/deleted logs cannot
 ```sh
 slopify --no-models
 slopify export stats.json --exclude-model 'acme-*' --exclude-model 'internal/*'
+slopify --no-tools
+slopify export stats.json --no-mcp --exclude-tool 'internal-*'
+slopify export stats.json --exclude-mcp 'acme-*'
 ```
 
 Hidden names become **a secret model**, with token totals preserved. `*` is the supported wildcard. Settings apply to the terminal, exports, and imported data saved locally. Once an imported record has a hidden name, merging a visible copy does not reveal it again.
+
+`--no-tools` hides all tool names and associated MCP server names; `--no-mcp` hides detected MCP tool/server names. `--exclude-tool` matches full tool names; `--exclude-mcp` matches detected server names. Hidden names become **a secret tool** / **a secret MCP server**, with all call totals preserved. Both exclusion flags support `*` and are repeatable. Redactions also survive import/merge.
 
 Save preferences in `~/.slopifyrc` (JSON), or select another file with `--config`:
 
@@ -81,11 +100,15 @@ Save preferences in `~/.slopifyrc` (JSON), or select another file with `--config
 {
   "models": true,
   "excludeModels": ["acme-*", "internal/*"],
+  "tools": true,
+  "mcp": true,
+  "excludeTools": ["internal-*"],
+  "excludeMcp": ["acme-*"],
   "timezone": "America/New_York"
 }
 ```
 
-This milestone does not collect tool or MCP names at all; their privacy flags will arrive with those stats. Unknown config fields and unsupported import versions are rejected.
+Unknown config fields and unsupported import versions are rejected. New exports use schema version 2 with separate token and tool records. Version 1 token exports remain readable; no tool history is inferred from them.
 
 Imported stats and the random machine identity live in `${XDG_DATA_HOME:-~/.local/share}/slopify-wrapped`. Override with `--data-dir`. New data directories use mode `0700`; stats files use `0600` on systems supporting Unix permissions. Local scans are not persisted automatically. Treat imports as sequential operations; concurrent imports are not yet supported.
 

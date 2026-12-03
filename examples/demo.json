@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "events": [
     {
       "id": "41d527af37e4d44946e26df93fec8338fa9591f74a98236c3ded0773abc264cf",
@@ -98,6 +98,62 @@
         "cacheWrite": 150000,
         "output": 85000
       }
+    }
+  ],
+  "toolEvents": [
+    {
+      "id": "2d32165baf2cda4f80903ecd1a317ea44b9a2b7e8541900f0ba51753fbf5d870",
+      "sessionId": "2e7fe390b80bf2c72a5d5b9dd32acb120a1b1fb8aa1cea9c738ff726e027c4fc",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "codex",
+      "name": "mcp__github__create_issue",
+      "mcpServer": "github",
+      "timestamp": "2026-11-12T12:00:00.000Z"
+    },
+    {
+      "id": "3fac7cb9b850ea504ff3f4f623eb11831a2e06a9e9782acd5cac83169a44eb27",
+      "sessionId": "41d527af37e4d44946e26df93fec8338fa9591f74a98236c3ded0773abc264cf",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "claude-code",
+      "name": "Read",
+      "mcpServer": null,
+      "timestamp": "2026-11-12T12:00:00.000Z"
+    },
+    {
+      "id": "b37be34a250eb9492ddaf24754a734d6d079e512544bde12445b68054684c27d",
+      "sessionId": "2e7fe390b80bf2c72a5d5b9dd32acb120a1b1fb8aa1cea9c738ff726e027c4fc",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "codex",
+      "name": "apply_patch",
+      "mcpServer": null,
+      "timestamp": "2026-11-12T12:00:00.000Z"
+    },
+    {
+      "id": "dcf058adfc710b71f3f57dba89fc91504639d7e7d78141d79da7fd7546233d0c",
+      "sessionId": "f1fd0755000ade469afa3e5b3b1aa95d0b1cf44e0ce8a26edef8e5b066b1afaf",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "copilot-cli",
+      "name": "mcp__github__get_issue",
+      "mcpServer": "github",
+      "timestamp": "2026-11-12T12:00:00.000Z"
+    },
+    {
+      "id": "ead56891dbb18f172cde5506b622c236aaf87e4c034cb5be1b712780754954e8",
+      "sessionId": "41d527af37e4d44946e26df93fec8338fa9591f74a98236c3ded0773abc264cf",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "claude-code",
+      "name": "Bash",
+      "mcpServer": null,
+      "timestamp": "2026-11-12T12:00:00.000Z"
+    },
+    {
+      "id": "f8dafa42a909e0e6e6094da09a53f2dd5c35f1974b51a85665d7f84737fd6776",
+      "sessionId": "f1fd0755000ade469afa3e5b3b1aa95d0b1cf44e0ce8a26edef8e5b066b1afaf",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "copilot-cli",
+      "name": "grep_search",
+      "mcpServer": null,
+      "timestamp": "2026-11-12T12:00:00.000Z"
     }
   ]
 }

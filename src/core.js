@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 
 export const TOKEN_KEYS = ['input', 'cacheRead', 'cacheWrite', 'output'];
 export const SECRET_MODEL = 'a secret model';
+export const SECRET_TOOL = 'a secret tool';
+export const SECRET_MCP = 'a secret MCP server';
 export const hash = (...values) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 export const zero = () => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
 
@@ -60,6 +62,32 @@ export function makeEvent({ agent, session, identity, model, time, tokens }) {
   };
 }
 
+export function toolName(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/@ -]{0,254}$/.test(value) ? value : 'unknown';
+}
+
+export function makeToolEvent({ agent, session, identity, name, time, mcpServer = null }) {
+  const inferred = typeof name === 'string' ? name.match(/(?:^|\.)mcp__(.+?)__/)?.[1] : undefined;
+  return { id: hash(agent, 'tool-call', identity), sessionId: hash(agent, session), agent,
+    name: toolName(name), mcpServer: mcpServer || inferred ? toolName(mcpServer || inferred) : null,
+    timestamp: timestamp(time) };
+}
+
+export function mergeToolEvents(...collections) {
+  const unique = new Map();
+  for (const event of collections.flat()) {
+    const previous = unique.get(event.id);
+    if (!previous) { unique.set(event.id, event); continue; }
+    const secretServer = previous.mcpServer === SECRET_MCP || event.mcpServer === SECRET_MCP;
+    const secretTool = previous.name === SECRET_TOOL || event.name === SECRET_TOOL || secretServer;
+    unique.set(event.id, { ...previous,
+      name: secretTool ? SECRET_TOOL : previous.name === 'unknown' ? event.name : previous.name,
+      mcpServer: secretServer ? SECRET_MCP : previous.mcpServer ?? event.mcpServer,
+    });
+  }
+  return [...unique.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp) || a.id.localeCompare(b.id));
+}
+
 export function mergeEvents(...collections) {
   const unique = new Map();
   for (const event of collections.flat()) {
@@ -89,6 +117,14 @@ export function applyPrivacy(events, { models = true, excludeModels = [] } = {})
   }));
 }
 
+export function applyToolPrivacy(events, { tools = true, mcp = true, excludeTools = [], excludeMcp = [] } = {}) {
+  return events.map(event => {
+    const hidden = !tools || excludeTools.some(pattern => matchesGlob(event.name, pattern))
+      || (event.mcpServer !== null && (!mcp || excludeMcp.some(pattern => matchesGlob(event.mcpServer, pattern))));
+    return hidden ? { ...event, name: SECRET_TOOL, mcpServer: event.mcpServer === null ? null : SECRET_MCP } : { ...event };
+  });
+}
+
 const dateFormatters = new Map();
 
 export function dateParts(time, timezone) {
@@ -101,7 +137,7 @@ export function dateParts(time, timezone) {
     weekend: ['Sat', 'Sun'].includes(values.weekday) };
 }
 
-export function summarize(events, { year, timezone = 'UTC' } = {}) {
+export function summarize(events, { year, timezone = 'UTC', toolEvents = [] } = {}) {
   const agents = new Map();
   const models = new Map();
   const days = new Map();
@@ -121,9 +157,24 @@ export function summarize(events, { year, timezone = 'UTC' } = {}) {
     days.set(date.date, count((days.get(date.date) ?? 0) + size));
     if (date.weekend) weekendTokens = count(weekendTokens + size);
   }
+  const tools = new Map();
+  const toolAgents = new Map();
+  let toolCalls = 0;
+  let mcpCalls = 0;
+  for (const event of mergeToolEvents(toolEvents)) {
+    if (year !== undefined && dateParts(event.timestamp, timezone).year !== year) continue;
+    toolCalls = count(toolCalls + 1);
+    if (event.mcpServer !== null) mcpCalls = count(mcpCalls + 1);
+    sessions.add(event.sessionId);
+    tools.set(event.name, count((tools.get(event.name) ?? 0) + 1));
+    toolAgents.set(event.agent, count((toolAgents.get(event.agent) ?? 0) + 1));
+  }
   const rank = map => [...map].map(([name, tokens]) => ({ name, tokens }))
     .sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
+  const rankCalls = map => [...map].map(([name, calls]) => ({ name, calls }))
+    .sort((a, b) => b.calls - a.calls || a.name.localeCompare(b.name));
   return { year, timezone, tokens, totalTokens: total(tokens), sessions: sessions.size, events: eventCount,
     agents: rank(agents), models: rank(models), busiestDay: rank(days)[0] ?? null,
-    weekendTokens, weekdayTokens: total(tokens) - weekendTokens };
+    weekendTokens, weekdayTokens: total(tokens) - weekendTokens,
+    toolCalls, mcpCalls, tools: rankCalls(tools), toolsByAgent: rankCalls(toolAgents) };
 }
