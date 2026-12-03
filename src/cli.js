@@ -4,10 +4,14 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { applyPrivacy, applyToolPrivacy, dateParts, mergeEvents, mergeToolEvents, summarize } from './core.js';
+import { dateParts } from './core.js';
+import { buildRecap, combine, selectYear } from './recap.js';
+import { mcpSecret, resetImports, withCollectionLock } from './collection.js';
+import { identifyLocalServers } from './mcp-servers.js';
+import { CARD_KINDS, renderShareCard } from './share-card.js';
 import { scan } from './scan.js';
 import { encodeExport, machineIdentity, readCollection, writePrivate } from './storage.js';
-import { render } from './terminal.js';
+import { reveal } from './terminal.js';
 
 const HELP = `Slopify Wrapped — your AI coding year, in numbers
 
@@ -15,6 +19,7 @@ Usage:
   slopify [generate]           Scan local logs and print your Wrapped
   slopify export [file]        Export stats to a new file, or JSON to stdout
   slopify import <file>        Merge a stats export into this machine's collection
+  slopify reset --yes          Delete imported stats on this machine
   slopify demo                 Show a Wrapped using synthetic example data
 
 Options:
@@ -24,6 +29,12 @@ Options:
   --codex-dir <path>           Codex sessions directory (repeatable)
   --copilot-dir <path>         Copilot CLI session-state directory (repeatable)
   --copilot-db <path>          Copilot CLI SQLite index (repeatable)
+  --vscode-dir <path>          VS Code workspaceStorage directory (repeatable)
+  --gemini-dir <path>          Gemini CLI tmp directory (repeatable)
+  --opencode-dir <path>        OpenCode data directory (repeatable)
+  --share <file.svg>           Save an offline share card to a new SVG file
+  --card <kind>                ${CARD_KINDS.join(', ')}
+  --no-animation              Print the recap immediately
   --data-dir <path>            Local machine identity and imported stats
   --config <path>              JSON settings (default: ~/.slopifyrc)
   --no-models                 Replace model names with "a secret model"
@@ -36,7 +47,7 @@ Options:
   --version                  Show the development version
 
 No network calls. Exports contain allowlisted usage fields, never conversations.
-Pricing, gratitude tax, and share-card images are not implemented yet.
+Dollar figures estimate equivalent API usage using the bundled price table.
 `;
 
 async function settings(path, explicit) {
@@ -61,14 +72,18 @@ async function settings(path, explicit) {
 }
 
 function warnings(diagnostics) {
-  const { malformedLines, invalidRecords, unreadableFiles, counterResets, forkedSessions } = diagnostics;
+  const { malformedLines, invalidRecords, unreadableFiles, counterResets, unresolvedForks } = diagnostics;
   if (malformedLines || invalidRecords || unreadableFiles) {
     console.error(`Skipped ${malformedLines} malformed lines, ${invalidRecords} invalid usage records, and ${unreadableFiles} unreadable files.`);
   }
   if (counterResets) console.error(`${counterResets} Codex counter resets found; totals after resets may be incomplete.`);
-  if (forkedSessions) console.error('Forked Codex sessions found: copied legacy usage may be counted more than once.');
+  if (unresolvedForks) console.error(`Missing history for ${unresolvedForks} Codex forks; usage may be incomplete.`);
   if (diagnostics.copilotDatabaseErrors) console.error(`Could not read ${diagnostics.copilotDatabaseErrors} Copilot usage indexes; use Node 22.13+ and the CLI session-store.db with an assistant_usage_events table.`);
   if (diagnostics.copilotDatabaseSessions) console.error(`Used Copilot SQLite usage for ${diagnostics.copilotDatabaseSessions} sessions without usable CLI usage events.`);
+  for (const [field, label] of Object.entries({ unsupportedCompressedFiles: 'unsupported compressed files', unsupportedLogFiles: 'unsupported files',
+    oversizedLines: 'oversized log lines', invalidActivityRecords: 'invalid activity records' })) {
+    if (diagnostics[field]) console.error(`Skipped ${diagnostics[field]} ${label}.`);
+  }
   if (diagnostics.invalidToolRecords) console.error(`Skipped ${diagnostics.invalidToolRecords} invalid tool-call records.`);
 }
 
@@ -78,18 +93,25 @@ async function main() {
     year: { type: 'string' }, timezone: { type: 'string' }, config: { type: 'string' },
     'claude-dir': { type: 'string', multiple: true }, 'codex-dir': { type: 'string', multiple: true },
     'copilot-dir': { type: 'string', multiple: true }, 'copilot-db': { type: 'string', multiple: true },
+    'vscode-dir': { type: 'string', multiple: true }, 'gemini-dir': { type: 'string', multiple: true },
+    'opencode-dir': { type: 'string', multiple: true }, 'no-animation': { type: 'boolean' },
+    share: { type: 'string' }, card: { type: 'string' }, yes: { type: 'boolean' },
     'data-dir': { type: 'string' }, 'no-models': { type: 'boolean' },
     'exclude-model': { type: 'string', multiple: true },
     'no-tools': { type: 'boolean' }, 'no-mcp': { type: 'boolean' },
     'exclude-tool': { type: 'string', multiple: true }, 'exclude-mcp': { type: 'string', multiple: true },
   } });
   if (values.help) { process.stdout.write(HELP); return; }
-  if (values.version) { console.log('0.1.0-dev.0'); return; }
+  if (values.version) { console.log(JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version); return; }
   const [command = 'generate', file, ...extra] = positionals;
-  if (!['generate', 'demo', 'export', 'import'].includes(command)
+  if (!['generate', 'demo', 'export', 'import', 'reset'].includes(command)
     || extra.length || (file && !['export', 'import'].includes(command))
     || (command === 'import' && !file)) throw new Error('Invalid command. Run slopify --help for usage.');
 
+  if ((values.share || values.card) && !['generate', 'demo'].includes(command)) throw new Error('Share cards require generate or demo.');
+  if (values.card && !values.share) throw new Error('Use --share <file.svg> with --card.');
+  if (values.share && !values.share.toLowerCase().endsWith('.svg')) throw new Error('Choose a .svg filename for the share card.');
+  if (values.card && !CARD_KINDS.includes(values.card)) throw new Error('Unknown share-card kind.');
   const home = homedir();
   const config = await settings(values.config ?? join(home, '.slopifyrc'), Boolean(values.config));
   const privacy = { models: values['no-models'] ? false : config.models ?? true,
@@ -105,25 +127,37 @@ async function main() {
   if ((values.year !== undefined && !/^\d{4}$/.test(values.year))
     || !Number.isInteger(year) || year < 2000 || year > 9999) throw new Error('Invalid year: use four digits, 2000–9999.');
 
+  async function show(collection, recapYear) {
+    const summary = buildRecap(collection, { year: recapYear, timezone, privacy });
+    if (values.share) {
+      await writePrivate(resolve(values.share), renderShareCard(summary, values.card ?? 'summary'), { overwrite: false });
+      console.log('Saved your share card.');
+    }
+    await reveal(summary, { animate: !values['no-animation'] });
+  }
+
   if (command === 'demo') {
     const example = join(dirname(fileURLToPath(import.meta.url)), '../examples/demo.json');
-    const collection = await readCollection(example);
-    const events = applyPrivacy(collection.events, privacy);
-    const toolEvents = applyToolPrivacy(collection.toolEvents, privacy);
     console.log('  DEMO · Synthetic data, not your usage.');
-    process.stdout.write(render(summarize(events, { year: values.year ? year : 2026, timezone, toolEvents })));
+    await show(await readCollection(example), values.year ? year : 2026);
     return;
   }
 
   const dataDir = resolve(values['data-dir'] ?? join(process.env.XDG_DATA_HOME ?? join(home, '.local', 'share'), 'slopify-wrapped'));
   const importedPath = join(dataDir, 'imported.json');
+  if (command === 'reset') {
+    if (!values.yes) throw new Error('To delete imported stats from this data directory, run slopify reset --yes.');
+    console.log(await resetImports(dataDir) ? 'Removed imported stats.' : 'No imported stats to remove.');
+    return;
+  }
   if (command === 'import') {
     const incoming = await readCollection(resolve(file));
-    const existing = await readCollection(importedPath, { optional: true });
-    const merged = mergeEvents(existing.events, incoming.events);
-    const toolEvents = mergeToolEvents(existing.toolEvents, incoming.toolEvents);
-    await writePrivate(importedPath, encodeExport(merged, privacy, toolEvents));
-    console.log(`Imported ${merged.length - existing.events.length} new usage records and ${toolEvents.length - existing.toolEvents.length} new tool calls; ${merged.length} usage records and ${toolEvents.length} tool calls stored. Reimports do not add duplicates.`);
+    await withCollectionLock(dataDir, async () => {
+      const existing = await readCollection(importedPath, { optional: true });
+      const merged = combine(existing, incoming);
+      await writePrivate(importedPath, encodeExport(merged.events, privacy, merged.toolEvents, merged.activityEvents));
+      console.log(`Imported ${merged.events.length - existing.events.length} new usage records, ${merged.toolEvents.length - existing.toolEvents.length} new tool calls and ${merged.activityEvents.length - existing.activityEvents.length} new activity records.`);
+    });
     return;
   }
 
@@ -135,20 +169,21 @@ async function main() {
   const codexDirs = values['codex-dir'] ?? [join(codexHome, 'sessions'), join(codexHome, 'archived_sessions')];
   const copilotDirs = values['copilot-dir'] ?? [join(home, '.copilot', 'session-state')];
   const copilotDbs = values['copilot-db'] ?? [join(home, '.copilot', 'session-store.db')];
-  const local = await scan({ claudeDirs, codexDirs, copilotDirs, copilotDbs, machineId: await machineIdentity(dataDir) });
+  const local = await scan({ claudeDirs, codexDirs, copilotDirs, copilotDbs, machineId: await machineIdentity(dataDir),
+    extraAgents: { vscodeDirs: values['vscode-dir'], geminiDirs: values['gemini-dir'], opencodeDirs: values['opencode-dir'] } });
   warnings(local.diagnostics);
-  const imported = await readCollection(importedPath, { optional: true });
-  const events = applyPrivacy(mergeEvents(local.events, imported.events), privacy)
-    .filter(event => dateParts(event.timestamp, timezone).year === year);
-  const toolEvents = applyToolPrivacy(mergeToolEvents(local.toolEvents, imported.toolEvents), privacy)
-    .filter(event => dateParts(event.timestamp, timezone).year === year);
+  if (local.toolEvents.some(event => event.mcpServer)) {
+    local.toolEvents = identifyLocalServers(local.toolEvents, await mcpSecret(dataDir));
+  }
+  const collection = combine(local, await readCollection(importedPath, { optional: true }));
   if (command === 'export') {
-    const content = encodeExport(events, privacy, toolEvents);
+    const { events, toolEvents, activityEvents } = selectYear(collection, year, timezone);
+    const content = encodeExport(events, privacy, toolEvents, activityEvents);
     if (file) {
       await writePrivate(resolve(file), content, { overwrite: false });
-      console.log(`Exported ${events.length} usage records and ${toolEvents.length} tool calls. Privacy settings applied.`);
+      console.log(`Exported ${events.length} usage records, ${toolEvents.length} tool calls and ${activityEvents.length} activity records.`);
     } else process.stdout.write(content);
-  } else process.stdout.write(render(summarize(events, { year, timezone, toolEvents })));
+  } else await show(collection, year);
 }
 
 main().catch(error => {

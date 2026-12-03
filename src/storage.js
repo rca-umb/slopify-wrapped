@@ -1,13 +1,28 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile, unlink } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
-import { hash, modelName, toolName, TOKEN_KEYS, count, total, timestamp, mergeEvents, applyPrivacy,
+import { readFile } from 'node:fs/promises';
+import { PERMISSION_MODES, mergeActivityEvents } from './activity.js';
+import { estimateUsd } from './pricing.js';
+export { machineIdentity, writePrivate } from './collection.js';
+import { modelName, toolName, SECRET_MODEL, TOKEN_KEYS, count, total, timestamp, mergeEvents, applyPrivacy,
   mergeToolEvents, applyToolPrivacy } from './core.js';
 
 const ID = /^[a-f0-9]{64}$/;
 const EVENT_KEYS = ['id', 'sessionId', 'agent', 'model', 'timestamp', 'tokens', 'machineId'];
 const TOOL_KEYS = ['id', 'sessionId', 'agent', 'name', 'mcpServer', 'timestamp', 'machineId'];
-const AGENTS = ['claude-code', 'codex', 'copilot-cli'];
+const AGENTS = ['claude-code', 'codex', 'copilot-cli', 'gemini-cli', 'vscode-copilot', 'opencode'];
+const USAGE_DETAILS = ['serviceTier', 'cacheWrite1h', 'cacheWrite12h', 'gratitudeId', 'apiUsd'];
+const ACTIVITY_KEYS = ['id', 'sessionId', 'agent', 'kind', 'mode', 'timestamp', 'machineId'];
+const SERVICE_TIERS = ['standard', 'priority', 'flex', 'batch', 'fast', 'ultrafast', 'unknown'];
+const emptyCollection = () => ({ events: [], toolEvents: [], activityEvents: [] });
+
+function usageDetails(event, tokens) {
+  const details = {};
+  if (event.serviceTier !== undefined && !SERVICE_TIERS.includes(event.serviceTier)) throw new Error('Unknown service tier.');
+  if (event.gratitudeId !== undefined && !(typeof event.gratitudeId === 'string' && ID.test(event.gratitudeId))) throw new Error('Invalid gratitude ID.');
+  if (count(event.cacheWrite1h) + count(event.cacheWrite12h) > tokens.cacheWrite) throw new Error('Invalid cache duration breakdown.');
+  if (event.apiUsd !== undefined && event.apiUsd !== null && (!Number.isFinite(event.apiUsd) || event.apiUsd < 0 || event.apiUsd > Number.MAX_SAFE_INTEGER)) throw new Error('Invalid price estimate.');
+  for (const key of USAGE_DETAILS) if (event[key] !== undefined) details[key] = event[key];
+  return details;
+}
 
 function keys(value, allowed) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)
@@ -19,13 +34,24 @@ function identifiers(event) {
     && AGENTS.includes(event.agent);
 }
 
+// A redacted snapshot can overlap a more recent local copy. Price the visible
+// copy while its label is available, then let the redaction win the merge.
+export function mergePrivateUsage(...groups) {
+  const rows = groups.flat();
+  const hidden = new Set(rows.filter(row => row.model === SECRET_MODEL).map(row => row.id));
+  return mergeEvents(rows.map(row => hidden.has(row.id) && row.model !== SECRET_MODEL
+    ? { ...row, apiUsd: estimateUsd(row) } : row));
+}
+
 export function decodeCollection(value) {
-  keys(value, ['schemaVersion', 'events', 'toolEvents']);
-  if (![1, 2].includes(value.schemaVersion) || !Array.isArray(value.events)) throw new Error('Unsupported export format.');
+  keys(value, ['schemaVersion', 'events', 'toolEvents', 'activityEvents']);
+  if (![1, 2, 3].includes(value.schemaVersion) || !Array.isArray(value.events)) throw new Error('Unsupported export format.');
   if (value.schemaVersion === 1) keys(value, ['schemaVersion', 'events']);
-  if (value.schemaVersion === 2 && !Array.isArray(value.toolEvents)) throw new Error('Missing tool records.');
+  if (value.schemaVersion === 2) keys(value, ['schemaVersion', 'events', 'toolEvents']);
+  if (value.schemaVersion === 3 && !Array.isArray(value.activityEvents)) throw new Error('Missing activity records.');
+  if (value.schemaVersion >= 2 && !Array.isArray(value.toolEvents)) throw new Error('Missing tool records.');
   const events = value.events.map(event => {
-    keys(event, EVENT_KEYS);
+    keys(event, value.schemaVersion >= 3 ? [...EVENT_KEYS, ...USAGE_DETAILS] : EVENT_KEYS);
     if (!identifiers(event)
       || typeof event.model !== 'string' || event.model !== modelName(event.model)) {
       throw new Error('Invalid export record.');
@@ -36,69 +62,60 @@ export function decodeCollection(value) {
     total(tokens);
     // Reconstruct the allowlist so extra content can never enter stored stats.
     return { id: event.id, sessionId: event.sessionId, machineId: event.machineId,
-      agent: event.agent, model: event.model, timestamp: timestamp(event.timestamp), tokens };
+      agent: event.agent, model: event.model, timestamp: timestamp(event.timestamp), tokens, ...usageDetails(event, tokens) };
   });
   const toolEvents = (value.toolEvents ?? []).map(event => {
-    keys(event, TOOL_KEYS);
+    keys(event, value.schemaVersion >= 3 ? [...TOOL_KEYS, 'serverKey'] : TOOL_KEYS);
+    if (event.serverKey !== undefined && !(typeof event.serverKey === 'string' && ID.test(event.serverKey) && event.mcpServer !== null)) {
+      throw new Error('Invalid private server identifier.');
+    }
     if (!identifiers(event) || typeof event.name !== 'string' || event.name !== toolName(event.name)
       || !(event.mcpServer === null || (typeof event.mcpServer === 'string' && event.mcpServer === toolName(event.mcpServer)))) {
       throw new Error('Invalid tool record.');
     }
     return { id: event.id, sessionId: event.sessionId, machineId: event.machineId,
-      agent: event.agent, name: event.name, mcpServer: event.mcpServer, timestamp: timestamp(event.timestamp) };
+      agent: event.agent, name: event.name, mcpServer: event.mcpServer, timestamp: timestamp(event.timestamp),
+      ...(event.serverKey ? { serverKey: event.serverKey } : {}) };
   });
-  return { events: mergeEvents(events), toolEvents: mergeToolEvents(toolEvents) };
+  const activityEvents = (value.activityEvents ?? []).map(event => {
+    keys(event, ACTIVITY_KEYS);
+    const validMode = event.kind === 'permission' && PERMISSION_MODES.includes(event.mode);
+    const gratitude = event.kind === 'gratitude' && event.mode === null;
+    if (!identifiers(event) || (!validMode && !gratitude)) throw new Error('Invalid activity record.');
+    return { id: event.id, sessionId: event.sessionId, machineId: event.machineId,
+      agent: event.agent, kind: event.kind, mode: event.mode, timestamp: timestamp(event.timestamp) };
+  });
+  return { events: mergePrivateUsage(events), toolEvents: mergeToolEvents(toolEvents), activityEvents: mergeActivityEvents(activityEvents) };
 }
 
 export function decodeExport(value) {
   return decodeCollection(value).events;
 }
 
-export function encodeExport(events, privacy, toolEvents = []) {
-  const safe = decodeCollection({ schemaVersion: 2,
-    events: applyPrivacy(mergeEvents(events), privacy), toolEvents: applyToolPrivacy(mergeToolEvents(toolEvents), privacy) });
-  return `${JSON.stringify({ schemaVersion: 2, ...safe }, null, 2)}\n`;
+// Preserve the numeric estimate when the model label is removed. Never write a
+// replacement price for a source whose model or service tier is unknown.
+export function privateUsage(events, privacy) {
+  return applyPrivacy(events, privacy).map((event, index) => event.model === events[index].model
+    ? event : { ...event, apiUsd: estimateUsd(events[index]) });
+}
+
+export function encodeExport(events, privacy, toolEvents = [], activityEvents = []) {
+  const safe = decodeCollection({ schemaVersion: 3, events: privateUsage(mergePrivateUsage(events), privacy),
+    toolEvents: applyToolPrivacy(mergeToolEvents(toolEvents), privacy), activityEvents });
+  return `${JSON.stringify({ schemaVersion: 3, ...safe }, null, 2)}\n`;
 }
 
 export async function readCollection(path, { optional = false } = {}) {
   let content;
   try { content = await readFile(path, 'utf8'); }
   catch (error) {
-    if (optional && error.code === 'ENOENT') return { events: [], toolEvents: [] };
+    if (optional && error.code === 'ENOENT') return emptyCollection();
     throw new Error('Unable to read stats file.');
   }
   try { return decodeCollection(JSON.parse(content)); }
-  catch { throw new Error('Invalid stats file: expected a version 1 or 2 Slopify export with allowlisted stats only.'); }
+  catch { throw new Error('Invalid stats file: expected a version 1, 2, or 3 Slopify export with allowlisted stats only.'); }
 }
 
 export async function readExport(path, options) {
   return (await readCollection(path, options)).events;
-}
-
-export async function writePrivate(path, content, { overwrite = true } = {}) {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  if (!overwrite) {
-    try { await writeFile(path, content, { mode: 0o600, flag: 'wx' }); return; }
-    catch (error) {
-      if (error.code === 'EEXIST') throw new Error('Output file already exists. Choose a new filename.');
-      throw new Error('Unable to write output file.');
-    }
-  }
-  const temporary = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, content, { mode: 0o600, flag: 'wx' });
-    await rename(temporary, path);
-  } catch { throw new Error('Unable to save stats.'); }
-  finally { await unlink(temporary).catch(() => {}); }
-}
-
-export async function machineIdentity(dataDir) {
-  const path = join(dataDir, 'machine-id');
-  await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const id = hash(randomUUID());
-  try { await writeFile(path, `${id}\n`, { flag: 'wx', mode: 0o600 }); }
-  catch (error) { if (error.code !== 'EEXIST') throw new Error('Unable to save machine identity.'); }
-  const existing = (await readFile(path, 'utf8')).trim();
-  if (!ID.test(existing)) throw new Error('Invalid machine identity file.');
-  return existing;
 }

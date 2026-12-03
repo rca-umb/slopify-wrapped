@@ -19,7 +19,7 @@ async function workspace(t) {
   await mkdir(codexDir);
   const run = (...args) => {
     const result = spawnSync(process.execPath, [cli, ...args], {
-      encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, XDG_DATA_HOME: join(root, 'data') },
+      encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, APPDATA: root, XDG_CONFIG_HOME: root, XDG_DATA_HOME: join(root, 'data') },
       cwd: root,
     });
     if (result.error) throw result.error;
@@ -208,7 +208,7 @@ test('tool/MCP config and flags mask names; legacy imports upgrade without losin
   const imported = run('import', 'legacy.json');
   assert.equal(imported.status, 0, imported.stderr);
   const stored = JSON.parse(await readFile(join(root, 'data', 'slopify-wrapped', 'imported.json'), 'utf8'));
-  assert.equal(stored.schemaVersion, 2);
+  assert.equal(stored.schemaVersion, 3);
   assert.equal(stored.events.length, 1);
   assert.deepEqual(stored.toolEvents, []);
   assert.match(run(...flags).stdout, /570 TOKENS/);

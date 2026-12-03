@@ -39,10 +39,15 @@ export function codexTokens(usage) {
   return { input: input - cacheRead - cacheWrite, cacheRead, cacheWrite, output: count(usage.output_tokens) };
 }
 
+function publicName(value, maxLength) {
+  if (typeof value !== 'string' || value.length > maxLength || !/^[a-zA-Z0-9][a-zA-Z0-9._:/@ -]*$/.test(value)) return 'unknown';
+  // Provider/model labels may contain a slash. Endpoints and absolute file paths can identify the user.
+  if (value.includes('://') || /(?:^|__|[ .])[A-Za-z]:\//.test(value) || /(?:__| )\//.test(value)) return 'unknown';
+  return value;
+}
+
 export function modelName(value) {
-  // Strip terminal control characters and reject structured/private payloads.
-  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/@ -]{0,119}$/.test(value)
-    ? value : 'unknown';
+  return publicName(value, 120);
 }
 
 export function timestamp(value) {
@@ -63,7 +68,7 @@ export function makeEvent({ agent, session, identity, model, time, tokens }) {
 }
 
 export function toolName(value) {
-  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/@ -]{0,254}$/.test(value) ? value : 'unknown';
+  return publicName(value, 255);
 }
 
 export function makeToolEvent({ agent, session, identity, name, time, mcpServer = null }) {
@@ -80,7 +85,8 @@ export function mergeToolEvents(...collections) {
     if (!previous) { unique.set(event.id, event); continue; }
     const secretServer = previous.mcpServer === SECRET_MCP || event.mcpServer === SECRET_MCP;
     const secretTool = previous.name === SECRET_TOOL || event.name === SECRET_TOOL || secretServer;
-    unique.set(event.id, { ...previous,
+    const serverKey = previous.serverKey ?? (previous.machineId === event.machineId ? event.serverKey : undefined);
+    unique.set(event.id, { ...previous, ...(serverKey ? { serverKey } : {}),
       name: secretTool ? SECRET_TOOL : previous.name === 'unknown' ? event.name : previous.name,
       mcpServer: secretServer ? SECRET_MCP : previous.mcpServer ?? event.mcpServer,
     });
@@ -95,8 +101,23 @@ export function mergeEvents(...collections) {
     if (!previous) { unique.set(event.id, event); continue; }
     // Repeated assistant blocks may contain a later, more complete usage snapshot.
     const tokens = Object.fromEntries(TOKEN_KEYS.map(key => [key, Math.max(previous.tokens[key], event.tokens[key])]));
+    const complete = [previous, event].filter(row => TOKEN_KEYS.every(key => row.tokens[key] === tokens[key]));
+    const preferred = complete[0] ?? previous;
+    const details = {};
+    for (const key of ['serviceTier', 'gratitudeId']) {
+      const value = preferred[key] ?? previous[key] ?? event[key];
+      if (value !== undefined) details[key] = value;
+    }
+    const duration = [preferred, previous, event].find(row => row.cacheWrite1h !== undefined || row.cacheWrite12h !== undefined);
+    if (duration?.cacheWrite1h !== undefined) details.cacheWrite1h = duration.cacheWrite1h;
+    if (duration?.cacheWrite12h !== undefined) details.cacheWrite12h = duration.cacheWrite12h;
+    // A portable dollar amount applies only to the exact token snapshot it priced.
+    if (previous.apiUsd !== undefined || event.apiUsd !== undefined) {
+      details.apiUsd = complete.find(row => Number.isFinite(row.apiUsd))?.apiUsd ?? null;
+    }
+    const { cacheWrite1h, cacheWrite12h, ...base } = previous;
     unique.set(event.id, {
-      ...previous,
+      ...base, ...details,
       tokens,
       model: previous.model === SECRET_MODEL || event.model === SECRET_MODEL ? SECRET_MODEL
         : previous.model === 'unknown' ? event.model : previous.model,
@@ -127,26 +148,30 @@ export function applyToolPrivacy(events, { tools = true, mcp = true, excludeTool
 
 const dateFormatters = new Map();
 
-export function dateParts(time, timezone) {
+export function dateParts(time, timezone, includeClock = false) {
   if (!dateFormatters.has(timezone)) dateFormatters.set(timezone, new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short',
+    timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', hourCycle: 'h23',
   }));
   const parts = dateFormatters.get(timezone).formatToParts(new Date(time));
   const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
   return { year: Number(values.year), date: `${values.year}-${values.month}-${values.day}`,
-    weekend: ['Sat', 'Sun'].includes(values.weekday) };
+    weekend: ['Sat', 'Sun'].includes(values.weekday),
+    ...(includeClock ? { weekday: values.weekday, hour: Number(values.hour) } : {}) };
 }
 
 export function summarize(events, { year, timezone = 'UTC', toolEvents = [] } = {}) {
   const agents = new Map();
   const models = new Map();
   const days = new Map();
+  const weekdays = new Map();
+  const weekendModels = new Map();
+  const lateDates = new Set();
   const sessions = new Set();
   let tokens = zero();
   let weekendTokens = 0;
   let eventCount = 0;
   for (const event of mergeEvents(events)) {
-    const date = dateParts(event.timestamp, timezone);
+    const date = dateParts(event.timestamp, timezone, true);
     if (year !== undefined && date.year !== year) continue;
     const size = total(event.tokens);
     tokens = add(tokens, event.tokens);
@@ -155,7 +180,12 @@ export function summarize(events, { year, timezone = 'UTC', toolEvents = [] } = 
     agents.set(event.agent, count((agents.get(event.agent) ?? 0) + size));
     models.set(event.model, count((models.get(event.model) ?? 0) + size));
     days.set(date.date, count((days.get(date.date) ?? 0) + size));
-    if (date.weekend) weekendTokens = count(weekendTokens + size);
+    weekdays.set(date.weekday, count((weekdays.get(date.weekday) ?? 0) + size));
+    if (size && date.hour === 3) lateDates.add(date.date);
+    if (date.weekend) {
+      weekendTokens = count(weekendTokens + size);
+      weekendModels.set(event.model, count((weekendModels.get(event.model) ?? 0) + size));
+    }
   }
   const tools = new Map();
   const toolAgents = new Map();
@@ -176,5 +206,6 @@ export function summarize(events, { year, timezone = 'UTC', toolEvents = [] } = 
   return { year, timezone, tokens, totalTokens: total(tokens), sessions: sessions.size, events: eventCount,
     agents: rank(agents), models: rank(models), busiestDay: rank(days)[0] ?? null,
     weekendTokens, weekdayTokens: total(tokens) - weekendTokens,
+    weekendModel: rank(weekendModels)[0] ?? null, busiestWeekday: rank(weekdays)[0] ?? null, lateNights: lateDates.size,
     toolCalls, mcpCalls, tools: rankCalls(tools), toolsByAgent: rankCalls(toolAgents) };
 }

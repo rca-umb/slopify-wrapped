@@ -1,4 +1,5 @@
 import { count, hash, makeEvent, mergeEvents, timestamp } from '../core.js';
+import { pricingFields } from '../pricing.js';
 
 const nonempty = value => typeof value === 'string' && value.trim().length > 0;
 
@@ -24,19 +25,19 @@ export function createCopilotParser(fallbackSession) {
       if (nonempty(record.data?.sessionId)) session = record.data.sessionId;
       return null;
     }
-    if (record?.type !== 'session.usage_record') return null;
+    if (record?.type !== 'session.usage_record' || record.checkpoint === true) return null;
     const usage = record.data?.usage;
     const tokens = copilotTokens(usage);
     const accounting = usage.accounting;
     const sourceSession = nonempty(accounting?.sourceSessionId) ? accounting.sourceSessionId : session;
-    const time = timestamp(record.timestamp);
+    const time = timestamp(record.occurredAt ?? record.timestamp);
     // Accounting identities survive a call being copied into another session log.
     const identity = nonempty(accounting?.sourceSessionId) && Number.isSafeInteger(accounting.sequence) && accounting.sequence > 0
       ? [sourceSession, 'accounting', accounting.sequence]
       : nonempty(record.id) ? [sourceSession, 'event', record.id]
         : [sourceSession, 'fallback', time, usage.model, tokens];
-    return makeEvent({ agent: 'copilot-cli', session: sourceSession, identity,
-      model: usage.model, time, tokens });
+    return { ...makeEvent({ agent: 'copilot-cli', session: sourceSession, identity,
+      model: usage.model, time, tokens }), ...pricingFields('copilot-cli', usage) };
   };
 }
 

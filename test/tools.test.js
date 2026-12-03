@@ -109,17 +109,17 @@ test('tool-only summaries respect timezone/year, rank calls and render without r
   assert.ok(!render(summary).includes('No usage found'));
 });
 
-test('schema 2 tool exports reject extra fields and preserve schema 1 token imports', () => {
+test('tool exports reject extra fields and preserve earlier token and tool imports', () => {
   const toolEvents = withMachine(parser('copilot-cli')(copilot()));
   const encoded = encodeExport([], { tools: false }, toolEvents);
   const decoded = decodeCollection(JSON.parse(encoded));
-  assert.equal(JSON.parse(encoded).schemaVersion, 2);
+  assert.equal(JSON.parse(encoded).schemaVersion, 3);
   assert.equal(decoded.toolEvents.length, 1);
   assert.equal(decoded.toolEvents[0].name, SECRET_TOOL);
   for (const secret of ['PRIVATE', 'grep_search', 'toolCallId', 'arguments']) {
     assert.ok(!encoded.includes(secret));
   }
-  assert.deepEqual(decodeCollection({ schemaVersion: 1, events: [] }), { events: [], toolEvents: [] });
+  assert.deepEqual(decodeCollection({ schemaVersion: 1, events: [] }), { events: [], toolEvents: [], activityEvents: [] });
   const base = toolEvents[0];
   for (const invalid of [{ ...base, arguments: 'PRIVATE' }, { ...base, name: { content: 'PRIVATE' } },
     { ...base, mcpServer: '\u001b[31msecret' }, { ...base, timestamp: 'yesterday' }, { ...base, id: 'raw-call-id' }]) {

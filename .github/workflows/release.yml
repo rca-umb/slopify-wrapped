@@ -1,0 +1,98 @@
+name: npm release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact version from package.json
+        required: true
+        type: string
+      publish:
+        description: Publish the tested tarball to the public npm registry
+        required: true
+        default: false
+        type: boolean
+permissions: {}
+concurrency:
+  group: slopify-npm-release
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+      dist_tag: ${{ steps.pack.outputs.dist_tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Check release selection
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { existsSync, readFileSync } from 'node:fs';
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          assert.equal(pkg.name, 'slopify-wrapped');
+          assert.equal(pkg.version, process.env.RELEASE_VERSION, 'Version must match the selected commit');
+          if (process.env.PUBLISH === 'true') {
+            assert.equal(process.env.GITHUB_REF, 'refs/heads/main', 'Select the main branch to publish');
+            assert.notEqual(pkg.private, true, 'Review the release manifest before enabling publication');
+            assert.ok(pkg.license && existsSync('LICENSE'), 'Record the owner-selected license and include LICENSE');
+          }
+          JS
+      - run: npm test
+      - name: Build and install the release tarball
+        id: pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/release"
+          mv "$RUNNER_TEMP"/release/*.tgz "$RUNNER_TEMP/release/slopify-wrapped.tgz"
+          bundle="$RUNNER_TEMP/release/slopify-wrapped.tgz"
+          npm install --offline --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/smoke" "$bundle"
+          cli="$RUNNER_TEMP/smoke/node_modules/.bin/slopify"
+          test "$("$cli" --version)" = "$(node -p "require('./package.json').version")"
+          "$cli" demo --share "$RUNNER_TEMP/share.svg"
+          test -s "$RUNNER_TEMP/share.svg"
+          digest=$(sha256sum "$bundle" | cut -d ' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          node -e "console.log('dist_tag='+(require('./package.json').version.includes('-') ? 'next' : 'latest'))" >> "$GITHUB_OUTPUT"
+          {
+            echo "Tested package SHA-256: \`$digest\`"
+            echo '```'
+            tar -tzf "$bundle"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tested-npm-package
+          path: ${{ runner.temp }}/release/slopify-wrapped.tgz
+          if-no-files-found: error
+  publish:
+    needs: prepare
+    if: ${{ inputs.publish && github.ref == 'refs/heads/main' }}
+    environment: npm
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tested-npm-package
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Publish the verified tarball using npm trusted publishing
+        env:
+          EXPECTED_SHA256: ${{ needs.prepare.outputs.digest }}
+          DIST_TAG: ${{ needs.prepare.outputs.dist_tag }}
+        run: |
+          echo "$EXPECTED_SHA256  slopify-wrapped.tgz" | sha256sum --check
+          npm publish ./slopify-wrapped.tgz --ignore-scripts --access public --tag "$DIST_TAG" --registry https://registry.npmjs.org/
