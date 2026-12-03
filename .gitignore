@@ -1,0 +1,9 @@
+node_modules/
+coverage/
+*.tgz
+.DS_Store
+.slopify/
+slopify-export.json
+slopify-share.svg
+.env
+.env.*

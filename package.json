@@ -1,0 +1,18 @@
+{
+  "name": "slopify-wrapped",
+  "version": "0.1.0-dev.0",
+  "description": "Your AI coding year, wrapped. Local stats across Claude Code and Codex.",
+  "type": "module",
+  "private": true,
+  "bin": { "slopify": "./src/cli.js" },
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/cli.js",
+    "demo": "node src/cli.js demo",
+    "test": "node --test test/*.test.js",
+    "check": "node --check src/cli.js && npm test",
+    "prepack": "npm test"
+  },
+  "files": ["src", "examples", "README.md"],
+  "repository": { "type": "git", "url": "https://github.com/rca-umb/slopify-wrapped.git" }
+}

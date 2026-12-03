@@ -1,0 +1,129 @@
+import { createHash } from 'node:crypto';
+
+export const TOKEN_KEYS = ['input', 'cacheRead', 'cacheWrite', 'output'];
+export const SECRET_MODEL = 'a secret model';
+export const hash = (...values) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
+export const zero = () => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
+
+export function count(value) {
+  if (value === undefined) return 0;
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error('Invalid token count.');
+  return value;
+}
+
+export function total(tokens) {
+  return count(TOKEN_KEYS.reduce((sum, key) => sum + tokens[key], 0));
+}
+
+export function add(left, right) {
+  return Object.fromEntries(TOKEN_KEYS.map(key => [key, count(left[key] + right[key])]));
+}
+
+// Normalized buckets are mutually exclusive; cache reads still count toward the total.
+export function claudeTokens(usage) {
+  return {
+    input: count(usage.input_tokens),
+    cacheRead: count(usage.cache_read_input_tokens),
+    cacheWrite: count(usage.cache_creation_input_tokens),
+    output: count(usage.output_tokens),
+  };
+}
+
+export function codexTokens(usage) {
+  const input = count(usage.input_tokens);
+  const cacheRead = count(usage.cached_input_tokens);
+  const cacheWrite = count(usage.cache_write_input_tokens);
+  if (cacheRead + cacheWrite > input) throw new Error('Invalid cache counts.');
+  return { input: input - cacheRead - cacheWrite, cacheRead, cacheWrite, output: count(usage.output_tokens) };
+}
+
+export function modelName(value) {
+  // Strip terminal control characters and reject structured/private payloads.
+  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/@ -]{0,119}$/.test(value)
+    ? value : 'unknown';
+}
+
+export function timestamp(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
+    throw new Error('Invalid timestamp.');
+  }
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) throw new Error('Invalid timestamp.');
+  return date.toISOString();
+}
+
+export function makeEvent({ agent, session, identity, model, time, tokens }) {
+  total(tokens);
+  return {
+    id: hash(agent, identity), sessionId: hash(agent, session), agent,
+    model: modelName(model), timestamp: timestamp(time), tokens,
+  };
+}
+
+export function mergeEvents(...collections) {
+  const unique = new Map();
+  for (const event of collections.flat()) {
+    const previous = unique.get(event.id);
+    if (!previous) { unique.set(event.id, event); continue; }
+    // Repeated assistant blocks may contain a later, more complete usage snapshot.
+    const tokens = Object.fromEntries(TOKEN_KEYS.map(key => [key, Math.max(previous.tokens[key], event.tokens[key])]));
+    unique.set(event.id, {
+      ...previous,
+      tokens,
+      model: previous.model === SECRET_MODEL || event.model === SECRET_MODEL ? SECRET_MODEL
+        : previous.model === 'unknown' ? event.model : previous.model,
+      machineId: previous.machineId,
+    });
+  }
+  return [...unique.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp) || a.id.localeCompare(b.id));
+}
+
+function matchesGlob(value, pattern) {
+  const escaped = pattern.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+  return new RegExp(`^${escaped}$`, 'i').test(value);
+}
+
+export function applyPrivacy(events, { models = true, excludeModels = [] } = {}) {
+  return events.map(event => ({ ...event,
+    model: !models || excludeModels.some(pattern => matchesGlob(event.model, pattern)) ? SECRET_MODEL : event.model,
+  }));
+}
+
+const dateFormatters = new Map();
+
+export function dateParts(time, timezone) {
+  if (!dateFormatters.has(timezone)) dateFormatters.set(timezone, new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short',
+  }));
+  const parts = dateFormatters.get(timezone).formatToParts(new Date(time));
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return { year: Number(values.year), date: `${values.year}-${values.month}-${values.day}`,
+    weekend: ['Sat', 'Sun'].includes(values.weekday) };
+}
+
+export function summarize(events, { year, timezone = 'UTC' } = {}) {
+  const agents = new Map();
+  const models = new Map();
+  const days = new Map();
+  const sessions = new Set();
+  let tokens = zero();
+  let weekendTokens = 0;
+  let eventCount = 0;
+  for (const event of mergeEvents(events)) {
+    const date = dateParts(event.timestamp, timezone);
+    if (year !== undefined && date.year !== year) continue;
+    const size = total(event.tokens);
+    tokens = add(tokens, event.tokens);
+    eventCount++;
+    sessions.add(event.sessionId);
+    agents.set(event.agent, count((agents.get(event.agent) ?? 0) + size));
+    models.set(event.model, count((models.get(event.model) ?? 0) + size));
+    days.set(date.date, count((days.get(date.date) ?? 0) + size));
+    if (date.weekend) weekendTokens = count(weekendTokens + size);
+  }
+  const rank = map => [...map].map(([name, tokens]) => ({ name, tokens }))
+    .sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
+  return { year, timezone, tokens, totalTokens: total(tokens), sessions: sessions.size, events: eventCount,
+    agents: rank(agents), models: rank(models), busiestDay: rank(days)[0] ?? null,
+    weekendTokens, weekdayTokens: total(tokens) - weekendTokens };
+}

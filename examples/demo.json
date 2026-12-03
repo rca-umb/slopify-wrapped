@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "events": [
+    {
+      "id": "41d527af37e4d44946e26df93fec8338fa9591f74a98236c3ded0773abc264cf",
+      "sessionId": "41d527af37e4d44946e26df93fec8338fa9591f74a98236c3ded0773abc264cf",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "claude-code",
+      "model": "claude-sonnet-4-5",
+      "timestamp": "2026-03-14T12:00:00.000Z",
+      "tokens": {
+        "input": 95000,
+        "cacheRead": 2400000,
+        "cacheWrite": 12000,
+        "output": 50000
+      }
+    },
+    {
+      "id": "2e7fe390b80bf2c72a5d5b9dd32acb120a1b1fb8aa1cea9c738ff726e027c4fc",
+      "sessionId": "2e7fe390b80bf2c72a5d5b9dd32acb120a1b1fb8aa1cea9c738ff726e027c4fc",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "codex",
+      "model": "gpt-5-codex",
+      "timestamp": "2026-03-14T14:00:00.000Z",
+      "tokens": {
+        "input": 200000,
+        "cacheRead": 800000,
+        "cacheWrite": 0,
+        "output": 100000
+      }
+    },
+    {
+      "id": "c2ec167527393cd82ffaedf05d82717f0710758ba959ff2c394800d71b4b8ea3",
+      "sessionId": "c2ec167527393cd82ffaedf05d82717f0710758ba959ff2c394800d71b4b8ea3",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "claude-code",
+      "model": "claude-opus-4-1",
+      "timestamp": "2026-06-19T23:30:00.000Z",
+      "tokens": {
+        "input": 50000,
+        "cacheRead": 900000,
+        "cacheWrite": 5000,
+        "output": 25000
+      }
+    },
+    {
+      "id": "2835338cb5b8548c420f62cc565cda9bdec4039cd4461cc3894c9fd0097f0366",
+      "sessionId": "2835338cb5b8548c420f62cc565cda9bdec4039cd4461cc3894c9fd0097f0366",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "codex",
+      "model": "gpt-5-codex",
+      "timestamp": "2026-06-20T01:00:00.000Z",
+      "tokens": {
+        "input": 75000,
+        "cacheRead": 1900000,
+        "cacheWrite": 0,
+        "output": 65000
+      }
+    },
+    {
+      "id": "3499567a26c5c06d549c5572c65061e5b1c63bacbcbbd7a1b68cb08387025d88",
+      "sessionId": "3499567a26c5c06d549c5572c65061e5b1c63bacbcbbd7a1b68cb08387025d88",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "claude-code",
+      "model": "claude-sonnet-4-5",
+      "timestamp": "2026-11-10T10:00:00.000Z",
+      "tokens": {
+        "input": 300000,
+        "cacheRead": 6500000,
+        "cacheWrite": 30000,
+        "output": 145000
+      }
+    },
+    {
+      "id": "5b49ff41c1e0fd17099845824d2a9e6126d33fecce41d15fdf9098a2bfa36179",
+      "sessionId": "5b49ff41c1e0fd17099845824d2a9e6126d33fecce41d15fdf9098a2bfa36179",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "codex",
+      "model": "gpt-5",
+      "timestamp": "2026-11-11T09:00:00.000Z",
+      "tokens": {
+        "input": 150000,
+        "cacheRead": 3200000,
+        "cacheWrite": 0,
+        "output": 85000
+      }
+    }
+  ]
+}
