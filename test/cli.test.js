@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { claude, codexUsage, codexCount } from './helpers.js';
 
 const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -18,7 +19,7 @@ async function workspace(t) {
   await mkdir(codexDir);
   const run = (...args) => {
     const result = spawnSync(process.execPath, [cli, ...args], {
-      encoding: 'utf8', env: { ...process.env, HOME: root, XDG_DATA_HOME: join(root, 'data') },
+      encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, XDG_DATA_HOME: join(root, 'data') },
       cwd: root,
     });
     if (result.error) throw result.error;
@@ -53,7 +54,7 @@ test('scan → privacy export → import twice → rescan preserves exact totals
   assert.ok(!content.includes('/company'));
   const data = JSON.parse(content);
   assert.equal(data.events.length, 2);
-  assert.equal((await stat(join(root, 'stats.json'))).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal((await stat(join(root, 'stats.json'))).mode & 0o777, 0o600);
   assert.equal(run('export', 'stats.json', ...flags).status, 1, 'existing files must not be overwritten');
 
   const first = run('import', 'stats.json');
@@ -66,6 +67,48 @@ test('scan → privacy export → import twice → rescan preserves exact totals
   assert.equal(after.status, 0, after.stderr);
   assert.match(after.stdout, /1,670 TOKENS/);
   assert.ok(!after.stdout.includes('acme-private'), 'an imported hidden name must remain hidden');
+});
+
+test('Copilot CLI default discovery, privacy export, reimport, and custom roots work', async t => {
+  const { root, run, flags } = await workspace(t);
+  const session = join(root, '.copilot', 'session-state', 'copilot-session');
+  await mkdir(session, { recursive: true });
+  const usage = { type: 'session.usage_record', timestamp: '2026-03-14T12:00:00Z',
+    data: { usage: { model: 'internal-copilot', inputTokens: 19675, outputTokens: 298,
+      cacheWriteTokens: 19672, cacheReadTokens: 0, reasoningTokens: 67 } } };
+  await writeFile(join(session, 'events.jsonl'), `${JSON.stringify(usage)}\n${JSON.stringify(usage)}`);
+  const output = run('export', 'copilot.json', '--no-models', ...flags);
+  assert.equal(output.status, 0, output.stderr);
+  const data = JSON.parse(await readFile(join(root, 'copilot.json'), 'utf8'));
+  assert.equal(data.events.length, 1);
+  assert.equal(data.events[0].agent, 'copilot-cli');
+  assert.equal(data.events[0].model, 'a secret model');
+  assert.equal(run('import', 'copilot.json').status, 0);
+  assert.match(run(...flags).stdout, /19,973 TOKENS/);
+  const custom = run('export', '--copilot-dir', join(root, '.copilot', 'session-state'), ...flags);
+  assert.equal(custom.status, 0, custom.stderr);
+  assert.equal(JSON.parse(custom.stdout).events.length, 1);
+});
+
+test('CLI wires custom Copilot SQLite index paths and keeps stdout valid JSON', async t => {
+  const { root, run, flags } = await workspace(t);
+  const path = join(root, 'my usage.db');
+  const database = new DatabaseSync(path);
+  try {
+    database.exec(`CREATE TABLE assistant_usage_events (session_id TEXT, turn_index INTEGER, model TEXT,
+      input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+      cache_write_tokens INTEGER, reasoning_tokens INTEGER, created_at TEXT)`);
+    database.exec(`INSERT INTO assistant_usage_events VALUES (
+      'db-session', 0, 'internal-model', 19675, 298, 0, 19672, 67, '2026-03-14 12:00:00')`);
+  } finally { database.close(); }
+  const output = run('export', '--copilot-db', path, '--no-models', ...flags);
+  assert.equal(output.status, 0, output.stderr);
+  const data = JSON.parse(output.stdout);
+  assert.equal(data.events.length, 1);
+  assert.equal(data.events[0].agent, 'copilot-cli');
+  assert.equal(data.events[0].model, 'a secret model');
+  assert.match(output.stderr, /SQLite usage for 1 sessions/);
+  assert.ok(!output.stdout.includes('internal-model'));
 });
 
 test('stdout export is valid JSON, with diagnostics kept on stderr', async t => {

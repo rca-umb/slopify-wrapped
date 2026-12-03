@@ -17,7 +17,7 @@ export function decodeExport(value) {
   const events = value.events.map(event => {
     keys(event, EVENT_KEYS);
     if (![event.id, event.sessionId, event.machineId].every(id => typeof id === 'string' && ID.test(id))
-      || !['claude-code', 'codex'].includes(event.agent)
+      || !['claude-code', 'codex', 'copilot-cli'].includes(event.agent)
       || typeof event.model !== 'string' || event.model !== modelName(event.model)) {
       throw new Error('Invalid export record.');
     }

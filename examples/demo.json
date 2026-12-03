@@ -84,6 +84,20 @@
         "cacheWrite": 0,
         "output": 85000
       }
+    },
+    {
+      "id": "060f12bf7b75601203c2ea2975634b9ef69edc8e3ac2100a5ae6efb059cd269b",
+      "sessionId": "f1fd0755000ade469afa3e5b3b1aa95d0b1cf44e0ce8a26edef8e5b066b1afaf",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "copilot-cli",
+      "model": "gpt-5",
+      "timestamp": "2026-11-12T12:00:00.000Z",
+      "tokens": {
+        "input": 400000,
+        "cacheRead": 1200000,
+        "cacheWrite": 150000,
+        "output": 85000
+      }
     }
   ]
 }

@@ -1,11 +1,11 @@
 {
   "name": "slopify-wrapped",
   "version": "0.1.0-dev.0",
-  "description": "Your AI coding year, wrapped. Local stats across Claude Code and Codex.",
+  "description": "Your AI coding year, wrapped. Local stats across Claude Code, Codex, and Copilot CLI.",
   "type": "module",
   "private": true,
   "bin": { "slopify": "./src/cli.js" },
-  "engines": { "node": ">=22" },
+  "engines": { "node": ">=22.13.0" },
   "scripts": {
     "start": "node src/cli.js",
     "demo": "node src/cli.js demo",

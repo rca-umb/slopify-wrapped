@@ -22,6 +22,8 @@ Options:
   --timezone <IANA zone>       Calendar timezone (default: system timezone)
   --claude-dir <path>          Claude projects directory (repeatable)
   --codex-dir <path>           Codex sessions directory (repeatable)
+  --copilot-dir <path>         Copilot CLI session-state directory (repeatable)
+  --copilot-db <path>          Copilot CLI SQLite index (repeatable)
   --data-dir <path>            Local machine identity and imported stats
   --config <path>              JSON settings (default: ~/.slopifyrc)
   --no-models                 Replace model names with "a secret model"
@@ -61,6 +63,8 @@ function warnings(diagnostics) {
   }
   if (counterResets) console.error(`${counterResets} Codex counter resets found; totals after resets may be incomplete.`);
   if (forkedSessions) console.error('Forked Codex sessions found: copied legacy usage may be counted more than once.');
+  if (diagnostics.copilotDatabaseErrors) console.error(`Could not read ${diagnostics.copilotDatabaseErrors} Copilot usage indexes; use Node 22.13+ and the CLI session-store.db with an assistant_usage_events table.`);
+  if (diagnostics.copilotDatabaseSessions) console.error(`Used Copilot SQLite usage for ${diagnostics.copilotDatabaseSessions} sessions without usable CLI usage events.`);
 }
 
 async function main() {
@@ -68,6 +72,7 @@ async function main() {
     help: { type: 'boolean', short: 'h' }, version: { type: 'boolean' },
     year: { type: 'string' }, timezone: { type: 'string' }, config: { type: 'string' },
     'claude-dir': { type: 'string', multiple: true }, 'codex-dir': { type: 'string', multiple: true },
+    'copilot-dir': { type: 'string', multiple: true }, 'copilot-db': { type: 'string', multiple: true },
     'data-dir': { type: 'string' }, 'no-models': { type: 'boolean' },
     'exclude-model': { type: 'string', multiple: true },
   } });
@@ -114,7 +119,9 @@ async function main() {
   ];
   const codexHome = process.env.CODEX_HOME ?? join(home, '.codex');
   const codexDirs = values['codex-dir'] ?? [join(codexHome, 'sessions'), join(codexHome, 'archived_sessions')];
-  const local = await scan({ claudeDirs, codexDirs, machineId: await machineIdentity(dataDir) });
+  const copilotDirs = values['copilot-dir'] ?? [join(home, '.copilot', 'session-state')];
+  const copilotDbs = values['copilot-db'] ?? [join(home, '.copilot', 'session-store.db')];
+  const local = await scan({ claudeDirs, codexDirs, copilotDirs, copilotDbs, machineId: await machineIdentity(dataDir) });
   warnings(local.diagnostics);
   const imported = await readExport(importedPath, { optional: true });
   const events = applyPrivacy(mergeEvents(local.events, imported), privacy)
