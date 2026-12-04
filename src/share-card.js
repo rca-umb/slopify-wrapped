@@ -224,8 +224,8 @@ function rankPoster(slide, theme) {
 
 // The year as the campaign sets it: dark, heavy and leaning, with the contours hugging its letters.
 export function stamp(value, y, size, x = MID) {
-  const shape = extra => display(x, y, value, { size, fill: extra ? white : ground, anchor: 'middle', lean: 12, spacing: -size * 0.03, extra });
-  return { glow: shape(` stroke="${white}" stroke-width="${Math.round(size * 0.2)}" stroke-linejoin="round"`), mark: shape('') };
+  const shape = fill => display(x, y, value, { size, fill, anchor: 'middle', lean: 12, spacing: -size * 0.03 });
+  return { glow: shape(white), mark: shape(ground) };
 }
 
 function titlePoster(slide, theme) {
