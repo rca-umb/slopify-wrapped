@@ -12,11 +12,22 @@ import { CARD_KINDS, renderShareCard } from './share-card.js';
 import { scan } from './scan.js';
 import { encodeExport, machineIdentity, readCollection, writePrivate } from './storage.js';
 import { reveal } from './terminal.js';
+import { renderPage } from './page.js';
+import { openBrowser, serve } from './web.js';
+
+// [flag, scan option, help text] for the agents that take one kind of directory each.
+const MORE_AGENTS = [
+  ['pi-dir', 'piDirs', 'Pi sessions directory'], ['omp-dir', 'ohMyPiDirs', 'oh-my-pi sessions directory'],
+  ['hermes-dir', 'hermesDirs', 'Hermes home directory'], ['amp-dir', 'ampDirs', 'Amp data directory'],
+  ['cline-dir', 'clineDirs', 'Cline data directory'], ['qwen-dir', 'qwenDirs', 'Qwen Code data directory'],
+  ['kimi-dir', 'kimiDirs', 'Kimi CLI data directory'], ['openclaw-dir', 'openClawDirs', 'OpenClaw home directory'],
+  ['deepseek-dir', 'deepSeekDirs', 'DeepSeek Harness home directory'],
+];
 
 const HELP = `Slopify Wrapped — your AI coding year, in numbers
 
 Usage:
-  slopify [generate]           Scan local logs and print your Wrapped
+  slopify [generate]           Scan local logs and play your Wrapped in the browser
   slopify export [file]        Export stats to a new file, or JSON to stdout
   slopify import <file>        Merge a stats export into this machine's collection
   slopify reset --yes          Delete imported stats on this machine
@@ -32,9 +43,17 @@ Options:
   --vscode-dir <path>          VS Code workspaceStorage directory (repeatable)
   --gemini-dir <path>          Gemini CLI tmp directory (repeatable)
   --opencode-dir <path>        OpenCode data directory (repeatable)
-  --share <file.svg>           Save an offline share card to a new SVG file
-  --card <kind>                ${CARD_KINDS.join(', ')}
-  --no-animation              Print the recap immediately
+  --antigravity-dir <path>     Antigravity data directory (repeatable)
+  --grok-dir <path>            Grok Build home directory (repeatable)
+${MORE_AGENTS.map(([flag, , text]) => `  --${flag} <path>`.padEnd(31) + `${text} (repeatable)`).join('\n')}
+  --terminal                  Print the recap as text instead of opening the page
+  --no-open                   Serve the page without launching a browser
+  --port <number>              Port for the local page (default: any free port)
+  --share <file.svg>           Save one card to a new SVG file
+  --card <kind>                Card to save (default: summary). One of:
+                               ${CARD_KINDS.slice(0, 8).join(', ')},
+                               ${CARD_KINDS.slice(8).join(', ')}
+  --no-animation              Print the text recap without pauses
   --data-dir <path>            Local machine identity and imported stats
   --config <path>              JSON settings (default: ~/.slopifyrc)
   --no-models                 Replace model names with "a secret model"
@@ -46,8 +65,10 @@ Options:
   --help                     Show this help
   --version                  Show the development version
 
-No network calls. Exports contain allowlisted usage fields, never conversations.
-Dollar figures estimate equivalent API usage using the bundled price table.
+No network calls: the page is served to this machine only, and loads nothing else.
+Exports contain allowlisted usage fields, never conversations.
+Dollar figures use your agents' own cost records where they keep them, and the
+bundled price table otherwise.
 `;
 
 async function settings(path, explicit) {
@@ -78,7 +99,7 @@ function warnings(diagnostics) {
   }
   if (counterResets) console.error(`${counterResets} Codex counter resets found; totals after resets may be incomplete.`);
   if (unresolvedForks) console.error(`Missing history for ${unresolvedForks} Codex forks; usage may be incomplete.`);
-  if (diagnostics.copilotDatabaseErrors) console.error(`Could not read ${diagnostics.copilotDatabaseErrors} Copilot usage indexes; use Node 22.13+ and the CLI session-store.db with an assistant_usage_events table.`);
+  if (diagnostics.copilotDatabaseErrors) console.error(`Could not read ${diagnostics.copilotDatabaseErrors} Copilot session ${diagnostics.copilotDatabaseErrors === 1 ? 'index' : 'indexes'} (session-store.db); usage recorded only there is missing.`);
   if (diagnostics.copilotDatabaseSessions) console.error(`Used Copilot SQLite usage for ${diagnostics.copilotDatabaseSessions} sessions without usable CLI usage events.`);
   for (const [field, label] of Object.entries({ unsupportedCompressedFiles: 'unsupported compressed files', unsupportedLogFiles: 'unsupported files',
     oversizedLines: 'oversized log lines', invalidActivityRecords: 'invalid activity records' })) {
@@ -94,8 +115,11 @@ async function main() {
     'claude-dir': { type: 'string', multiple: true }, 'codex-dir': { type: 'string', multiple: true },
     'copilot-dir': { type: 'string', multiple: true }, 'copilot-db': { type: 'string', multiple: true },
     'vscode-dir': { type: 'string', multiple: true }, 'gemini-dir': { type: 'string', multiple: true },
-    'opencode-dir': { type: 'string', multiple: true }, 'no-animation': { type: 'boolean' },
+    'opencode-dir': { type: 'string', multiple: true }, 'antigravity-dir': { type: 'string', multiple: true },
+    'grok-dir': { type: 'string', multiple: true },
+    ...Object.fromEntries(MORE_AGENTS.map(([flag]) => [flag, { type: 'string', multiple: true }])), 'no-animation': { type: 'boolean' },
     share: { type: 'string' }, card: { type: 'string' }, yes: { type: 'boolean' },
+    terminal: { type: 'boolean' }, 'no-open': { type: 'boolean' }, port: { type: 'string' },
     'data-dir': { type: 'string' }, 'no-models': { type: 'boolean' },
     'exclude-model': { type: 'string', multiple: true },
     'no-tools': { type: 'boolean' }, 'no-mcp': { type: 'boolean' },
@@ -112,6 +136,8 @@ async function main() {
   if (values.card && !values.share) throw new Error('Use --share <file.svg> with --card.');
   if (values.share && !values.share.toLowerCase().endsWith('.svg')) throw new Error('Choose a .svg filename for the share card.');
   if (values.card && !CARD_KINDS.includes(values.card)) throw new Error('Unknown share-card kind.');
+  const port = values.port === undefined ? 0 : Number(values.port);
+  if (!Number.isInteger(port) || port < 0 || port > 65535 || (values.port !== undefined && !/^\d+$/.test(values.port))) throw new Error('Invalid port: use a number from 1 to 65535.');
   const home = homedir();
   const config = await settings(values.config ?? join(home, '.slopifyrc'), Boolean(values.config));
   const privacy = { models: values['no-models'] ? false : config.models ?? true,
@@ -127,19 +153,29 @@ async function main() {
   if ((values.year !== undefined && !/^\d{4}$/.test(values.year))
     || !Number.isInteger(year) || year < 2000 || year > 9999) throw new Error('Invalid year: use four digits, 2000–9999.');
 
-  async function show(collection, recapYear) {
+  async function show(collection, recapYear, demo = false) {
     const summary = buildRecap(collection, { year: recapYear, timezone, privacy });
     if (values.share) {
-      await writePrivate(resolve(values.share), renderShareCard(summary, values.card ?? 'summary'), { overwrite: false });
+      const note = demo ? { note: 'demo · synthetic data, not real usage' } : {};
+      await writePrivate(resolve(values.share), renderShareCard(summary, values.card ?? 'summary', note), { overwrite: false });
       console.log('Saved your share card.');
     }
-    await reveal(summary, { animate: !values['no-animation'] });
+    // The page needs a person at the keyboard. Pipes, CI and --terminal get text.
+    const page = !values.terminal && !values['no-animation'] && (values['no-open'] || values.port !== undefined
+      || (process.stdout.isTTY && !process.env.CI && process.env.TERM !== 'dumb'));
+    if (!page) return reveal(summary, { animate: !values['no-animation'] });
+    const { url, close } = await serve(renderPage(summary, { demo }), { port });
+    const opened = !values['no-open'] && await openBrowser(url);
+    console.log(`\n  ${demo ? 'The demo' : `Your ${recapYear}`} Wrapped is playing at\n  ${url}\n`);
+    console.log(`  ${opened ? 'It should be open in your browser.' : 'Open that address in a browser on this machine.'} Press Ctrl+C when you are done.`);
+    await new Promise(done => { for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, done); });
+    await close();
   }
 
   if (command === 'demo') {
     const example = join(dirname(fileURLToPath(import.meta.url)), '../examples/demo.json');
     console.log('  DEMO · Synthetic data, not your usage.');
-    await show(await readCollection(example), values.year ? year : 2026);
+    await show(await readCollection(example), values.year ? year : 2026, true);
     return;
   }
 
@@ -170,7 +206,9 @@ async function main() {
   const copilotDirs = values['copilot-dir'] ?? [join(home, '.copilot', 'session-state')];
   const copilotDbs = values['copilot-db'] ?? [join(home, '.copilot', 'session-store.db')];
   const local = await scan({ claudeDirs, codexDirs, copilotDirs, copilotDbs, machineId: await machineIdentity(dataDir),
-    extraAgents: { vscodeDirs: values['vscode-dir'], geminiDirs: values['gemini-dir'], opencodeDirs: values['opencode-dir'] } });
+    extraAgents: { vscodeDirs: values['vscode-dir'], geminiDirs: values['gemini-dir'], opencodeDirs: values['opencode-dir'],
+      antigravityDirs: values['antigravity-dir'], grokDirs: values['grok-dir'],
+      ...Object.fromEntries(MORE_AGENTS.map(([flag, option]) => [option, values[flag]])) } });
   warnings(local.diagnostics);
   if (local.toolEvents.some(event => event.mcpServer)) {
     local.toolEvents = identifyLocalServers(local.toolEvents, await mcpSecret(dataDir));

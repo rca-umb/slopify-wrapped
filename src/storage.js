@@ -8,8 +8,9 @@ import { modelName, toolName, SECRET_MODEL, TOKEN_KEYS, count, total, timestamp,
 const ID = /^[a-f0-9]{64}$/;
 const EVENT_KEYS = ['id', 'sessionId', 'agent', 'model', 'timestamp', 'tokens', 'machineId'];
 const TOOL_KEYS = ['id', 'sessionId', 'agent', 'name', 'mcpServer', 'timestamp', 'machineId'];
-const AGENTS = ['claude-code', 'codex', 'copilot-cli', 'gemini-cli', 'vscode-copilot', 'opencode'];
-const USAGE_DETAILS = ['serviceTier', 'cacheWrite1h', 'cacheWrite12h', 'gratitudeId', 'apiUsd'];
+const AGENTS = ['claude-code', 'codex', 'copilot-cli', 'gemini-cli', 'vscode-copilot', 'opencode', 'antigravity', 'grok',
+  'pi', 'oh-my-pi', 'hermes', 'amp', 'cline', 'qwen-code', 'kimi-cli', 'openclaw', 'deepseek-harness'];
+const USAGE_DETAILS = ['serviceTier', 'cacheWrite1h', 'cacheWrite12h', 'apiUsd', 'recordedUsd'];
 const ACTIVITY_KEYS = ['id', 'sessionId', 'agent', 'kind', 'mode', 'timestamp', 'machineId'];
 const SERVICE_TIERS = ['standard', 'priority', 'flex', 'batch', 'fast', 'ultrafast', 'unknown'];
 const emptyCollection = () => ({ events: [], toolEvents: [], activityEvents: [] });
@@ -17,9 +18,9 @@ const emptyCollection = () => ({ events: [], toolEvents: [], activityEvents: [] 
 function usageDetails(event, tokens) {
   const details = {};
   if (event.serviceTier !== undefined && !SERVICE_TIERS.includes(event.serviceTier)) throw new Error('Unknown service tier.');
-  if (event.gratitudeId !== undefined && !(typeof event.gratitudeId === 'string' && ID.test(event.gratitudeId))) throw new Error('Invalid gratitude ID.');
   if (count(event.cacheWrite1h) + count(event.cacheWrite12h) > tokens.cacheWrite) throw new Error('Invalid cache duration breakdown.');
   if (event.apiUsd !== undefined && event.apiUsd !== null && (!Number.isFinite(event.apiUsd) || event.apiUsd < 0 || event.apiUsd > Number.MAX_SAFE_INTEGER)) throw new Error('Invalid price estimate.');
+  if (event.recordedUsd !== undefined && (!Number.isFinite(event.recordedUsd) || event.recordedUsd < 0 || event.recordedUsd > Number.MAX_SAFE_INTEGER)) throw new Error('Invalid recorded cost.');
   for (const key of USAGE_DETAILS) if (event[key] !== undefined) details[key] = event[key];
   return details;
 }

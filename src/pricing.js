@@ -37,8 +37,31 @@ export function pricingFields(agent, usage = {}, context = {}) {
   return fields;
 }
 
+const amount = value => Number.isFinite(value) && value >= 0;
+
+// What a usage record cost: the agent's own recorded figure where one exists,
+// otherwise the list-price estimate (preserved in `apiUsd` when the model name
+// has been hidden).
 export function estimateUsd(event) {
-  if (event.model === SECRET_MODEL) return Number.isFinite(event.apiUsd) && event.apiUsd >= 0 ? event.apiUsd : null;
+  if (amount(event.recordedUsd)) return event.recordedUsd;
+  if (event.model === SECRET_MODEL) return amount(event.apiUsd) ? event.apiUsd : null;
+  return listPriceUsd(event);
+}
+
+// Share a recorded dollar total across the records it covers, in proportion to
+// their list-price estimates, or to a rough token weighting when none exists.
+export function allocateUsd(events, usd) {
+  const listed = events.map(listPriceUsd);
+  const weights = listed.every(value => value !== null) && listed.some(value => value > 0) ? listed
+    : events.map(({ tokens }) => tokens.input + tokens.cacheRead * 0.1 + tokens.cacheWrite * 1.25 + tokens.output * 5);
+  const sum = weights.reduce((total, weight) => total + weight, 0);
+  if (!(sum > 0) || !Number.isFinite(usd) || usd < 0) return false;
+  events.forEach((event, index) => { event.recordedUsd = usd * weights[index] / sum; });
+  return true;
+}
+
+// The list-price estimate from the bundled table.
+export function listPriceUsd(event) {
   const model = findModel(event.model);
   if (!model) return null;
   const tier = event.serviceTier ?? 'standard';
@@ -50,13 +73,14 @@ export function estimateUsd(event) {
   if (oneHour + twelveHours > cacheWrite || (oneHour && model.provider !== 'anthropic')
       || (twelveHours && !model.meteredWrites)) return null;
 
-  const [inputRate, readRate, outputRate] = model.rates;
+  const inputLength = input + cacheRead + cacheWrite;
+  // A banded model bills a whole request at the rates of the band its prompt length falls in.
+  const [inputRate, readRate, outputRate] = model.bands?.findLast(band => inputLength > band.above)?.rates ?? model.rates;
   let writes = cacheWrite * inputRate;
   if (model.provider === 'anthropic') writes = ((cacheWrite - oneHour) * 1.25 + oneHour * 2) * inputRate;
   else if (model.meteredWrites) writes = ((cacheWrite - twelveHours) * 1.25 + twelveHours * 2.5) * inputRate;
   else if (model.provider === 'google' && cacheWrite > 0) return null;
 
-  const inputLength = input + cacheRead + cacheWrite;
   const long = model.long && inputLength > model.long.threshold ? model.long : null;
   if (inputLength > 272_000 && (tier === 'fast' || tier === 'priority')) {
     if (model.shortFastOnly) return null;
@@ -68,15 +92,16 @@ export function estimateUsd(event) {
 
 export function summarizePricing(events, { timezone = 'UTC' } = {}) {
   const days = new Map();
-  let knownUsd = 0, pricedEvents = 0, unpricedEvents = 0;
+  let knownUsd = 0, recordedUsd = 0, pricedEvents = 0, unpricedEvents = 0;
   for (const event of events) {
     const usd = estimateUsd(event);
     if (usd === null) { unpricedEvents++; continue; }
+    if (amount(event.recordedUsd)) recordedUsd += usd;
     const { date } = dateParts(event.timestamp, timezone);
     days.set(date, (days.get(date) ?? 0) + usd);
     knownUsd += usd;
     pricedEvents++;
   }
   const [day] = [...days].sort(([a, x], [b, y]) => y - x || a.localeCompare(b));
-  return { knownUsd, pricedEvents, unpricedEvents, mostExpensiveDay: day ? { date: day[0], usd: day[1] } : null };
+  return { knownUsd, recordedUsd, pricedEvents, unpricedEvents, mostExpensiveDay: day ? { date: day[0], usd: day[1] } : null };
 }

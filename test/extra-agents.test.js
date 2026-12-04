@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { gzipSync } from 'node:zlib';
 import { scanExtraAgents } from '../src/extra-agents/index.js';
 import { hash } from '../src/core.js';
+import { estimateUsd } from '../src/pricing.js';
 
 const time = '2026-03-20T10:01:02.000Z';
 const ms = Date.parse(time);
@@ -27,7 +28,8 @@ async function put(root, name, data) {
 async function scan(options) {
   const diagnostics = { files: 0, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 0,
     unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 };
-  const result = await scanExtraAgents({ machineId: 'local-machine', vscodeDirs: [], geminiDirs: [], opencodeDirs: [], diagnostics, ...options });
+  const result = await scanExtraAgents({ machineId: 'local-machine', vscodeDirs: [], geminiDirs: [], opencodeDirs: [],
+    antigravityDirs: [], grokDirs: [], home: '/nonexistent-slopify-home', env: {}, diagnostics, ...options });
   assert.doesNotMatch(JSON.stringify(result), new RegExp(privateText));
   assert.equal(diagnostics.unreadableFiles, 0);
   return { ...result, diagnostics };
@@ -52,10 +54,13 @@ test('VS Code reconstructs mutated requests, prefers model totals, and merges ro
   const { events, toolEvents, activityEvents } = await scan({ vscodeDirs: [root] });
   assert.equal(events.length, 1);
   assert.deepEqual(events[0].tokens, { input: 41, cacheRead: 13, cacheWrite: 0, output: 2 });
-  assert.equal(events[0].serviceTier, 'unknown');
+  // Copilot in VS Code is priced like any other use of the model it names.
+  assert.equal(events[0].model, 'gpt-5');
+  assert.equal(events[0].serviceTier, undefined);
+  assert.equal(estimateUsd(events[0]).toFixed(8), ((41 * 1.25 + 13 * 0.125 + 2 * 10) / 1e6).toFixed(8));
   assert.deepEqual(new Set(toolEvents.map(x => x.name)), new Set(['file_search','mcp__example__list']));
   assert.equal(toolEvents.length, 2);
-  assert.equal(events[0].gratitudeId, activityEvents.find(x => x.kind === 'gratitude').id);
+  assert.equal(activityEvents.filter(x => x.kind === 'gratitude').length, 1);
   assert.equal(activityEvents.find(x => x.kind === 'permission').mode, 'autopilot');
 });
 
@@ -75,7 +80,9 @@ test('VS Code transcript execution starts supply tools, with legacy request usag
   assert.equal(toolEvents.length, 2);
   assert.equal(events.length, 1);
   assert.equal(events[0].tokens.input, 11);
-  assert.equal(activityEvents.length, 0);
+  assert.equal(events[0].model, 'gpt-5');
+  // Attached context does not stop a typed thank-you from counting.
+  assert.deepEqual(activityEvents.map(event => event.kind), ['gratitude']);
 });
 
 test('Gemini deduplicates messages and tool IDs across both formats and excludes cached input from new input', async t => {
@@ -95,7 +102,6 @@ test('Gemini deduplicates messages and tool IDs across both formats and excludes
     assert.equal(event.tokens.cacheRead, 10);
     assert.equal(event.tokens.output, 6);
   }
-  assert.equal(events.filter(e => e.gratitudeId === activityEvents[0].id).length, 1);
   assert.equal(toolEvents.length, 1);
   assert.equal(activityEvents.length, 1);
 });

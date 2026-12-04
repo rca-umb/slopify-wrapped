@@ -1,4 +1,5 @@
 import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream';
 import * as zlib from 'node:zlib';
 
 export function logCodec(filename) {
@@ -18,8 +19,10 @@ export async function* readLogLines(path, diagnostics, maxLineBytes = 64 * 1024 
     return;
   }
   const file = createReadStream(path);
-  const stream = codec === 'gzip' ? file.compose(zlib.createGunzip())
-    : codec === 'zstd' ? file.compose(zlib.createZstdDecompress()) : file;
+  const decoder = codec === 'gzip' ? zlib.createGunzip() : codec === 'zstd' ? zlib.createZstdDecompress() : null;
+  // A compressed file cut off mid-write fails inside the decoder. The pipeline
+  // hands that failure to the loop below, where it counts as an unreadable file.
+  const stream = decoder ? pipeline(file, decoder, () => {}) : file;
   let parts = [], bytes = 0, skipping = false;
   try {
     for await (const chunk of stream) {

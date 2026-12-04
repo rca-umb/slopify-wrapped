@@ -144,6 +144,22 @@ test('scan removes copied usage, tools and activity from fork rankings and expor
   assert.deepEqual(summary.agents,[{name:'codex',tokens:18}]);
   assert.deepEqual(summary.tools,[{name:'apply_patch',calls:1},{name:'shell',calls:1}]);
   assert.equal(summary.activity.gratitudeTurns,2);
-  assert.equal(summary.activity.pricedGratitudeTurns,2);
   assert.deepEqual(summary.activity.permissionModes,[{mode:'never',sessions:1},{mode:'on-request',sessions:1}]);
+});
+
+test('scan drops empty Claude responses and keeps an untimestamped mode change', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'slopify-claude-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { claude } = await import('./helpers.js');
+  const empty = claude({ id: 'placeholder', model: '<synthetic>', input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 });
+  const rows = [{ type: 'permission-mode', permissionMode: 'auto', sessionId: 'session-one' }, claude(), empty];
+  await writeFile(join(dir, 'session-one.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const collection = await scan({ claudeDirs: [dir], machineId });
+  assert.deepEqual(collection.events.map(event => event.model), ['claude-sonnet-4-5']);
+  assert.deepEqual(collection.activityEvents.map(event => [event.mode, event.timestamp]), [['auto', '2026-03-14T12:00:00.000Z']]);
+  assert.equal(collection.diagnostics.invalidActivityRecords, 0);
+  const recap = buildRecap(collection, { year: 2026, timezone: 'UTC', privacy: {} });
+  assert.equal(recap.events, 1);
+  assert.equal(recap.pricing.unpricedEvents, 0);
+  assert.deepEqual(recap.activity.permissionModes, [{ mode: 'auto', sessions: 1 }]);
 });

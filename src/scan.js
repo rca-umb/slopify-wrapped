@@ -1,12 +1,12 @@
 import { readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { createClaudeParser } from './adapters/claude.js';
+import { applyClaudeCosts, createClaudeParser, observeClaudeCost } from './adapters/claude.js';
 import { createCodexParser, createCodexLineage } from './adapters/codex.js';
 import { createCopilotParser, canonicalizeCopilot } from './adapters/copilot.js';
 import { createToolParser } from './adapters/tools.js';
 import { createActivityParser, mergeActivityEvents } from './activity.js';
 import { readCopilotDatabase } from './copilot-database.js';
-import { mergeEvents, mergeToolEvents } from './core.js';
+import { mergeEvents, mergeToolEvents, total } from './core.js';
 import { logCodec, readLogLines } from './log-files.js';
 
 async function* logFiles(directory, diagnostics) {
@@ -42,7 +42,8 @@ async function scanFile(agent, path, session, state) {
   const events = agent === 'copilot-cli' ? state.copilotEvents : state.events;
   const parseTools = createToolParser(agent, session, diagnostics);
   const observe = createActivityParser(agent, session);
-  let parsed = false, recognized = false;
+  let parsed = false, recognized = false, lastTime;
+  const ids = [];
   for await (const line of readLogLines(path, diagnostics)) {
     if (!line.trim()) continue;
     let record;
@@ -50,20 +51,23 @@ async function scanFile(agent, path, session, state) {
     catch { diagnostics.malformedLines++; continue; }
     parsed = true;
     recognized ||= knownEnvelope(agent, record);
-    let event;
-    try { event = parse(record); }
+    if (agent === 'claude-code') {
+      if (typeof record?.timestamp === 'string') lastTime = record.timestamp;
+      try { observeClaudeCost(state.claudeCosts, record, lastTime, ids); }
+      catch { diagnostics.invalidRecords++; }
+    }
+    let usage = [];
+    try { usage = [parse(record)].flat().filter(Boolean); }
     catch { diagnostics.invalidRecords++; }
-    // Activity attribution observes input messages as well as usage events, and
-    // attaches only a hashed turn reference to matched usage before it is copied.
     let activities = [], tools = [];
-    try { activities = observe(record, event); }
+    try { activities = observe(record, usage.length > 0); }
     catch { diagnostics.invalidActivityRecords++; }
     try { tools = parseTools(record); }
     catch { diagnostics.invalidToolRecords++; }
     parse.observeAuxiliary?.(record, activities, tools);
     for (const activity of activities) activityEvents.push({ ...activity, machineId });
     for (const tool of tools) toolEvents.push({ ...tool, machineId });
-    if (event) { recognized = true; events.push({ ...event, machineId }); }
+    for (const row of usage) { recognized = true; ids.push(row.id); events.push({ ...row, machineId }); }
   }
   if (parsed && !recognized) diagnostics.unsupportedLogFiles++;
 }
@@ -73,7 +77,7 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
     unreadableFiles: 0, counterResets: 0, forkedSessions: 0, unresolvedForks: 0,
     copilotDatabaseErrors: 0, copilotDatabaseSessions: 0, invalidToolRecords: 0, invalidActivityRecords: 0,
     unsupportedCompressedFiles: 0, unsupportedLogFiles: 0, oversizedLines: 0 };
-  const state = { machineId, diagnostics, events: [], toolEvents: [], activityEvents: [], copilotEvents: [], codexLineage: createCodexLineage() };
+  const state = { machineId, diagnostics, events: [], toolEvents: [], activityEvents: [], copilotEvents: [], claudeCosts: new Map(), codexLineage: createCodexLineage() };
   const seen = new Set();
   for (const [agent, roots] of [['claude-code', claudeDirs], ['codex', codexDirs], ['copilot-cli', copilotDirs]]) {
     for (const root of roots) {
@@ -114,6 +118,9 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
     const nativeClaudeSessions = new Set(events.filter(event => event.agent === 'claude-code').map(event => event.sessionId));
     extra = await scanExtraAgents({ ...extraAgents, diagnostics, machineId, nativeClaudeSessions });
   }
-  return { events: mergeEvents(events, extra.events ?? []), toolEvents: mergeToolEvents(state.toolEvents.filter(original), extra.toolEvents ?? []),
+  // An empty response (for example a client-side placeholder) is not usage.
+  const usage = mergeEvents(events, extra.events ?? []).filter(event => total(event.tokens) > 0);
+  applyClaudeCosts(usage, state.claudeCosts);
+  return { events: usage, toolEvents: mergeToolEvents(state.toolEvents.filter(original), extra.toolEvents ?? []),
     activityEvents: mergeActivityEvents(state.activityEvents.filter(original), extra.activityEvents ?? []), diagnostics };
 }

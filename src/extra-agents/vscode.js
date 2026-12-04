@@ -9,7 +9,6 @@ const requestSchema = {
   requestId: atom, modelId: atom, timestamp: atom, responseTimestamp: atom,
   agent: { id: atom, extensionId: extensionSchema },
   message: { text: isGratitude }, modeInfo: { permissionLevel: atom },
-  variableData: { variables: [{}] },
   result: { metadata: { promptTokens: atom, outputTokens: atom, resolvedModel: atom, modelMessageId: atom,
     toolCallRounds: [{ toolCalls: [{ id: atom, name: atom }], timestamp: atom }] } },
   promptTokens: atom, completionTokens: atom,
@@ -76,8 +75,7 @@ function consume(session, request, responder, out, transcriptTools) {
   const common = { agent, session, time };
   const mode = request.modeInfo?.permissionLevel;
   if (['default', 'autoApprove', 'autopilot'].includes(mode)) addActivity(out, { ...common, kind: 'permission', mode });
-  const gratitudeId = request.message?.text === true && !request.variableData?.variables?.length
-    ? addActivity(out, { ...common, kind: 'gratitude', requestId: request.requestId }) : undefined;
+  if (request.message?.text === true) addActivity(out, { ...common, kind: 'gratitude', requestId: request.requestId });
   const meta = request.result?.metadata;
   // A workspace transcript records actual execution starts. Use request tool data
   // when the session has no transcript tool events.
@@ -99,15 +97,16 @@ function consume(session, request, responder, out, transcriptTools) {
     ? { inputTokens: meta.promptTokens, outputTokens: meta.outputTokens } : {
       inputTokens: request.promptTokens, outputTokens: request.completionTokens,
     };
-  const rows = hasTotals ? request.modelTotals : [{ ...fallback, model: meta?.resolvedModel ?? request.modelId }];
-  for (const [i, row] of rows.entries()) {
+  // The picker's ID carries a vendor prefix (copilot/gpt-5); the model is what follows it.
+  const picked = meta?.resolvedModel ?? request.modelId;
+  const rows = hasTotals ? request.modelTotals : [{ ...fallback, model: typeof picked === 'string' ? picked.replace(/^copilot\//i, '') : picked }];
+  for (const row of rows) {
     if (row?.inputTokens == null || row.outputTokens == null) continue;
     try {
       const cached = count(row.cachedTokens);
       const tokens = { input: count(count(row.inputTokens) - cached), cacheRead: cached,
         cacheWrite: 0, output: count(row.outputTokens) };
-      addUsage(out, { ...common, identity: [session, request.requestId, row.model ?? 'unknown'], model: row.model, tokens },
-        { serviceTier: 'unknown', ...(i === 0 && gratitudeId ? { gratitudeId } : {}) });
+      addUsage(out, { ...common, identity: [session, request.requestId, row.model ?? 'unknown'], model: row.model, tokens });
     } catch { out.diagnostics.invalidRecords++; }
   }
 }

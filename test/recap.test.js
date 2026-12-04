@@ -4,7 +4,8 @@ import { hash, makeEvent, makeToolEvent, modelName, toolName, SECRET_MODEL } fro
 import { estimateUsd } from '../src/pricing.js';
 import { buildRecap, combine } from '../src/recap.js';
 import { decodeCollection, encodeExport } from '../src/storage.js';
-import { renderShareCard, CARD_KINDS } from '../src/share-card.js';
+import { renderShareCard } from '../src/share-card.js';
+import { buildStory } from '../src/story.js';
 import { render } from '../src/terminal.js';
 
 const machineId = hash('demo machine');
@@ -28,22 +29,30 @@ test('masked price follows the full usage snapshot across exports and merge orde
     const recap = buildRecap(decodeCollection(JSON.parse(exported)), options);
     assert.equal(recap.pricing.knownUsd, estimateUsd(finished));
     assert.equal(recap.events, 1);
-    for (const kind of CARD_KINDS) assert.ok(!renderShareCard(recap, kind).includes(finished.model));
+    for (const { id } of buildStory(recap)) assert.ok(!renderShareCard(recap, id).includes(finished.model));
     assert.ok(!render(recap).includes(finished.model));
   }
 });
 
-test('a thank-you on New Year’s Eve can link to the first request in January', () => {
+test('a thank-you on New Year’s Eve counts in its own year, and empty responses are not usage', () => {
   const event = usage();
   const id = hash('thank-you');
   const observed = { id, sessionId: event.sessionId, machineId, agent: event.agent, timestamp: '2025-12-31T23:59:59Z',
     kind: 'gratitude', mode: null };
-  const recap = buildRecap(collection([{ ...event, gratitudeId: id }], [observed]), { ...options, year: 2025 });
+  const recap = buildRecap(collection([event], [observed]), { ...options, year: 2025 });
   assert.equal(recap.totalTokens, 0);
-  assert.equal(recap.sessions, 1);
+  assert.equal(recap.sessions, 0);
   assert.equal(recap.activity.gratitudeTurns, 1);
-  assert.equal(recap.activity.gratitudeUsd, estimateUsd(event));
+  // A session that never reached a model is not counted, whatever it recorded.
+  const stub = { ...observed, id: hash('stub mode'), sessionId: hash('stub session'), kind: 'permission', mode: 'plan' };
+  assert.deepEqual(buildRecap(collection([event], [observed, stub]), { ...options, year: 2025 }).activity.permissionModes, []);
   assert.equal(recap.pricing.knownUsd, 0);
+  const empty = { ...usage(), id: hash('empty response'), model: 'unknown', tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  const current = buildRecap(collection([event, empty], [observed]), options);
+  assert.equal(current.events, 1);
+  assert.deepEqual(current.models.map(model => model.name), ['claude-sonnet-4-5']);
+  assert.equal(current.pricing.unpricedEvents, 0);
+  assert.equal(current.activity.gratitudeTurns, 0);
 });
 
 test('cache duration details belong to one snapshot when a later record supersedes it', () => {
@@ -65,7 +74,7 @@ test('portable records reject paths, endpoints, invalid cost inputs, and content
   const event = usage();
   const doc = JSON.parse(encodeExport([event], {}));
   const invalid = [{ model: 'C:/Users/client' }, { serviceTier: 'client/private' }, { cacheWrite1h: 501 },
-    { cacheWrite12h: -1 }, { apiUsd: -1 }, { gratitudeId: 'prompt' }];
+    { cacheWrite12h: -1 }, { apiUsd: -1 }, { gratitudeId: hash('removed field') }];
   for (const fields of invalid) assert.throws(() => decodeCollection({ ...doc, events: [{ ...event, ...fields }] }));
   const activity = { id: hash('permission'), sessionId: event.sessionId, machineId, agent: event.agent,
     timestamp: time, kind: 'permission', mode: 'autopilot' };

@@ -13,19 +13,13 @@ function consumeMessage(message, session, out, turns) {
     if (turns.automated) return;
     if (turns.seen.has(message.id)) return;
     turns.seen.add(message.id);
-    turns.pending = undefined;
     const content = message.content;
-    const text = Array.isArray(content) && content.every(part => part && Object.keys(part).length === 1 && typeof part.text === 'string')
-      ? content.map(part => part.text).join(' ') : content;
-    if (isGratitude(text)) turns.pending = addActivity(out, { ...common, kind: 'gratitude', requestId: message.id });
+    // Attached files and images are parts without text; only typed words are read.
+    const text = Array.isArray(content) ? content.filter(part => typeof part?.text === 'string').map(part => part.text).join(' ') : content;
+    if (isGratitude(text)) addActivity(out, { ...common, kind: 'gratitude', requestId: message.id });
     return;
   }
   if (message.type !== 'gemini') return;
-  if (!turns.seen.has(message.id)) {
-    turns.seen.add(message.id);
-    if (turns.pending) turns.replies.set(message.id, turns.pending);
-    turns.pending = undefined;
-  }
   if (Array.isArray(message.toolCalls)) {
     for (const tool of message.toolCalls) {
       if (!hasId(tool?.id) || !hasId(tool.name)) continue;
@@ -45,10 +39,9 @@ function consumeMessage(message, session, out, turns) {
     const separateCache = cacheRead > 0 && usage.total === inclusive + cacheRead;
     const uncached = count(input - (separateCache ? 0 : cacheRead) + tool);
     if (!separateCache && cacheRead > input) throw new Error('Invalid cache count');
-    const gratitudeId = turns.replies.get(message.id);
     addUsage(out, { ...common, identity: [session, message.id], model: message.model,
       tokens: { input: uncached, cacheRead, cacheWrite: 0, output } },
-    { ...pricingFields(common.agent, usage, message), ...(gratitudeId ? { gratitudeId } : {}) });
+    pricingFields(common.agent, usage, message));
   } catch { out.diagnostics.invalidRecords++; }
 }
 
@@ -64,7 +57,7 @@ export async function scanGemini(root, out) {
     for await (const path of files(dir, out.diagnostics, isSession, 1)) {
       let session;
       let parsed = false;
-      const turns = { seen: new Set(), replies: new Map(), pending: undefined, automated: false };
+      const turns = { seen: new Set(), automated: false };
       for await (const record of records(path, out.diagnostics)) {
         parsed = true;
         if (record?.kind === 'subagent') turns.automated = true;
