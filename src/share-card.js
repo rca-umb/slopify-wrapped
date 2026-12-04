@@ -8,26 +8,42 @@ const W = 1080;
 const H = 1920;
 const EDGE = 84;
 const WIDE = W - EDGE * 2;
+const MID = W / 2;
+const FLOOR = 1700;
 const sans = "system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif";
-const mono = "ui-monospace, 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace";
 
-const ink = '#172323';
-const paper = '#f4f2e6';
-const lime = '#d7ff77';
-const cobalt = '#3328bd';
-const coral = '#ff5a3c';
-const pink = '#ff7ac3';
-// bg and fg carry the poster; label is the accent for small type; pop is for shapes and bars.
-const THEMES = {
-  ink: { bg: ink, fg: paper, label: lime, pop: lime, shape: 'orbit' },
-  cobalt: { bg: cobalt, fg: paper, label: lime, pop: lime, shape: 'rings' },
-  lime: { bg: lime, fg: ink, label: cobalt, pop: cobalt, shape: 'burst' },
-  pink: { bg: pink, fg: ink, label: cobalt, pop: paper, shape: 'dots' },
-  coral: { bg: coral, fg: ink, label: '#3d0f6b', pop: paper, shape: 'blocks' },
-  sun: { bg: '#ffd23f', fg: ink, label: cobalt, pop: coral, shape: 'burst' },
-  paper: { bg: paper, fg: ink, label: cobalt, pop: coral, shape: 'rings' },
-  violet: { bg: '#6b3df5', fg: paper, label: lime, pop: pink, shape: 'orbit' },
+const ground = '#1f1f1f';
+const white = '#ffffff';
+// Display type is a heavy system face pulled wide, standing in for an extended grotesque.
+const DISPLAY = 1.2;
+const LABEL = 1.12;
+
+// A heat field is a blurred brightness map coloured through one of these ramps,
+// darkest first. Each starts on the card's ground, so a field fades into the card.
+const RAMPS = {
+  green: [ground, '#23261d', '#2f3a20', '#4f5f28', '#787331', '#d9705c', '#e57a92', '#a586f0', '#a3b1ff', '#c9ecff', '#7fdbe3', '#47c2c6'],
+  red: [ground, '#261e1e', '#3d2827', '#6e3b3a', '#a84c4a', '#c8604f', '#24c489', '#3aa9c9', '#4f8af4', '#74affb', '#b9f4ff', '#bcc6ff'],
+  purple: [ground, '#211f2d', '#2c2850', '#40348e', '#5745c4', '#7f9cf2', '#8ab8f6', '#5f8426', '#7fa650', '#b4dccf', '#d7f6f4', '#f6c96f'],
 };
+// One accent carries all the type on a poster; ramp and scene pick its heat.
+const THEMES = {
+  lime: { accent: '#cdec74', ramp: 'green', scene: 'corner' },
+  teal: { accent: '#4dc4c9', ramp: 'green', scene: 'swirl' },
+  coral: { accent: '#f8918a', ramp: 'red', scene: 'sweep' },
+  mint: { accent: '#aef2f5', ramp: 'red', scene: 'corner' },
+  periwinkle: { accent: '#a1a0f6', ramp: 'purple', scene: 'swirl' },
+  amber: { accent: '#fcc569', ramp: 'purple', scene: 'sweep' },
+};
+
+// Where the heat sits. Each blob is [falloff, cx, cy, rx, ry, turn, strength].
+const SCENES = {
+  corner: [['soft', 40, 30, 600, 350, 22, 1], ['soft', 470, -30, 340, 220, -14, 0.85], ['soft', 130, 330, 250, 130, 38, 0.7]],
+  sweep: [['soft', 560, 40, 980, 190, -17, 1], ['soft', 860, 300, 620, 80, -17, 0.8], ['soft', 150, -20, 520, 140, -17, 0.85]],
+  swirl: [['ripple', 800, 150, 620, 360, -20, 1], ['soft', 770, 170, 190, 100, -20, 0.7]],
+  echo: [['soft', 1010, 1500, 430, 74, -32, 0.95], ['soft', 1100, 1610, 400, 64, -32, 0.9], ['soft', 930, 1400, 300, 56, -32, 0.7]],
+  band: [['ripple', 540, 300, 920, 540, -10, 0.78], ['soft', 170, 110, 540, 330, 18, 0.5], ['soft', 930, 560, 520, 290, -24, 0.45]],
+};
+const DRIFT = [[70, 44, 1.14, 17], [-56, 62, 1.2, 23], [48, -52, 1.1, 19], [-64, -34, 1.16, 29]];
 
 function escapeText(value) {
   return String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, '').replace(/&/g, '&amp;')
@@ -40,20 +56,40 @@ function short(value, limit) {
   return chars.length <= limit ? chars.join('') : `${chars.slice(0, Math.max(1, limit - 1)).join('')}…`;
 }
 
-// Without a layout engine, size type from its length. The ratios are generous
-// for heavy system faces, so a long label shrinks rather than runs off the poster.
-const fit = (value, width, max, ratio = 0.64) => Math.min(max, Math.floor(width / (Math.max(1, Array.from(String(value)).length) * ratio)));
+// Without a layout engine, size type from a guess at its width in ems. The guesses are
+// generous for heavy system faces, so a long label shrinks rather than runs off the poster.
+const span = value => Array.from(String(value)).reduce((ems, char) => ems
+  + (/[WM@%—]/.test(char) ? 1.04 : /[mw]/.test(char) ? 0.92 : /[A-Z#&$]/.test(char) ? 0.76 : /[\d–]/.test(char) ? 0.68
+    : /[ .,:;'’!|ijl·]/.test(char) ? 0.32 : /[ -~]/.test(char) ? 0.6 : 1.04), 0);
+const fit = (value, width, max, stretch = 1) => Math.min(max, Math.floor(width / (Math.max(0.6, span(value)) * stretch)));
 
-function text(x, y, value, { size = 40, weight = 700, fill, font = sans, spacing = 0, anchor = 'start', opacity = 1, extra = '' } = {}) {
-  return `<text x="${x}" y="${y}" text-anchor="${anchor}" fill="${fill}" font-family="${font}" font-weight="${weight}" font-size="${size}" letter-spacing="${spacing}"${opacity < 1 ? ` opacity="${opacity}"` : ''}${extra}>${escapeText(value)}</text>`;
+// wide stretches the face sideways, lean slants it, and soft rounds its corners with a matching outline.
+function text(x, y, value, { size = 40, weight = 700, fill, spacing = 0, anchor = 'start', opacity = 1, wide = 1, lean = 0, soft = 0, extra = '' } = {}) {
+  const at = `${Math.round(x)} ${Math.round(y)}`;
+  const place = wide === 1 && !lean ? `x="${Math.round(x)}" y="${Math.round(y)}"` : `transform="translate(${at})${lean ? ` skewX(${-lean})` : ''} scale(${wide} 1)"`;
+  const outline = soft ? ` stroke="${fill}" stroke-width="${(size * soft).toFixed(1)}" stroke-linejoin="round"` : '';
+  return `<text ${place} text-anchor="${anchor}" fill="${fill}"${outline} font-family="${sans}" font-weight="${weight}" font-size="${size}" letter-spacing="${Math.round(spacing * 10) / 10}"${opacity < 1 ? ` opacity="${opacity}"` : ''}${extra}>${escapeText(value)}</text>`;
 }
+const display = (x, y, value, options) => text(x, y, value, { weight: 900, wide: DISPLAY, soft: 0.03, ...options });
+const label = (x, y, value, options) => text(x, y, value, { weight: 800, wide: LABEL, ...options });
 
-function wrap(value, limit) {
+function wrap(value, limit, cut = limit) {
   const rows = [];
   for (const word of String(value).split(/\s+/).filter(Boolean)) {
     const last = rows.at(-1);
     if (last !== undefined && Array.from(`${last} ${word}`).length <= limit) rows[rows.length - 1] = `${last} ${word}`;
-    else rows.push(short(word, limit));
+    else rows.push(short(word, cut));
+  }
+  return rows;
+}
+
+// Centred type reads best in rows of similar length: narrow the measure while the row count holds.
+function balance(value, limit) {
+  let rows = wrap(value, limit);
+  for (let narrow = limit - 1; narrow > 8; narrow--) {
+    const next = wrap(value, narrow, limit);
+    if (next.length > rows.length) break;
+    rows = next;
   }
   return rows;
 }
@@ -66,124 +102,171 @@ function counted(count, final) {
 }
 
 const rise = (index, body) => `<g class="rise" style="--i:${index}">${body}</g>`;
+const rule = (y, color, opacity = 0.5) => `<path d="M${EDGE} ${y}h${WIDE}" stroke="${color}" stroke-width="2" opacity="${opacity}"/>`;
 
-// Each motif fits a 300-unit circle, so it can sit clear of the header and the type.
-function motif(kind, color) {
-  if (kind === 'rings') return `<g transform="rotate(-32)">${Array.from({ length: 11 }, (_, i) => `<ellipse cx="${i * 6 - 30}" cy="${-i * 3 + 15}" rx="118" ry="64"/>`).join('')}</g>`;
-  if (kind === 'orbit') return [50, 85, 120, 150].map(r => `<circle r="${r}"/>`).join('') + `<circle cx="85" r="14" fill="${color}"/><circle cx="-85" cy="-85" r="9" fill="${color}"/>`;
-  if (kind === 'burst') return Array.from({ length: 18 }, (_, i) => `<path d="M0 -62V-150" transform="rotate(${i * 20})" stroke-linecap="round"/>`).join('') + `<circle r="36" fill="${color}"/>`;
-  if (kind === 'dots') {
-    const dots = [];
-    for (let row = 0; row < 6; row++) for (let column = 0; column < 6; column++) dots.push(`<circle cx="${column * 50 - 125}" cy="${row * 50 - 125}" r="${4 + (row + column) * 1.3}" fill="${color}" stroke="none"/>`);
-    return dots.join('');
-  }
-  return [0, 1, 2, 3].map(i => `<rect x="${-105 + i * 20}" y="${-105 + i * 20}" width="${210 - i * 40}" height="${210 - i * 40}" rx="14" transform="rotate(${12 + i * 9})"/>`).join('');
+// Brightness in, colour out: the blur merges the blobs, the table bands them like contour lines.
+function defs(id, ramp) {
+  const table = channel => RAMPS[ramp].map(hex => (parseInt(hex.slice(1 + channel * 2, 3 + channel * 2), 16) / 255).toFixed(3)).join(' ');
+  const stops = values => values.map(([offset, opacity]) => `<stop offset="${offset}" stop-color="#fff" stop-opacity="${opacity}"/>`).join('');
+  return `<defs>
+    <radialGradient id="soft-${id}">${stops([[0, 1], [0.4, 0.7], [0.72, 0.3], [1, 0]])}</radialGradient>
+    <radialGradient id="ripple-${id}">${stops([[0, 0.5], [0.16, 1], [0.32, 0.45], [0.5, 0.92], [0.68, 0.34], [0.84, 0.5], [1, 0]])}</radialGradient>
+    <filter id="heat-${id}" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="22"/>
+      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
+      <feComponentTransfer><feFuncR type="table" tableValues="${table(0)}"/><feFuncG type="table" tableValues="${table(1)}"/><feFuncB type="table" tableValues="${table(2)}"/></feComponentTransfer>
+    </filter>
+    <filter id="grain-${id}" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="26"/>
+      <feColorMatrix values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  1 0 0 0 0"/>
+      <feComponentTransfer><feFuncR type="discrete" tableValues="0 1"/><feFuncG type="discrete" tableValues="0 1"/><feFuncB type="discrete" tableValues="0 1"/><feFuncA type="table" tableValues="0.26 0 0.26"/></feComponentTransfer>
+    </filter>
+  </defs>`;
 }
 
-function shapes(kind, color, roomy) {
-  const place = (x, y, scale, opacity) => `<g transform="translate(${x} ${y}) scale(${scale})" opacity="${opacity}"><g class="deco" fill="none" stroke="${color}" stroke-width="${5 / scale}">${motif(kind, color)}</g></g>`;
-  // A poster with little on it gets a second, larger echo of its motif.
-  return place(890, 330, 1, 1) + (roomy ? place(800, 1330, 2.3, 0.4) : '');
-}
-
-function frame(slide, theme, year, note) {
-  const bars = [[0, 13, 18], [13, 3, 28], [26, 8, 23], [39, 0, 31]].map(([x, y, height]) => `<rect x="${x}" y="${y}" width="9" height="${height}"/>`).join('');
-  return `<rect width="${W}" height="${H}" fill="${theme.bg}"/>
-  ${shapes(theme.shape, theme.pop, slide.layout === 'hero' && (slide.facts ?? []).length < 2)}
-  <g fill="${theme.fg}" transform="translate(${EDGE} 92) skewX(-14) scale(1.25)">${bars}</g>
-  ${text(EDGE + 78, 126, 'Slopify Wrapped', { size: 38, weight: 800, fill: theme.fg })}
-  ${text(W - EDGE, 126, year, { font: mono, size: 34, anchor: 'end', fill: theme.fg })}
-  ${text(EDGE, H - 70, note, { font: mono, size: 26, weight: 500, fill: theme.fg, opacity: 0.7 })}`;
-}
-
-function eyebrow(slide, theme, y) {
-  const size = fit(slide.eyebrow, WIDE, 40, 0.68);
-  return rise(0, text(EDGE, y, slide.eyebrow, { font: mono, size, weight: 700, fill: theme.label, spacing: 3 }));
-}
-
-function paragraph(slide, theme, y, index, size = 54) {
-  const rows = wrap(slide.lines ?? '', Math.floor(WIDE / (size * 0.54)));
-  return { height: rows.length * size * 1.3, svg: rise(index, rows.map((row, i) =>
-    text(EDGE, y + i * size * 1.3, row, { size, weight: 600, fill: theme.fg })).join('')) };
-}
-
-function facts(slide, theme, index) {
-  const rows = (slide.facts ?? []).slice(0, 3);
-  const top = H - 150 - rows.length * 190;
-  return rows.map((row, i) => {
-    const y = top + i * 190;
-    const value = short(row.value, 40);
-    return rise(index + i, `<path d="M${EDGE} ${y}h${WIDE}" stroke="${theme.fg}" stroke-width="3" opacity=".3"/>`
-      + text(EDGE, y + 60, short(row.label, 44), { font: mono, size: fit(short(row.label, 44), WIDE, 30, 0.66), weight: 700, fill: theme.label, spacing: 2 })
-      + text(EDGE, y + 138, value, { size: fit(value, WIDE, 64, 0.6), weight: 800, fill: theme.fg }));
+// The blobs drift on the page; a saved poster holds them where they are drawn here.
+function heat(id, scenes, inside = '') {
+  const blobs = scenes.flatMap(scene => SCENES[scene]).map(([falloff, cx, cy, rx, ry, turn, strength], i) => {
+    const [dx, dy, grow, seconds] = DRIFT[i % DRIFT.length];
+    return `<g transform="rotate(${turn} ${cx} ${cy})"><ellipse class="blob" style="--dx:${dx}px;--dy:${dy}px;--grow:${grow};--time:${seconds}s" cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="url(#${falloff}-${id})" opacity="${strength}"/></g>`;
   }).join('');
+  return `<g filter="url(#heat-${id})">${blobs}${inside}</g>`;
+}
+
+function frame(slide, theme, year, note, art) {
+  const cy = H - 100;
+  const bars = [[0, 13, 18], [13, 3, 28], [26, 8, 23], [39, 0, 31]].map(([x, y, height]) => `<rect x="${x}" y="${y}" width="9" height="${height}"/>`).join('');
+  return `${defs(slide.id, theme.ramp)}
+  <rect width="${W}" height="${H}" fill="${ground}"/>
+  ${art}
+  <rect width="${W}" height="${H}" filter="url(#grain-${slide.id})"/>
+  <circle cx="${EDGE + 38}" cy="${cy}" r="38" fill="${theme.accent}"/>
+  <g fill="${ground}" transform="translate(${EDGE + 19} ${cy - 16}) skewX(-14) scale(1.02)">${bars}</g>
+  ${label(W - EDGE, cy - 2, `SLOPIFY WRAPPED ${year}`, { size: 31, fill: theme.accent, anchor: 'end', spacing: 1 })}
+  ${text(W - EDGE, cy + 36, note, { size: 25, weight: 500, fill: theme.accent, anchor: 'end', opacity: 0.7 })}`;
+}
+
+function paragraph(value, theme, y, size = 46) {
+  const rows = balance(value ?? '', Math.floor(WIDE * 0.94 / (size * 0.6 * LABEL)));
+  return { height: rows.length * size * 1.28, svg: rows.map((row, i) =>
+    label(MID, y + i * size * 1.28, row, { size, weight: 700, fill: theme.accent, anchor: 'middle' })).join('') };
+}
+
+// A stat as the summary card sets it: a quiet caption over a loud value.
+function stat(x, y, width, row, theme, { size = 54, anchor = 'start' } = {}) {
+  const caption = short(row.label, 44);
+  const value = short(row.value, 40);
+  return text(x, y, caption, { size: fit(caption, width, 32, 0.9), weight: 500, fill: theme.accent, anchor, opacity: 0.8 })
+    + label(x, y + size * 1.14, value, { size: fit(value, width, size, LABEL), fill: theme.accent, anchor });
+}
+
+function facts(rows, theme, index) {
+  const step = 150;
+  const top = FLOOR - rows.length * step;
+  return rows.map((row, i) => rise(index + i, rule(top + i * step, theme.accent) + stat(EDGE, top + i * step + 54, WIDE, row, theme))).join('')
+    + (rows.length ? rise(index + rows.length - 1, rule(FLOOR, theme.accent)) : '');
 }
 
 function heroPoster(slide, theme) {
+  const rows = (slide.facts ?? []).slice(0, 3);
   const value = short(slide.hero.text, 16);
-  const size = fit(value, WIDE, slide.id === 'intro' ? 400 : 320);
-  const baseline = 560 + size * 0.82;
-  const body = paragraph(slide, theme, baseline + 110, 2);
-  return eyebrow(slide, theme, 500)
-    + rise(1, text(EDGE - size * 0.04, baseline, value, { size, weight: 900, fill: theme.fg, spacing: -size * 0.02, extra: counted(slide.hero.count, value) }))
-    + body.svg + facts(slide, theme, 3);
+  const size = fit(value, WIDE * 0.92, 236, DISPLAY);
+  const { height } = paragraph(slide.lines, theme, 0);
+  // Eyebrow, number and sentence sit as one block, centred in the room left under the heat.
+  const room = (rows.length ? FLOOR - rows.length * 150 : FLOOR + 40) - 470;
+  const top = 470 + Math.max(40, (room - (120 + size * 0.74 + 96 + height)) / 2);
+  const baseline = top + 120 + size * 0.74;
+  const eyebrow = short(slide.eyebrow, 40);
+  return {
+    art: heat(slide.id, [theme.scene, ...(rows.length < 2 ? ['echo'] : [])]),
+    body: rise(0, label(MID, top + 40, eyebrow, { size: fit(eyebrow, WIDE, 46, LABEL), weight: 700, fill: theme.accent, anchor: 'middle' }))
+      + rise(1, display(MID, baseline, value, { size, fill: theme.accent, anchor: 'middle', spacing: -size * 0.015, extra: counted(slide.hero.count, value) }))
+      + rise(2, paragraph(slide.lines, theme, baseline + 96).svg) + facts(rows, theme, 3),
+  };
 }
 
-function bars(rows, theme, top, index) {
-  const step = Math.min(176, Math.floor((H - 170 - top) / Math.max(1, rows.length)));
-  return rows.map((row, i) => {
+function ranks(rows, theme, top, index) {
+  const step = Math.min(140, Math.floor((FLOOR - top) / Math.max(1, rows.length)));
+  return rise(index, rule(top, theme.accent)) + rows.map((row, i) => {
     const y = top + i * step;
     const value = short(row.value, 18);
-    const room = WIDE - 96 - Array.from(value).length * 26;
     const name = short(row.name, 30);
-    const width = Math.max(16, Math.round(WIDE * Math.min(1, Math.max(0, row.share))));
-    return rise(index + i, text(EDGE, y, String(i + 1).padStart(2, '0'), { font: mono, size: 34, weight: 700, fill: theme.label })
-      + text(EDGE + 80, y, name, { size: fit(name, room, 52, 0.58), weight: 800, fill: theme.fg })
-      + text(W - EDGE, y, value, { font: mono, size: 38, weight: 700, fill: theme.fg, anchor: 'end' })
-      + `<rect x="${EDGE}" y="${y + 32}" width="${WIDE}" height="16" rx="8" fill="${theme.fg}" opacity=".16"/>`
-      + `<rect class="bar" x="${EDGE}" y="${y + 32}" width="${width}" height="16" rx="8" fill="${theme.label}"/>`);
+    const room = WIDE - 100 - span(value) * 30;
+    const width = Math.max(14, Math.round(WIDE * Math.min(1, Math.max(0, row.share))));
+    return rise(index + i, text(EDGE, y + step * 0.62, String(i + 1), { size: 34, weight: 500, fill: theme.accent })
+      + label(EDGE + 58, y + step * 0.64, name, { size: fit(name, room, 48, LABEL), fill: i ? theme.accent : white })
+      + text(W - EDGE, y + step * 0.62, value, { size: 34, weight: 500, fill: theme.accent, anchor: 'end' })
+      + rule(y + step, theme.accent, 0.4)
+      + `<rect class="bar" x="${EDGE}" y="${y + step - 4}" width="${width}" height="8" rx="4" fill="${i ? theme.accent : white}"/>`);
   }).join('');
 }
 
 function rankPoster(slide, theme) {
   const headline = short(slide.headline, 28);
-  const size = fit(headline, WIDE, 190, 0.6);
-  const baseline = 560 + size * 0.86;
-  const body = paragraph(slide, theme, baseline + 96, 2, 48);
-  return eyebrow(slide, theme, 500)
-    + rise(1, text(EDGE - size * 0.03, baseline, headline, { size, weight: 900, fill: theme.fg, spacing: -size * 0.02, extra: counted(slide.count, headline) }))
-    + body.svg + bars(slide.ranks ?? [], theme, Math.max(1040, Math.round(baseline + 96 + body.height + 110)), 3);
+  const size = fit(headline, WIDE * 0.96, 150, DISPLAY);
+  const baseline = 610 + size * 0.74;
+  const body = paragraph(slide.lines, theme, baseline + 80, 40);
+  const eyebrow = short(slide.eyebrow, 40);
+  return {
+    art: heat(slide.id, [theme.scene]),
+    body: rise(0, label(MID, 540, eyebrow, { size: fit(eyebrow, WIDE, 46, LABEL), weight: 700, fill: theme.accent, anchor: 'middle' }))
+      + rise(1, display(MID, baseline, headline, { size, fill: theme.accent, anchor: 'middle', spacing: -size * 0.015, extra: counted(slide.count, headline) }))
+      + rise(2, body.svg) + ranks(slide.ranks ?? [], theme, Math.max(980, Math.round(baseline + 80 + body.height + 30)), 3),
+  };
 }
 
-function summaryPoster(slide, theme) {
-  const value = slide.hero.text;
-  const size = fit(value, WIDE, 240);
-  const baseline = 560 + size * 0.82;
-  const column = (x, width, { label, rows }, index) => rise(index, text(x, 960, label, { font: mono, size: 30, weight: 700, fill: theme.label, spacing: 2 })
+// The year as the campaign sets it: dark, heavy and leaning, with the contours hugging its letters.
+function stamp(value, y, size) {
+  const shape = extra => display(MID, y, value, { size, fill: extra ? white : ground, anchor: 'middle', lean: 12, spacing: -size * 0.03, extra });
+  return { glow: shape(` stroke="${white}" stroke-width="${Math.round(size * 0.2)}" stroke-linejoin="round"`), mark: shape('') };
+}
+
+function titlePoster(slide, theme) {
+  const year = stamp(slide.hero.text, 550, 290);
+  const body = paragraph(slide.lines, theme, 1130);
+  const rows = (slide.facts ?? []).slice(0, 3);
+  const column = WIDE / Math.max(1, rows.length);
+  return {
+    art: heat(slide.id, ['band'], year.glow),
+    body: rise(0, year.mark)
+      + rise(1, display(MID, 1010, slide.eyebrow, { size: fit(slide.eyebrow, WIDE, 78, DISPLAY), fill: theme.accent, anchor: 'middle' }))
+      + rise(2, body.svg)
+      + (rows.length ? rise(3, rule(1440, theme.accent) + rule(FLOOR, theme.accent)) : '')
+      + rows.map((row, i) => rise(3 + i, stat(EDGE + column * (i + 0.5), 1520, column - 24, row, theme, { size: 84, anchor: 'middle' }))).join(''),
+  };
+}
+
+function summaryPoster(slide, theme, year) {
+  const stamped = stamp(year, 490, 290);
+  const column = (x, width, { label: caption, rows }, index) => rise(index, text(x, 960, caption, { size: 30, weight: 500, fill: theme.accent, opacity: 0.8 })
     + (rows.length ? rows.map((row, i) => {
       const name = short(row, 22);
-      const y = 1070 + i * 138;
-      return text(x, y, String(i + 1).padStart(2, '0'), { font: mono, size: 26, weight: 700, fill: theme.label })
-        + text(x, y + 56, name, { size: fit(name, width, 46, 0.58), weight: 800, fill: theme.fg })
-        + `<path d="M${x} ${y + 84}h${width}" stroke="${theme.fg}" stroke-width="2" opacity=".3"/>`;
-    }).join('') : text(x, 1070, 'No recorded usage', { size: 34, weight: 600, fill: theme.fg })));
-  return eyebrow(slide, theme, 500)
-    + rise(1, text(EDGE - size * 0.04, baseline, value, { size, weight: 900, fill: theme.fg, spacing: -size * 0.02 })
-      + text(EDGE, baseline + 84, slide.lines, { size: 54, weight: 600, fill: theme.fg }))
-    + column(EDGE, 400, slide.columns[0], 2) + column(EDGE + 456, 456, slide.columns[1], 3);
+      return text(x, 1036 + i * 66, String(i + 1), { size: 34, weight: 500, fill: theme.accent })
+        + label(x + 42, 1036 + i * 66, name, { size: fit(name, width - 42, 40, LABEL), fill: theme.accent });
+    }).join('') : label(x, 1036, 'No recorded usage', { size: 30, fill: theme.accent })));
+  const total = slide.hero.text;
+  return {
+    art: heat(slide.id, ['band'], stamped.glow),
+    body: rise(0, stamped.mark)
+      + column(EDGE, 420, slide.columns[0], 1) + column(EDGE + 456, 456, slide.columns[1], 2)
+      + rise(3, rule(1430, theme.accent)
+        + text(EDGE, 1500, slide.lines, { size: 30, weight: 500, fill: theme.accent, opacity: 0.8 })
+        + display(EDGE, 1622, total, { size: fit(total, WIDE, 120, DISPLAY), fill: theme.accent })),
+  };
 }
 
-const layouts = { hero: heroPoster, rank: rankPoster, summary: summaryPoster };
+const layouts = { title: titlePoster, hero: heroPoster, rank: rankPoster, summary: summaryPoster };
 
 export function renderSlide(slide, { year, note = 'made offline from local logs' } = {}) {
-  const theme = THEMES[slide.theme] ?? THEMES.ink;
+  const theme = THEMES[slide.theme] ?? THEMES.lime;
+  const { art, body } = layouts[slide.layout](slide, theme, year);
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Slopify Wrapped ${escapeAttribute(year)} / ${escapeAttribute(slide.id)}">
-  ${frame(slide, theme, year, note)}
-  ${layouts[slide.layout](slide, theme)}
+  ${frame(slide, theme, year, note, art)}
+  ${body}
 </svg>\n`;
 }
 
-export const slideColors = slide => THEMES[slide.theme] ?? THEMES.ink;
+export const slideAccent = slide => (THEMES[slide.theme] ?? THEMES.lime).accent;
 
 // Every screen the story can contain. A year without the data for one has no such card.
 export const CARD_KINDS = ['summary', 'tokens', 'agents', 'models', 'cost', 'expensive-day', 'weekend', 'late-night',

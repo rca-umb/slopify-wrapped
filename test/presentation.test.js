@@ -57,16 +57,16 @@ test('every poster keeps labels as text and needs no network, script or font fil
   for (const kind of CARD_KINDS) {
     const svg = renderShareCard(summary, kind);
     assert.match(svg, /<svg[^>]+width="1080" height="1920"[^>]+role="img"/);
-    assert.doesNotMatch(svg, /<script|href\s*=|<foreignObject|@import|data:image|url\(|<image|<style/i);
+    assert.doesNotMatch(svg, /<script|href\s*=|<foreignObject|@import|data:image|url\((?!#)|<image|<style/i);
     assert.doesNotMatch(svg, /undefined|NaN|null/);
   }
   assert.match(renderShareCard(summary, 'weekend'), /&lt;script&gt;/);
   assert.match(renderShareCard(summary, 'expensive-day'), /&lt;\$0\.01/);
-  assert.match(renderShareCard(summary, 'expensive-day'), /On December 3 you burned/);
+  assert.match(renderShareCard(summary, 'expensive-day'), />On December 3 you</);
   const polite = renderShareCard(summary, 'polite');
-  assert.match(polite, /HOW POLITE!/);
+  assert.match(polite, /How polite!/);
   assert.match(polite, /data-count="2"[^>]*data-final="2">2<\/text>/);
-  assert.match(polite, /times you said thanks/);
+  assert.match(polite, />times you said</);
   assert.match(polite, /&lt;script&gt;alert\("1"\)&lt;\/script&gt; · 2/);
   assert.doesNotMatch(polite, /\$/);
   assert.match(renderShareCard(summary, 'permissions'), />Never</);
@@ -84,7 +84,7 @@ test('a card with nothing to show is refused rather than drawn empty', () => {
   assert.doesNotMatch(render(summary), /\$0\.00|POLITE/);
   const thanked = { ...summary, activity: { gratitudeTurns: 1, gratitudeSessions: 1, gratitudeAgents: [{ name: 'codex', turns: 1 }], permissionModes: [] } };
   assert.match(render(thanked), /HOW POLITE!\n  You said thanks 1 time\n  Across 1 session\n  Most thanked · codex · 1\n/);
-  assert.match(renderShareCard(thanked, 'polite'), />time you said thanks to an<\/text>/);
+  assert.match(renderShareCard(thanked, 'polite'), />time you said<\/text>/);
   assert.match(renderShareCard(thanked, 'polite'), />Codex · 1</);
   const empty = buildStory(buildRecap({ events: [], toolEvents: [], activityEvents: [] }, { year: 2031, timezone: 'UTC', privacy: {} }));
   assert.deepEqual(empty.map(slide => slide.id), ['intro']);
@@ -100,7 +100,7 @@ test('model history posters show observed dates and both launch-week totals', ()
   const early = renderShareCard({ ...stats, history }, 'early-adopter');
   const legacy = renderShareCard({ ...stats, history }, 'legacy-model');
   assert.match(early, />1 day</);
-  assert.match(early, /CLAUDE FABLE 5\.2 LAUNCH WEEK/);
+  assert.match(early, /Claude Fable 5\.2 launch week/);
   assert.match(early, />April 2</);
   assert.match(early, />15\.0K tokens</);
   assert.match(early, />12\.0K tokens</);
@@ -109,7 +109,7 @@ test('model history posters show observed dates and both launch-week totals', ()
   assert.match(legacy, />May 1</);
   const dayOne = renderShareCard({ ...stats, history: { earlyAdopter: { model: 'new-model', days: 0, date: '2026-04-01' } } }, 'early-adopter');
   assert.match(dayOne, />Day one</);
-  assert.doesNotMatch(dayOne, /LAUNCH WEEK/);
+  assert.doesNotMatch(dayOne, /launch week/i);
 });
 
 test('names and big numbers are made readable without changing what they refer to', () => {

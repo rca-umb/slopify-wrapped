@@ -35,7 +35,8 @@ test('the page is one self-contained document with a screen, a share and a save 
   for (const { id } of story) assert.ok(page.includes(`data-id="${id}"`), id);
   // Nothing is fetched: no links, sources, imports or addresses other than the SVG namespace.
   assert.doesNotMatch(page, /<link|<img|<iframe|<object|<embed|\s(?:src|href|action)=["']|@import|XMLHttpRequest|WebSocket|sendBeacon/i);
-  assert.doesNotMatch(page, /url\(|fetch\(|import\(/);
+  // The only url() a poster may hold points at its own filter or gradient.
+  assert.doesNotMatch(page, /url\((?!#)|fetch\(|import\(/);
   assert.deepEqual([...new Set(page.match(/https?:\/\/[^"'\s<)]+/g))], ['http://www.w3.org/2000/svg']);
   assert.doesNotMatch(page, /DEMO/);
   assert.match(renderPage(recap, { demo: true }), /DEMO · SYNTHETIC DATA[\s\S]*demo · synthetic data, not real usage/);

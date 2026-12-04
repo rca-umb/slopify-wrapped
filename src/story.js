@@ -60,24 +60,24 @@ export function buildStory(summary) {
   const add = slide => slides.push(slide);
   const { pricing, activity, history } = s;
 
-  add({ id: 'intro', theme: 'ink', layout: 'hero', eyebrow: 'SLOPIFY WRAPPED', hero: { text: String(s.year) },
+  add({ id: 'intro', theme: 'lime', layout: 'title', eyebrow: 'Slopify Wrapped', hero: { text: String(s.year) },
     lines: s.events || s.toolCalls ? 'Your year with AI coding agents, in numbers.' : 'No usage found for this year. Try another --year, or run slopify demo.',
-    facts: s.events ? [{ label: 'SESSIONS', value: number(s.sessions) },
-      { label: plural(s.agents.length, 'AGENT').toUpperCase(), value: number(s.agents.length) },
-      { label: plural(s.models.length, 'MODEL').toUpperCase(), value: number(s.models.length) }] : [] });
+    facts: s.events ? [{ label: 'Sessions', value: number(s.sessions) },
+      { label: plural(s.agents.length, 'Agent'), value: number(s.agents.length) },
+      { label: plural(s.models.length, 'Model'), value: number(s.models.length) }] : [] });
 
   if (s.events && s.totalTokens) {
-    add({ id: 'tokens', theme: 'cobalt', layout: 'hero', eyebrow: 'TOTAL TOKENS',
+    add({ id: 'tokens', theme: 'mint', layout: 'hero', eyebrow: 'Total tokens',
       hero: { text: compact(s.totalTokens), count: { value: s.totalTokens, compact: true } },
       lines: `${number(s.totalTokens)} tokens went through a model on your behalf.`,
-      facts: [{ label: 'READ FROM CACHE', value: `${compact(s.tokens.cacheRead)} · ${percent(s.tokens.cacheRead, s.totalTokens)}` },
-        { label: 'NEW INPUT', value: compact(s.tokens.input + s.tokens.cacheWrite) },
-        { label: 'WRITTEN BY MODELS', value: compact(s.tokens.output) }] });
-    add({ id: 'agents', theme: 'lime', layout: 'rank', eyebrow: plural(s.agents.length, 'YOUR AGENT', 'YOUR TOP AGENTS'),
+      facts: [{ label: 'Read from cache', value: `${compact(s.tokens.cacheRead)} · ${percent(s.tokens.cacheRead, s.totalTokens)}` },
+        { label: 'New input', value: compact(s.tokens.input + s.tokens.cacheWrite) },
+        { label: 'Written by models', value: compact(s.tokens.output) }] });
+    add({ id: 'agents', theme: 'coral', layout: 'rank', eyebrow: plural(s.agents.length, 'Your agent', 'Your top agents'),
       headline: agentLabel(s.agents[0].name),
       lines: s.agents.length === 1 ? 'The only agent you needed.' : `${percent(s.agents[0].tokens, s.totalTokens)} of your tokens, across ${number(s.agents.length)} agents.`,
       ranks: ranked(s.agents, 'tokens', agentLabel) });
-    add({ id: 'models', theme: 'pink', layout: 'rank', eyebrow: plural(s.models.length, 'YOUR MODEL', 'YOUR TOP MODELS'),
+    add({ id: 'models', theme: 'periwinkle', layout: 'rank', eyebrow: plural(s.models.length, 'Your model', 'Your top models'),
       headline: modelLabel(s.models[0].name),
       lines: s.models.length === 1 ? 'One model, all year.' : `${percent(s.models[0].tokens, s.totalTokens)} of your tokens, out of ${number(s.models.length)} models you tried.`,
       ranks: ranked(s.models, 'tokens', modelLabel) });
@@ -87,31 +87,31 @@ export function buildStory(summary) {
     const records = pricing.pricedEvents + pricing.unpricedEvents;
     const facts = [];
     if (pricing.recordedUsd > 0) {
-      facts.push({ label: 'FROM YOUR AGENTS’ OWN COST RECORDS', value: currency(pricing.recordedUsd) },
-        { label: 'ESTIMATED FROM LIST PRICES', value: currency(Math.max(0, pricing.knownUsd - pricing.recordedUsd)) });
+      facts.push({ label: 'From your agents’ own cost records', value: currency(pricing.recordedUsd) },
+        { label: 'Estimated from list prices', value: currency(Math.max(0, pricing.knownUsd - pricing.recordedUsd)) });
     }
-    facts.push({ label: 'USAGE RECORDS WITH A PRICE', value: `${number(pricing.pricedEvents)} of ${number(records)}` });
-    add({ id: 'cost', theme: 'sun', layout: 'hero', eyebrow: 'AT API PRICES', hero: dollars(pricing.knownUsd),
+    facts.push({ label: 'Usage records with a price', value: `${number(pricing.pricedEvents)} of ${number(records)}` });
+    add({ id: 'cost', theme: 'amber', layout: 'hero', eyebrow: 'At API prices', hero: dollars(pricing.knownUsd),
       lines: 'What this year would have cost pay-as-you-go.', facts });
     if (pricing.mostExpensiveDay) {
       const top = pricing.mostExpensiveDay;
-      add({ id: 'expensive-day', theme: 'coral', layout: 'hero', eyebrow: 'MOST EXPENSIVE DAY', hero: dollars(top.usd),
+      add({ id: 'expensive-day', theme: 'coral', layout: 'hero', eyebrow: 'Most expensive day', hero: dollars(top.usd),
         lines: `On ${day(top.date)} you burned through more than on any other day.`,
-        facts: s.busiestDay ? [{ label: 'BUSIEST DAY BY TOKENS', value: `${day(s.busiestDay.name)} · ${compact(s.busiestDay.tokens)}` }] : [] });
+        facts: s.busiestDay ? [{ label: 'Busiest day by tokens', value: `${day(s.busiestDay.name)} · ${compact(s.busiestDay.tokens)}` }] : [] });
     }
   }
 
   if (s.events && s.totalTokens) {
     const share = s.weekendTokens / s.totalTokens;
     const facts = [];
-    if (s.weekendModel) facts.push({ label: 'WEEKEND FAVORITE', value: modelLabel(s.weekendModel.name) });
-    if (s.busiestWeekday) facts.push({ label: 'BUSIEST DAY OF THE WEEK', value: WEEKDAYS[s.busiestWeekday.name] ?? s.busiestWeekday.name });
+    if (s.weekendModel) facts.push({ label: 'Weekend favorite', value: modelLabel(s.weekendModel.name) });
+    if (s.busiestWeekday) facts.push({ label: 'Busiest day of the week', value: WEEKDAYS[s.busiestWeekday.name] ?? s.busiestWeekday.name });
     const pct = Math.round(share * 100);
-    add({ id: 'weekend', theme: 'violet', layout: 'hero', eyebrow: 'WEEKEND WARRIOR', hero: { text: `${pct}%`, count: { value: pct, suffix: '%' } },
+    add({ id: 'weekend', theme: 'teal', layout: 'hero', eyebrow: 'Weekend warrior', hero: { text: `${pct}%`, count: { value: pct, suffix: '%' } },
       // Two days in seven is an even spread.
       lines: `of your tokens were spent on Saturdays and Sundays. ${share > 2 / 7 ? 'No days off.' : 'Weekends were mostly yours.'}`, facts });
     if (s.lateNights > 0) {
-      add({ id: 'late-night', theme: 'ink', layout: 'hero', eyebrow: 'LATE-NIGHT PROMPTING', hero: whole(s.lateNights),
+      add({ id: 'late-night', theme: 'periwinkle', layout: 'hero', eyebrow: 'Late-night prompting', hero: whole(s.lateNights),
         lines: `${plural(s.lateNights, 'night')} you were still prompting at 3 am.`, facts: [] });
     }
   }
@@ -119,48 +119,48 @@ export function buildStory(summary) {
   if (activity?.gratitudeTurns > 0) {
     const thanks = politeness(s);
     const favorite = activity.gratitudeAgents[0];
-    add({ id: 'polite', theme: 'pink', layout: 'hero', eyebrow: 'HOW POLITE!', hero: whole(thanks.turns),
+    add({ id: 'polite', theme: 'mint', layout: 'hero', eyebrow: 'How polite!', hero: whole(thanks.turns),
       lines: `${plural(thanks.turns, 'time')} you said thanks to an agent.`,
-      facts: [...(favorite ? [{ label: 'MOST THANKED', value: `${agentLabel(favorite.name)} · ${number(favorite.turns)}` }] : []),
-        { label: 'SESSIONS WITH A THANK-YOU', value: number(activity.gratitudeSessions) }] });
+      facts: [...(favorite ? [{ label: 'Most thanked', value: `${agentLabel(favorite.name)} · ${number(favorite.turns)}` }] : []),
+        { label: 'Sessions with a thank-you', value: number(activity.gratitudeSessions) }] });
   }
 
   if (history?.earlyAdopter) {
     const { model, days, date } = history.earlyAdopter;
-    const facts = [{ label: 'FIRST RECORDED USE', value: day(date) }];
+    const facts = [{ label: 'First recorded use', value: day(date) }];
     if (history.launchWeek) {
       const week = history.launchWeek;
-      facts.push({ label: `${modelLabel(week.model).toUpperCase()} LAUNCH WEEK`, value: `${compact(week.tokens)} tokens` },
-        { label: 'THE WEEK BEFORE', value: `${compact(week.priorWeekTokens)} tokens` });
+      facts.push({ label: `${modelLabel(week.model)} launch week`, value: `${compact(week.tokens)} tokens` },
+        { label: 'The week before', value: `${compact(week.priorWeekTokens)} tokens` });
     }
-    add({ id: 'early-adopter', theme: 'lime', layout: 'hero', eyebrow: 'EARLY ADOPTER',
+    add({ id: 'early-adopter', theme: 'lime', layout: 'hero', eyebrow: 'Early adopter',
       hero: days === 0 ? { text: 'Day one' } : whole(days, ` ${plural(days, 'day')}`),
       lines: days === 0 ? `You were using ${modelLabel(model)} the day it launched.` : `from the launch of ${modelLabel(model)} to your first session with it.`, facts });
   }
   if (history?.legacyModel) {
     const { model, successor, days, date } = history.legacyModel;
-    add({ id: 'legacy-model', theme: 'paper', layout: 'hero', eyebrow: 'THE ONE YOU WON’T LET GO', hero: whole(days, ` ${plural(days, 'day')}`),
+    add({ id: 'legacy-model', theme: 'amber', layout: 'hero', eyebrow: 'The one you won’t let go', hero: whole(days, ` ${plural(days, 'day')}`),
       lines: `after ${modelLabel(successor)} launched, you were still using ${modelLabel(model)}.`,
-      facts: [{ label: 'LAST RECORDED USE', value: day(date) }] });
+      facts: [{ label: 'Last recorded use', value: day(date) }] });
   }
 
   if (s.toolCalls > 0) {
-    add({ id: 'tools', theme: 'sun', layout: 'rank', eyebrow: 'TOOL CALLS', headline: number(s.toolCalls), count: { value: s.toolCalls },
+    add({ id: 'tools', theme: 'teal', layout: 'rank', eyebrow: 'Tool calls', headline: number(s.toolCalls), count: { value: s.toolCalls },
       lines: 'commands, edits and lookups your agents ran for you.',
       ranks: s.tools.slice(0, 5).map(row => ({ name: row.name, value: number(row.calls), share: row.calls / (s.tools[0].calls || 1) })) });
     if (s.mcpCalls > 0 && s.mcpServers !== undefined) {
       const range = s.mcpServersMax > s.mcpServers;
-      add({ id: 'mcp', theme: 'violet', layout: 'hero', eyebrow: 'MCP COLLECTOR',
+      add({ id: 'mcp', theme: 'periwinkle', layout: 'hero', eyebrow: 'MCP collector',
         hero: range ? { text: `${number(s.mcpServers)}–${number(s.mcpServersMax)}` } : whole(s.mcpServers),
         lines: `MCP ${plural(range ? 2 : s.mcpServers, 'server')} plugged into your agents.`,
-        facts: [{ label: 'CALLS TO MCP TOOLS', value: number(s.mcpCalls) }] });
+        facts: [{ label: 'Calls to MCP tools', value: number(s.mcpCalls) }] });
     }
   }
 
   if (activity?.permissionModes?.length) {
     const handsOff = activity.handsOffSessions ?? 0;
     const most = activity.permissionModes[0].sessions || 1;
-    add({ id: 'permissions', theme: 'coral', layout: 'rank', eyebrow: 'YOLO MODE', headline: handsOff ? number(handsOff) : 'Never', ...(handsOff ? { count: { value: handsOff } } : {}),
+    add({ id: 'permissions', theme: 'coral', layout: 'rank', eyebrow: 'YOLO mode', headline: handsOff ? number(handsOff) : 'Never', ...(handsOff ? { count: { value: handsOff } } : {}),
       lines: handsOff ? `${plural(handsOff, 'session')} ran with permission prompts switched off.` : 'Not one session ran with permission prompts switched off.',
       ranks: activity.permissionModes.slice(0, 5).map(row => ({ name: row.mode,
         value: `${number(row.sessions)} ${plural(row.sessions, 'session')}`, share: row.sessions / most })) });
@@ -168,10 +168,10 @@ export function buildStory(summary) {
 
   // The closing card shows only the year, the token total, three agents and five models.
   if (s.events) {
-    add({ id: 'summary', theme: 'cobalt', layout: 'summary', eyebrow: `YOUR ${s.year} WRAPPED`, hero: { text: number(s.totalTokens) },
-      lines: 'tokens',
-      columns: [{ label: 'TOP AGENTS', rows: s.agents.slice(0, 3).map(row => agentLabel(row.name)) },
-        { label: 'TOP MODELS', rows: s.models.slice(0, 5).map(row => modelLabel(row.name)) }] });
+    add({ id: 'summary', theme: 'periwinkle', layout: 'summary', hero: { text: number(s.totalTokens) },
+      lines: 'Total tokens',
+      columns: [{ label: 'Top agents', rows: s.agents.slice(0, 3).map(row => agentLabel(row.name)) },
+        { label: 'Top models', rows: s.models.slice(0, 5).map(row => modelLabel(row.name)) }] });
   }
   return slides;
 }
