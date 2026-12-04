@@ -5,8 +5,7 @@ import { THEMES, artDefs, ground, heatField, renderSlide, stamp } from '../src/s
 import { buildStory } from '../src/story.js';
 
 // The page at slopifywrapped.dev: one self-contained file, drawn with the same
-// heat fields and posters as the Wrapped itself. Run `node site/build.js` after
-// changing the cards, and publish the site folder as it is.
+// heat fields and posters as the Wrapped itself.
 
 const REPO = 'https://github.com/rca-umb/slopify-wrapped';
 const PACKAGE = 'https://www.npmjs.com/package/slopify-wrapped';
@@ -75,7 +74,6 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
 @media (prefers-reduced-motion:reduce){.hero .blob{animation:none}button,.chip{transition:none}}
 `;
 
-// Runs in the browser: the copy button, and nothing else.
 function client() {
   const button = document.getElementById('copy');
   const command = document.getElementById('command');
@@ -91,7 +89,7 @@ function client() {
   });
 }
 
-// The function's source carries the line endings of the checkout it was read from. The page is the same everywhere.
+// The function's source carries the line endings of the checkout it was read from.
 const script = client.toString().replace(/\r\n/g, '\n');
 
 export async function renderSite() {
@@ -149,6 +147,6 @@ ${logo(accent, ground)}
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  await writeFile(new URL('index.html', import.meta.url), await renderSite());
+  await writeFile(new URL('../site/index.html', import.meta.url), await renderSite());
   console.log('Wrote site/index.html');
 }

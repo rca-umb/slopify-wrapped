@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { renderSite } from '../site/build.js';
+import { renderSite } from '../scripts/build.js';
 
 test('the published site is current, offers the install line and loads nothing', async () => {
   const page = await renderSite();
