@@ -1,4 +1,5 @@
 import { applyToolPrivacy, dateParts, mergeToolEvents, summarize, total } from './core.js';
+import { canonicalModel } from './model-catalog.js';
 import { mergePrivateUsage, privateUsage } from './storage.js';
 import { mergeActivityEvents, summarizeActivity } from './activity.js';
 import { summarizePricing } from './pricing.js';
@@ -22,6 +23,22 @@ export function selectYear(collection, year, timezone) {
   };
 }
 
+// The model a typed message went to: the one behind the next reply in its
+// session, or the last reply before it when nothing followed.
+function modelAt(events) {
+  const sessions = new Map();
+  for (const { sessionId, timestamp, model } of events) {
+    if (!sessions.has(sessionId)) sessions.set(sessionId, []);
+    sessions.get(sessionId).push([timestamp, model]);
+  }
+  for (const replies of sessions.values()) replies.sort(([a], [b]) => a.localeCompare(b));
+  return ({ sessionId, timestamp }) => {
+    const replies = sessions.get(sessionId);
+    if (!replies) return undefined;
+    return canonicalModel((replies.find(([time]) => time >= timestamp) ?? replies.at(-1))[1]);
+  };
+}
+
 export function buildRecap(collection, { year, timezone, privacy }) {
   const visible = privateUsage(collection.events.filter(event => total(event.tokens) > 0), privacy);
   const selected = selectYear({ ...collection, events: visible }, year, timezone);
@@ -35,7 +52,7 @@ export function buildRecap(collection, { year, timezone, privacy }) {
     sessions: new Set([...selected.events, ...toolEvents].map(event => event.sessionId)).size,
     ...distinctServers(toolEvents),
     pricing: summarizePricing(selected.events, { timezone }),
-    activity: summarizeActivity(selected.activityEvents.filter(event => used.has(event.sessionId))),
+    activity: summarizeActivity(selected.activityEvents.filter(event => used.has(event.sessionId)), modelAt(visible)),
     history: summarizeModelHistory(visible, { year, timezone, privacy }),
   };
 }

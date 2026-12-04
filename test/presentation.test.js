@@ -42,10 +42,13 @@ test('final poster exposes only the first three agents, first five models, year 
   assert.match(image, new RegExp(summary.totalTokens.toLocaleString('en-US')));
 });
 
+// The words on a card, whatever lines they were wrapped onto.
+const words = svg => [...svg.matchAll(/>([^<>]+)<\/text>/g)].map(match => match[1]).join(' ');
+
 test('every poster keeps labels as text and needs no network, script or font file', () => {
   const unsafe = '<script>alert("1")</script>';
   const summary = { ...stats, models: [{ name: unsafe, tokens: 5 }], weekendModel: { name: unsafe },
-    tools: [{ name: unsafe, calls: 3 }], mcpServers: 1, mcpServersMax: 1,
+    tools: [{ name: unsafe, calls: 3 }], mcpServers: 1, mcpServersMax: 1, mcpServerCalls: [{ name: unsafe, calls: 3 }],
     pricing: { knownUsd: 0.003, recordedUsd: 0, pricedEvents: 1, unpricedEvents: 1, mostExpensiveDay: { date: '2026-12-03', usd: 0.003 } },
     activity: { gratitudeTurns: 2, pleaseTurns: 0, politeSessions: 1, politeAgents: [{ name: unsafe, turns: 2 }], handsOffSessions: 0,
       swearTurns: 3, swearSessions: 1, swearAgents: [{ name: unsafe, turns: 3 }], permissionModes: [{ mode: 'default', sessions: 1 }] },
@@ -61,8 +64,15 @@ test('every poster keeps labels as text and needs no network, script or font fil
     assert.doesNotMatch(svg, /undefined|NaN|null/);
   }
   assert.match(renderShareCard(summary, 'weekend'), /&lt;script&gt;/);
-  assert.match(renderShareCard(summary, 'expensive-day'), /&lt;\$0\.01/);
-  assert.match(renderShareCard(summary, 'expensive-day'), />On December 3 you</);
+  // The cost card carries the most expensive day, and owns up to what it could not price.
+  const cost = words(renderShareCard(summary, 'cost'));
+  assert.match(cost, /Most expensive day December 3 · &lt;\$0\.01/);
+  assert.match(cost, /Left out, no public price 50% of requests/);
+  assert.doesNotMatch(cost, /cost records|list prices|Usage records/i);
+  assert.throws(() => renderShareCard(summary, 'expensive-day'), /Unknown card/);
+  const mcp = words(renderShareCard(summary, 'mcp'));
+  assert.match(mcp, /MCP server plugged into your agents, called 2 times\./);
+  assert.match(mcp, /&lt;script&gt;alert\("1"\)&lt;\/script&gt; 3/);
   const polite = renderShareCard(summary, 'polite');
   assert.match(polite, /How polite!/);
   assert.match(polite, /data-count="2"[^>]*data-final="2">2<\/text>/);
@@ -73,14 +83,11 @@ test('every poster keeps labels as text and needs no network, script or font fil
   assert.throws(() => renderShareCard(summary, 'toString'), /Unknown card/);
 });
 
-// The words on a card, whatever lines they were wrapped onto.
-const words = svg => [...svg.matchAll(/>([^<>]+)<\/text>/g)].map(match => match[1]).join(' ');
-
 test('a card with nothing to show is refused rather than drawn empty', () => {
   const summary = { ...stats, pricing: { knownUsd: 0, recordedUsd: 0, pricedEvents: 0, unpricedEvents: stats.events, mostExpensiveDay: null },
     activity: { gratitudeTurns: 0, pleaseTurns: 0, politeSessions: 0, politeAgents: [], permissionModes: [] }, history: {} };
   const kinds = buildStory(summary).map(slide => slide.id);
-  for (const kind of ['cost', 'expensive-day', 'polite', 'rude', 'early-adopter', 'legacy-model', 'permissions']) {
+  for (const kind of ['cost', 'polite', 'rude', 'early-adopter', 'legacy-model', 'permissions']) {
     assert.ok(!kinds.includes(kind), kind);
     assert.throws(() => renderShareCard(summary, kind), /nothing to put on it/);
   }
@@ -116,7 +123,20 @@ test('a card with nothing to show is refused rather than drawn empty', () => {
   assert.match(empty[0].lines, /No usage found/);
 });
 
-test('model history posters show observed dates and both launch-week totals', () => {
+test('politeness is credited to the model where one is known, and the weekend comment follows the share shown', () => {
+  const activity = { gratitudeTurns: 3, pleaseTurns: 1, politeSessions: 2, politeAgents: [{ name: 'codex', turns: 4 }],
+    politeModels: [{ name: 'gpt-5', turns: 3 }, { name: 'claude-fable-5-2', turns: 1 }], permissionModes: [] };
+  assert.match(words(renderShareCard({ ...stats, activity }, 'polite')), /Most polite to GPT-5 · 3/);
+  assert.match(render({ ...stats, activity }), /Most polite to · gpt-5 · 3\n/);
+  assert.match(words(renderShareCard({ ...stats, activity: { ...activity, politeModels: [] } }, 'polite')), /Most polite to Codex · 4/);
+  const weekend = share => words(renderShareCard({ ...stats, totalTokens: 1000, weekendTokens: share * 10 }, 'weekend'));
+  for (const [share, comment] of [[0, 'You mostly took weekends off.'], [24, 'You mostly took weekends off.'], [25, 'No days off.'], [28, 'No days off.'],
+    [33, 'No days off.'], [34, 'Weekends were your busiest days.'], [80, 'Weekends were your busiest days.']]) {
+    assert.match(weekend(share).replace(/\s+/g, ' '), new RegExp(`${share}% of your tokens were spent on Saturdays and Sundays\\. ${comment.replace('.', '\\.')}`), String(share));
+  }
+});
+
+test('model history posters show observed dates and how total usage moved in launch week', () => {
   const history = {
     earlyAdopter: { model: 'claude-fable-5-2', days: 1, date: '2026-04-02' },
     legacyModel: { model: 'gpt-5', successor: 'gpt-5.1-2025-11-13', days: 30, date: '2026-05-01' },
@@ -125,16 +145,17 @@ test('model history posters show observed dates and both launch-week totals', ()
   const early = renderShareCard({ ...stats, history }, 'early-adopter');
   const legacy = renderShareCard({ ...stats, history }, 'legacy-model');
   assert.match(early, />1 day</);
-  assert.match(early, /Claude Fable 5\.2 launch week/);
+  assert.match(words(early), /All your usage in its launch week Up 25% on the week before/);
   assert.match(early, />April 2</);
-  assert.match(early, />15\.0K tokens</);
-  assert.match(early, />12\.0K tokens</);
+  // Another model's launch is named, since the card is otherwise about the one adopted soonest.
+  const surge = { ...history, launchWeek: { model: 'gpt-5', tokens: 42000, priorWeekTokens: 12000 } };
+  assert.match(words(renderShareCard({ ...stats, history: surge }, 'early-adopter')), /All usage, GPT-5 launch week 3\.5× the week before/);
   assert.match(legacy, />30 days</);
   assert.match(legacy, /after GPT-5\.1 launched/);
   assert.match(legacy, />May 1</);
   const dayOne = renderShareCard({ ...stats, history: { earlyAdopter: { model: 'new-model', days: 0, date: '2026-04-01' } } }, 'early-adopter');
   assert.match(dayOne, />Day one</);
-  assert.doesNotMatch(dayOne, /launch week/i);
+  assert.doesNotMatch(dayOne, /week before/i);
 });
 
 test('names and big numbers are made readable without changing what they refer to', () => {

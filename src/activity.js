@@ -148,20 +148,26 @@ export function mergeActivityEvents(...collections) {
   return [...unique.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp) || a.id.localeCompare(b.id));
 }
 
-export function summarizeActivity(activityEvents) {
+// `modelOf` names the model a message was sent to, where the usage records can tell.
+export function summarizeActivity(activityEvents, modelOf = () => undefined) {
   const politeAgents = new Map();
   const politeSessions = new Set();
   const swearAgents = new Map();
   const swearSessions = new Set();
+  const politeModels = new Map();
+  const swearModels = new Map();
   const permissions = new Map();
   const handsOff = new Set();
   const turns = { gratitude: 0, please: 0, swear: 0 };
   for (const event of mergeActivityEvents(activityEvents)) {
     if (MANNERS.includes(event.kind)) {
       turns[event.kind]++;
-      const [sessions, agents] = COURTESIES.includes(event.kind) ? [politeSessions, politeAgents] : [swearSessions, swearAgents];
+      const [sessions, agents, models] = COURTESIES.includes(event.kind)
+        ? [politeSessions, politeAgents, politeModels] : [swearSessions, swearAgents, swearModels];
       sessions.add(event.sessionId);
       agents.set(event.agent, (agents.get(event.agent) ?? 0) + 1);
+      const model = modelOf(event);
+      if (model) models.set(model, (models.get(model) ?? 0) + 1);
     }
     if (event.kind === 'permission') {
       const sessions = permissions.get(event.mode) ?? new Set();
@@ -172,8 +178,8 @@ export function summarizeActivity(activityEvents) {
   }
   // A message with both a please and a thank-you counts under each, and twice for its agent.
   const ranked = agents => [...agents].map(([name, turns]) => ({ name, turns })).sort((a, b) => b.turns - a.turns || a.name.localeCompare(b.name));
-  return { gratitudeTurns: turns.gratitude, pleaseTurns: turns.please, politeSessions: politeSessions.size, politeAgents: ranked(politeAgents),
-    swearTurns: turns.swear, swearSessions: swearSessions.size, swearAgents: ranked(swearAgents), handsOffSessions: handsOff.size,
+  return { gratitudeTurns: turns.gratitude, pleaseTurns: turns.please, politeSessions: politeSessions.size, politeAgents: ranked(politeAgents), politeModels: ranked(politeModels),
+    swearTurns: turns.swear, swearSessions: swearSessions.size, swearAgents: ranked(swearAgents), swearModels: ranked(swearModels), handsOffSessions: handsOff.size,
     permissionModes: [...permissions].map(([mode, sessions]) => ({ mode, sessions: sessions.size }))
       .sort((a, b) => b.sessions - a.sessions || a.mode.localeCompare(b.mode)) };
 }

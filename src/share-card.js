@@ -270,7 +270,7 @@ export function renderSlide(slide, { year, note = 'slopifywrapped.dev' } = {}) {
 export const slideAccent = slide => (THEMES[slide.theme] ?? THEMES.lime).accent;
 
 // Every screen the story can contain. A year without the data for one has no such card.
-export const CARD_KINDS = ['summary', 'tokens', 'agents', 'models', 'cost', 'expensive-day', 'weekend', 'late-night',
+export const CARD_KINDS = ['summary', 'tokens', 'agents', 'models', 'cost', 'weekend', 'late-night',
   'polite', 'rude', 'early-adopter', 'legacy-model', 'tools', 'mcp', 'permissions', 'intro'];
 
 export function renderShareCard(summary, card = 'summary', options = {}) {

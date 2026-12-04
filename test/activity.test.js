@@ -81,6 +81,12 @@ test('swears are summed apart from the courtesies, with their own sessions and a
   const summary = summarizeActivity(events);
   assert.deepEqual([summary.swearTurns, summary.swearSessions, summary.swearAgents], [2, 1, [{ name: 'claude-code', turns: 2 }]]);
   assert.deepEqual([summary.gratitudeTurns, summary.pleaseTurns, summary.politeAgents], [1, 1, [{ name: 'claude-code', turns: 2 }]]);
+  // Told which model each message went to, swears and courtesies are each ranked by model.
+  const byModel = summarizeActivity(events, event => (event.id === events[0].id ? 'model-a' : event.kind === 'gratitude' ? undefined : 'model-b'));
+  assert.deepEqual(byModel.swearModels, [{ name: 'model-a', turns: 1 }, { name: 'model-b', turns: 1 }]);
+  // The thank-you went to a session with no usage record, so only the please has a model.
+  assert.deepEqual(byModel.politeModels, [{ name: 'model-b', turns: 1 }]);
+  assert.deepEqual([summary.swearModels, summary.politeModels], [[], []]);
 });
 
 test('thanks are counted per message, per session and per agent without keeping any text', () => {
@@ -90,8 +96,8 @@ test('thanks are counted per message, per session and per agent without keeping 
   activities.push(...parse(human('id-2','thank you')));
   parse(human('id-3','PRIVATE_TASK_PROMPT'));
   const summary = summarizeActivity([...activities,...activities]);
-  assert.deepEqual(summary,{gratitudeTurns:2,pleaseTurns:0,politeSessions:1,politeAgents:[{name:'claude-code',turns:2}],
-    swearTurns:0,swearSessions:0,swearAgents:[],handsOffSessions:1,
+  assert.deepEqual(summary,{gratitudeTurns:2,pleaseTurns:0,politeSessions:1,politeAgents:[{name:'claude-code',turns:2}],politeModels:[],
+    swearTurns:0,swearSessions:0,swearAgents:[],swearModels:[],handsOffSessions:1,
     permissionModes:[{mode:'bypassPermissions',sessions:1}]});
   assert.ok(!JSON.stringify(activities).includes('Thanks'));
   assert.ok(!JSON.stringify(activities).includes(source));
