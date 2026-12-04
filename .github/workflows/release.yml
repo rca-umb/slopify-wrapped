@@ -56,7 +56,7 @@ jobs:
           mv "$RUNNER_TEMP"/release/*.tgz "$RUNNER_TEMP/release/slopify-wrapped.tgz"
           bundle="$RUNNER_TEMP/release/slopify-wrapped.tgz"
           npm install --offline --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/smoke" "$bundle"
-          cli="$RUNNER_TEMP/smoke/node_modules/.bin/slopify"
+          cli="$RUNNER_TEMP/smoke/node_modules/.bin/slopify-wrapped"
           test "$("$cli" --version)" = "$(node -p "require('./package.json').version")"
           "$cli" demo --share "$RUNNER_TEMP/share.svg"
           test -s "$RUNNER_TEMP/share.svg"

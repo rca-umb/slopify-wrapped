@@ -1,7 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { buildRecap } from '../src/recap.js';
-import { THEMES, artDefs, ground, heatField, renderSlide, stamp } from '../src/share-card.js';
+import { THEMES, artDefs, badge, ground, heatField, renderSlide, stamp } from '../src/share-card.js';
 import { buildStory } from '../src/story.js';
 
 // The page at slopifywrapped.dev: one self-contained file, drawn with the same
@@ -12,8 +12,7 @@ const PACKAGE = 'https://www.npmjs.com/package/slopify-wrapped';
 const INSTALL = 'npm install -g slopify-wrapped';
 const SHOWN = ['intro', 'tokens', 'agents', 'cost', 'weekend', 'summary'];
 const { accent } = THEMES.lime;
-const bars = [[0, 13, 18], [13, 3, 28], [26, 8, 23], [39, 0, 31]].map(([x, y, height]) => `<rect x="${x}" y="${y}" width="9" height="${height}"/>`).join('');
-const logo = (disc, mark) => `<svg class="logo" viewBox="0 0 76 76" aria-hidden="true"><circle cx="38" cy="38" r="38" fill="${disc}"/><g fill="${mark}" transform="translate(19 22) skewX(-14) scale(1.02)">${bars}</g></svg>`;
+const logo = `<svg class="logo" viewBox="0 0 76 76" aria-hidden="true">${badge(accent)}</svg>`;
 
 // The name stamped over a field that runs past both edges of its box, so it fills any window.
 function hero() {
@@ -96,7 +95,7 @@ export async function renderSite() {
   const demo = JSON.parse(await readFile(new URL('../examples/demo.json', import.meta.url), 'utf8'));
   const story = buildStory(buildRecap(demo, { year: 2026, timezone: 'UTC', privacy: {} }));
   const cards = SHOWN.map(id => renderSlide(story.find(slide => slide.id === id), { year: 2026, note: 'demo · synthetic data, not real usage' })).join('');
-  const icon = encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 76 76"><circle cx="38" cy="38" r="38" fill="${accent}"/><g fill="${ground}" transform="translate(19 22) skewX(-14) scale(1.02)">${bars}</g></svg>`);
+  const icon = encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 76 76">${badge(accent)}</svg>`);
   const about = 'Your AI coding year, wrapped. Slopify reads the logs your coding agents already keep and turns the year into cards you can share. Offline, with no dependencies.';
   return `<!doctype html>
 <html lang="en">
@@ -115,7 +114,7 @@ export async function renderSite() {
 </head>
 <body>
 <nav>
-<span class="chip">${logo(accent, ground)}<span>Slopify Wrapped</span></span>
+<span class="chip">${logo}<span>Slopify Wrapped</span></span>
 <a class="chip" href="${REPO}">GitHub</a>
 </nav>
 <h1 class="hero">${hero()}</h1>
@@ -124,7 +123,7 @@ export async function renderSite() {
 <p class="lede wide">Your AI coding year, wrapped.</p>
 <p class="sub wide">Slopify reads the logs your coding agents already keep and turns the year into cards you can share.</p>
 <div class="install"><code id="command">${INSTALL}</code><button type="button" id="copy">Copy</button></div>
-<p class="fine">Then run <code>slopify</code>. Needs Node.js 22.13 or later.<br>Just looking? <code>npx slopify-wrapped demo</code> plays a made-up year.</p>
+<p class="fine">Then run <code>slopify-wrapped</code>. Needs Node.js 22.13 or later.<br>Just looking? <code>npx slopify-wrapped demo</code> plays a made-up year.</p>
 <dl class="stats">
 <div><dt>Coding agents</dt><dd class="wide">17</dd></div>
 <div><dt>Network calls</dt><dd class="wide">0</dd></div>
@@ -136,7 +135,7 @@ export async function renderSite() {
 </section>
 </main>
 <footer>
-${logo(accent, ground)}
+${logo}
 <div class="links"><a href="${REPO}">GitHub</a><a href="${PACKAGE}">npm</a></div>
 <small>Demo cards show synthetic data. An independent project, not affiliated with Spotify.</small>
 </footer>

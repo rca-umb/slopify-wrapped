@@ -27,11 +27,14 @@ const MORE_AGENTS = [
 const HELP = `Slopify Wrapped — your AI coding year, in numbers
 
 Usage:
-  slopify [generate]           Scan local logs and play your Wrapped in the browser
-  slopify export [file]        Export stats to a new file, or JSON to stdout
-  slopify import <file>        Merge a stats export into this machine's collection
-  slopify reset --yes          Delete imported stats on this machine
-  slopify demo                 Show a Wrapped using synthetic example data
+  slopify-wrapped [command] [options]
+
+Commands:
+  generate                     Scan local logs and play your Wrapped in the browser (the default)
+  export [file]                Export stats to a new file, or JSON to stdout
+  import <file>                Merge a stats export into this machine's collection
+  reset --yes                  Delete imported stats on this machine
+  demo                         Show a Wrapped using synthetic example data
 
 Options:
   --year <YYYY>               Year to include (default: current year in timezone)
@@ -130,7 +133,7 @@ async function main() {
   const [command = 'generate', file, ...extra] = positionals;
   if (!['generate', 'demo', 'export', 'import', 'reset'].includes(command)
     || extra.length || (file && !['export', 'import'].includes(command))
-    || (command === 'import' && !file)) throw new Error('Invalid command. Run slopify --help for usage.');
+    || (command === 'import' && !file)) throw new Error('Invalid command. Run slopify-wrapped --help for usage.');
 
   if ((values.share || values.card) && !['generate', 'demo'].includes(command)) throw new Error('Share cards require generate or demo.');
   if (values.card && !values.share) throw new Error('Use --share <file.svg> with --card.');
@@ -182,7 +185,7 @@ async function main() {
   const dataDir = resolve(values['data-dir'] ?? join(process.env.XDG_DATA_HOME ?? join(home, '.local', 'share'), 'slopify-wrapped'));
   const importedPath = join(dataDir, 'imported.json');
   if (command === 'reset') {
-    if (!values.yes) throw new Error('To delete imported stats from this data directory, run slopify reset --yes.');
+    if (!values.yes) throw new Error('To delete imported stats from this data directory, run slopify-wrapped reset --yes.');
     console.log(await resetImports(dataDir) ? 'Removed imported stats.' : 'No imported stats to remove.');
     return;
   }
@@ -226,6 +229,6 @@ async function main() {
 
 main().catch(error => {
   // Never print raw input records or a stack trace.
-  console.error(`slopify: ${error.message.replace(/[\x00-\x1f\x7f]/g, ' ')}`);
+  console.error(`slopify-wrapped: ${error.message.replace(/[\x00-\x1f\x7f]/g, ' ')}`);
   process.exitCode = 1;
 });

@@ -62,6 +62,11 @@ test('every poster keeps labels as text and needs no network, script or font fil
     assert.match(svg, /<svg[^>]+width="1080" height="1920"[^>]+role="img"/);
     assert.doesNotMatch(svg, /<script|href\s*=|<foreignObject|@import|data:image|url\((?!#)|<image|<style/i);
     assert.doesNotMatch(svg, /undefined|NaN|null/);
+    // A saved card is XML, where a tag that sets one attribute twice makes the whole file unreadable.
+    for (const [tag] of svg.matchAll(/<[a-zA-Z][^>]*>/g)) {
+      const names = [...tag.matchAll(/\s([\w:-]+)=/g)].map(match => match[1]);
+      assert.equal(new Set(names).size, names.length, `${kind}: ${tag.slice(0, 80)}`);
+    }
   }
   assert.match(renderShareCard(summary, 'weekend'), /&lt;script&gt;/);
   // The cost card carries the most expensive day, and owns up to what it could not price.
