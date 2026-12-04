@@ -16,6 +16,11 @@ test('no source file can reach the network: only the local page server and the b
   assert.match(await readFile(new URL('src/web.js', root), 'utf8'), /server\.listen\(port, '127\.0\.0\.1'/);
 });
 
+// One name everywhere: what npx runs and what a global install adds are the same command.
+test('the installed command carries the package name', () => {
+  assert.deepEqual(manifest.bin, { [manifest.name]: 'src/cli.js' });
+});
+
 test('the package installs nothing else and runs nothing on install', () => {
   for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies', 'bundleDependencies']) assert.equal(manifest[field], undefined, field);
   for (const script of ['preinstall', 'install', 'postinstall', 'prepare']) assert.equal(manifest.scripts[script], undefined, script);

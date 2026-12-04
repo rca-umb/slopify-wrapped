@@ -13,7 +13,7 @@ function chapters(summary) {
   add(`SLOPIFY WRAPPED / ${summary.year}`,
     `${number(summary.sessions)} sessions · ${number(summary.events)} usage records · ${summary.timezone}`);
   if (!summary.events && !summary.toolCalls && !hasActivity) {
-    add('No usage found for this year.', 'Choose another --year or run slopify demo.');
+    add('No usage found for this year.', 'Choose another --year or run slopify-wrapped demo.');
     return pages;
   }
   if (summary.events) {

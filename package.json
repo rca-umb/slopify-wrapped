@@ -6,7 +6,7 @@
   "author": "Robert Arsenault",
   "type": "module",
   "bin": {
-    "slopify": "src/cli.js"
+    "slopify-wrapped": "src/cli.js"
   },
   "engines": {
     "node": ">=22.13.0"

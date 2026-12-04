@@ -125,7 +125,7 @@ export async function renderSite() {
 <p class="lede wide">Your AI coding year, wrapped.</p>
 <p class="sub wide">Slopify reads the logs your coding agents already keep and turns the year into cards you can share.</p>
 <div class="install"><code id="command">${INSTALL}</code><button type="button" id="copy">Copy</button></div>
-<p class="fine">Then run <code>slopify</code>. Needs Node.js 22.13 or later.<br>Just looking? <code>npx slopify-wrapped demo</code> plays a made-up year.</p>
+<p class="fine">Then run <code>slopify-wrapped</code>. Needs Node.js 22.13 or later.<br>Just looking? <code>npx slopify-wrapped demo</code> plays a made-up year.</p>
 <dl class="stats">
 <div><dt>Coding agents</dt><dd class="wide">17</dd></div>
 <div><dt>Network calls</dt><dd class="wide">0</dd></div>

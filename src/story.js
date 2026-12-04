@@ -61,7 +61,7 @@ export function buildStory(summary) {
   const { pricing, activity, history } = s;
 
   add({ id: 'intro', theme: 'lime', layout: 'title', eyebrow: 'Slopify Wrapped', hero: { text: String(s.year) },
-    lines: s.events || s.toolCalls ? 'Your year with AI coding agents, in numbers.' : 'No usage found for this year. Try another --year, or run slopify demo.',
+    lines: s.events || s.toolCalls ? 'Your year with AI coding agents, in numbers.' : 'No usage found for this year. Try another --year, or run slopify-wrapped demo.',
     facts: s.events ? [{ label: 'Sessions', value: number(s.sessions) },
       { label: plural(s.agents.length, 'Agent'), value: number(s.agents.length) },
       { label: plural(s.models.length, 'Model'), value: number(s.models.length) }] : [] });

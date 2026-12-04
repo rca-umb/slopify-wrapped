@@ -12,7 +12,7 @@ Requires Node.js 22.13 or later.
 npx slopify-wrapped
 ```
 
-Or install the `slopify` command:
+Or install the `slopify-wrapped` command:
 
 ```sh
 npm install --global slopify-wrapped
@@ -21,17 +21,17 @@ npm install --global slopify-wrapped
 ## Usage
 
 ```sh
-slopify                        # scan your logs and open your Wrapped in the browser
-slopify demo                   # try it with made-up data
-slopify --year 2026            # pick a year (default: this year)
-slopify --terminal             # print the recap as text instead
-slopify --share card.svg       # save the summary card as an image
-slopify --share cost.svg --card cost
+slopify-wrapped                    # scan your logs and open your Wrapped in the browser
+slopify-wrapped demo               # try it with made-up data
+slopify-wrapped --year 2026        # pick a year (default: this year)
+slopify-wrapped --terminal         # print the recap as text instead
+slopify-wrapped --share card.svg   # save the summary card as an image
+slopify-wrapped --share cost.svg --card cost
 ```
 
 In the browser, scroll or use the arrow keys to move between cards. Each card has **Share** and **Save image** buttons. Press Ctrl+C in the terminal when you are done.
 
-Run `slopify --help` for every option.
+Run `slopify-wrapped --help` for every option.
 
 ## Supported agents
 
@@ -61,11 +61,11 @@ Agents you don't use are skipped. If your logs live somewhere else, point at the
 Export the numbers from one machine and import them on another. Importing the same file twice never double counts.
 
 ```sh
-slopify export work.json       # on your work laptop
-slopify import work.json       # on the machine where you view your Wrapped
+slopify-wrapped export work.json   # on your work laptop
+slopify-wrapped import work.json   # on the machine where you view your Wrapped
 ```
 
-`slopify reset --yes` removes everything you imported.
+`slopify-wrapped reset --yes` removes everything you imported.
 
 ## Privacy
 
@@ -76,8 +76,8 @@ slopify import work.json       # on the machine where you view your Wrapped
 If a model, tool or MCP server name is something you can't share, hide it. Hidden names still count toward your totals and show up as "a secret model" or "a secret tool".
 
 ```sh
-slopify --no-models --no-tools --no-mcp
-slopify --exclude-model 'internal/*' --exclude-mcp 'acme-*'
+slopify-wrapped --no-models --no-tools --no-mcp
+slopify-wrapped --exclude-model 'internal/*' --exclude-mcp 'acme-*'
 ```
 
 To make that permanent, put it in `~/.slopifyrc`:
