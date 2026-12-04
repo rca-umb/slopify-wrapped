@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ohMyPiRoots, piRoots, scanPi } from '../src/extra-agents/pi.js';
-import { hash, mergeEvents } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents } from '../src/core.js';
 import { estimateUsd } from '../src/pricing.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
@@ -87,7 +87,10 @@ test('Pi reads the four token counts, the model, the time and the recorded cost 
   assert.equal(estimateUsd(events[0]), 0.0125);
   assert.equal(estimateUsd(events[1]), null);
   assert.ok(estimateUsd(events[3]) > 0);
-  assert.deepEqual([toolEvents, activityEvents], [[], []]);
+  // Every reply called a tool under the same id, as some models do: six calls, not one.
+  assert.deepEqual(toolEvents.map(event => [event.name, event.timestamp]), events.map(event => ['bash', event.timestamp]));
+  assert.equal(new Set(toolEvents.map(event => event.id)).size, 6);
+  assert.deepEqual(activityEvents, []);
   assert.deepEqual(diagnostics, { files: 1, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 0,
     unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 });
 });
@@ -308,7 +311,7 @@ test('Pi skips debug transcripts of subagents and keeps their own sessions', asy
 
 test('Pi counts a typed thank-you once, in the session it was typed in', async t => {
   const root = await tree(t);
-  const shared = [said('u1', null, day(10), 'thanks, that worked'), reply(day(10), counts(100), { id: 'a1', parent: 'u1' })];
+  const shared = [said('u1', null, day(10), 'thanks, that worked. Now the next one please'), reply(day(10), counts(100), { id: 'a1', parent: 'u1' })];
   await write(root, '--work--/2026-01-02T09-00-00-000Z_parent.jsonl', [header('parent', day(9)), ...shared,
     said('u2', 'a1', day(11)), reply(day(11), counts(200), { id: 'a2', parent: 'u2' }),
     // Typed words can be a list of parts; a tool result and a wrapped message are not typed.
@@ -327,8 +330,155 @@ test('Pi counts a typed thank-you once, in the session it was typed in', async t
   assert.deepEqual(activityEvents.map(event => [event.kind, event.agent, event.sessionId, event.timestamp, event.machineId]).sort(), [
     ['gratitude', 'pi', hash('pi', 'fork'), day(14), 'local-machine'],
     ['gratitude', 'pi', hash('pi', 'parent'), day(10), 'local-machine'],
+    // The please typed with the first thank-you is the parent's too, and the fork's copy of it adds nothing.
+    ['please', 'pi', hash('pi', 'parent'), day(10), 'local-machine'],
     ['gratitude', 'pi', hash('pi', 'parent'), day(12), 'local-machine']].sort());
-  assert.deepEqual(toolEvents, []);
+  // The fork's copy of the first reply's tool call went with the thank-you before it.
+  assert.deepEqual(called(toolEvents, 'pi', ['parent', 'fork', 'old']), [['fork', 'bash', day(14)], ['old', 'bash', day(12, '01')],
+    ['parent', 'bash', day(10)], ['parent', 'bash', day(11)]]);
+});
+
+// An assistant entry with tool calls, written as [id, name] pairs.
+const turn = (id, parent, time, calls, usage = counts(100), extra = {}) => ({ type: 'message', id, parentId: parent, timestamp: time,
+  message: { role: 'assistant', content: [{ type: 'thinking', thinking: privateText }, ...calls.map(([call, name]) =>
+    ({ type: 'toolCall', ...(call === undefined ? {} : { id: call }), name, arguments: { command: privateText, serverName: privateText } }))],
+    provider: 'anthropic', model: 'claude-sonnet-4-5', ...(usage ? { usage } : {}), stopReason: 'toolUse', timestamp: Date.parse(time), ...extra } });
+const result = (id, parent, time, call, name, extra = {}) => ({ type: 'message', id, parentId: parent, timestamp: time,
+  message: { role: 'toolResult', toolCallId: call, toolName: name, content: [{ type: 'text', text: privateText }], isError: false, ...extra } });
+// The tool calls each session was left with: [session, name, time], sorted.
+function called(toolEvents, agent, names) {
+  const sessions = new Map(names.map(name => [hash(agent, name), name]));
+  return toolEvents.map(event => [sessions.get(event.sessionId) ?? '?', event.name, event.timestamp])
+    .sort((a, b) => a[0].localeCompare(b[0]) || a[2].localeCompare(b[2]) || a[1].localeCompare(b[1]));
+}
+
+test('Pi counts each tool call a model made once, and the calls a tool made for it', async t => {
+  const root = await tree(t);
+  const lines = [header('tools', day(9)), said('u1', null, day(9)),
+    // Two calls in one reply; an MCP tool the model calls itself is named for its server.
+    turn('a1', 'u1', day(10), [['toolu_1', 'read'], ['toolu_2', 'mcp__docs__search']]),
+    result('r1', 'a1', day(10), 'toolu_1', 'read'),
+    result('r2', 'r1', day(10), 'toolu_2', 'mcp__docs__search', { isError: true, details: { server: 'docs', tool: privateText } }),
+    // A codemode script: the tools it called are listed on its result, and are found nowhere else.
+    turn('a2', 'r2', day(11), [['toolu_3', 'codemode']]),
+    result('r3', 'a2', '2026-01-02T11:00:05.000Z', 'toolu_3', 'codemode', { usage: counts(900), nestedCalls: { complete: false, calls: [
+      { id: 'toolu_3/1', name: 'mcp__radius__list_devices', arguments: { query: privateText }, status: 'ok', durationMs: 4 },
+      { id: 'toolu_3/2', name: 'bash', argumentsBytes: 99999, status: 'error', error: privateText },
+      { id: 'toolu_3/2/1', name: 'read', status: 'unfinished' }] } }),
+    // An id used twice in one reply, no id at all, and the same id again in the next reply: all separate calls.
+    turn('a3', 'r3', day(12), [['functions.bash:0', 'bash'], ['functions.bash:0', 'bash'], [undefined, 'grep'], ['', 'find']]),
+    turn('a4', 'a3', day(13), [['functions.bash:0', 'bash']]),
+    // A reply cut short carries no usage, and a name that is not a plain one is not kept.
+    turn('a5', 'a4', day(14), [['toolu_9', 'edit'], ['toolu_10', `/Users/${privateText}/tool`], ['toolu_11', 7]], null, { stopReason: 'aborted' }),
+    // Nothing else is a call: what was run by hand, extension messages and state, summaries, a result without a call.
+    { type: 'message', id: 'b1', parentId: 'a5', timestamp: day(15), message: { role: 'bashExecution', command: privateText, output: privateText, exitCode: 0 } },
+    { type: 'custom', id: 'c1', parentId: 'b1', timestamp: day(15), customType: 'tool_execution_start', data: { toolCallId: 'toolu_9', toolName: 'edit', args: { path: privateText } } },
+    { type: 'custom', id: 'c2', parentId: 'c1', timestamp: day(15), customType: 'tool_approval_requested', data: { toolCallId: 'toolu_9', toolName: 'edit' } },
+    { type: 'custom_message', id: 'c3', parentId: 'c2', timestamp: day(15), customType: 'ext', content: [{ type: 'toolCall', id: 'x', name: 'nope' }], display: true },
+    { type: 'compaction', id: 'c4', parentId: 'c3', timestamp: day(15), summary: privateText, firstKeptEntryId: 'a1', tokensBefore: 5 },
+    { type: 'message', id: 'u2', parentId: 'c4', timestamp: day(15), message: { role: 'user', content: [{ type: 'toolCall', id: 'y', name: 'nope' }] } },
+    result('r9', 'u2', day(15), 'gone', 'write'),
+    // A call whose entry has no usable time cannot be placed.
+    turn('a6', 'r9', privateText, [['toolu_12', 'write']], null)];
+  await write(root, `${project}/2026-01-02T09-00-00-000Z_tools.jsonl`, lines);
+  const { toolEvents, events, diagnostics } = await scan(root);
+  assert.deepEqual(toolEvents.map(event => [event.name, event.mcpServer, event.timestamp]), [
+    ['read', null, day(10)], ['mcp__docs__search', 'docs', day(10)], ['codemode', null, day(11)],
+    ['mcp__radius__list_devices', 'radius', '2026-01-02T11:00:05.000Z'], ['bash', null, '2026-01-02T11:00:05.000Z'], ['read', null, '2026-01-02T11:00:05.000Z'],
+    ['bash', null, day(12)], ['bash', null, day(12)], ['grep', null, day(12)], ['find', null, day(12)], ['bash', null, day(13)],
+    ['edit', null, day(14)], ['unknown', null, day(14)], ['unknown', null, day(14)]]);
+  assert.equal(new Set(toolEvents.map(event => event.id)).size, 14);
+  assert.ok(toolEvents.every(event => event.agent === 'pi' && event.sessionId === hash('pi', 'tools') && event.machineId === 'local-machine'));
+  assert.equal(diagnostics.invalidToolRecords, 1);
+  // Tool calls change nothing about the tokens: the tool's own usage on a result is still not read.
+  assert.deepEqual(events.map(event => event.tokens.input), [100, 100, 100, 100]);
+
+  // The same file in a second place, under another project and with another reply added, is the same calls plus one.
+  const second = await tree(t);
+  await write(second, 'elsewhere/2026-01-02T09-00-00-000Z_tools.jsonl', [...lines.slice(0, -1), turn('a7', 'r9', day(16), [['toolu_13', 'ls']])]);
+  const again = await scan(second);
+  assert.deepEqual(again.toolEvents.slice(0, 14).map(event => event.id), toolEvents.map(event => event.id));
+  assert.equal(mergeToolEvents(toolEvents, again.toolEvents, (await scan(root)).toolEvents).length, 15);
+});
+
+test('oh-my-pi names an MCP tool\'s server from its result and tells typed words from sent ones', async t => {
+  const root = await tree(t);
+  const sent = (id, parent, time, extra, role = 'user') => ({ type: 'message', id, parentId: parent, timestamp: time,
+    message: { role, content: [{ type: 'text', text: 'thanks' }], timestamp: Date.parse(time), ...extra } });
+  await write(root, '-work/2026-01-02T09-00-00-000Z_main.jsonl', [title, header('main', day(9)),
+    sent('u1', null, day(10), { attribution: 'user' }),
+    // One underscore joins server and tool, so only the result's details say that the server is "my-notes".
+    turn('a1', 'u1', day(10), [['toolu_1', 'mcp__my_notes_find_all'], ['toolu_2', 'task']]),
+    { type: 'custom', id: 'c1', parentId: 'a1', timestamp: day(10), customType: 'tool_execution_start', data: { toolCallId: 'toolu_1', toolName: 'mcp__my_notes_find_all', startedAt: day(10) } },
+    result('r1', 'c1', day(10), 'toolu_1', 'mcp__my_notes_find_all', { details: { serverName: 'my-notes', mcpToolName: 'find_all', rawContent: [{ type: 'text', text: privateText }] } }),
+    // Another tool's details are not a server's name.
+    result('r2', 'r1', day(10), 'toolu_2', 'task', { details: { serverName: 'not-a-server', results: [{ output: privateText }] } }),
+    // Sent in the user's name by the harness or an agent, or typed before attribution existed.
+    sent('u2', 'r2', day(11), { attribution: 'agent' }),
+    sent('u3', 'u2', day(11), { attribution: 'user', synthetic: true }),
+    sent('u4', 'u3', day(11), { attribution: 'agent', synthetic: true }, 'developer'),
+    { type: 'custom_message', id: 'u5', parentId: 'u4', timestamp: day(11), customType: 'skill-prompt', content: 'thanks', display: true, attribution: 'user' },
+    sent('u6', 'u5', day(12), {}),
+    // A call that was cut off before its result is the same tool, so the same server; a search Anthropic ran is a call too.
+    turn('a2', 'u6', day(13), [], counts(100), { content: [
+      { type: 'toolCall', id: 'toolu_3', name: 'mcp__my_notes_find_all', arguments: { q: privateText } },
+      { type: 'anthropicServerTool', block: { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: privateText } } },
+      { type: 'anthropicServerTool', block: { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: privateText } },
+      { type: 'toolCall', id: 'toolu_4', name: 'mcp__other_thing', arguments: {} }] })]);
+  // The subagent the task call started: its task is not typed, its tool calls are its own.
+  await write(root, '-work/2026-01-02T09-00-00-000Z_main/Scout.jsonl', [title, header('scout', day(10)),
+    { type: 'session_init', id: 'i1', parentId: null, timestamp: day(10), systemPrompt: [privateText], task: privateText, tools: ['read'], parentToolCallId: 'toolu_2' },
+    sent('u1', 'i1', day(10), { attribution: 'agent' }), sent('u2', 'u1', day(10), { attribution: 'user' }),
+    turn('a1', 'u2', day(10), [['toolu_1', 'read']], counts(40))]);
+  const { toolEvents, activityEvents, events } = await scan(root, 'oh-my-pi');
+  const sessions = new Map(['main', 'scout'].map(name => [hash('oh-my-pi', name), name]));
+  assert.deepEqual(toolEvents.map(event => [sessions.get(event.sessionId), event.timestamp, event.name, event.mcpServer]).sort(), [
+    ['main', day(10), 'mcp__my_notes_find_all', 'my-notes'], ['main', day(10), 'task', null], ['main', day(13), 'mcp__my_notes_find_all', 'my-notes'],
+    ['main', day(13), 'mcp__other_thing', null], ['main', day(13), 'web_search', null], ['scout', day(10), 'read', null]].sort());
+  assert.ok(toolEvents.every(event => event.agent === 'oh-my-pi'));
+  assert.equal(new Set(toolEvents.map(event => event.id)).size, 6);
+  assert.deepEqual(activityEvents.map(event => [event.sessionId, event.timestamp]), [[hash('oh-my-pi', 'main'), day(10)], [hash('oh-my-pi', 'main'), day(12)]]);
+  assert.deepEqual(kept(events, 'oh-my-pi', ['main', 'scout']), [['main', 100], ['main', 100], ['scout', 40]]);
+});
+
+test('Pi leaves the tool calls a fork copied to its parent', async t => {
+  const root = await tree(t);
+  const nested = { nestedCalls: { complete: true, calls: [{ id: 'toolu_2/1', name: 'mcp__docs__search', status: 'ok' }] } };
+  // The history both files share ends with a script's result and a reply that was cut short before any usage.
+  const shared = [said('u1', null, day(10), 'thank you'), turn('a1', 'u1', day(10), [['toolu_1', 'read']], counts(100, 10, 20, 3, 0.5)),
+    result('r1', 'a1', day(10), 'toolu_1', 'read'), turn('a2', 'r1', day(11), [['toolu_2', 'codemode']], counts(200, 10, 20, 3, 0.5)),
+    result('r2', 'a2', day(11), 'toolu_2', 'codemode', nested), turn('a3', 'r2', day(12), [['toolu_3', 'edit']], null, { stopReason: 'aborted' }),
+    said('u2', 'a3', day(12), 'thanks anyway')];
+  const parent = await write(root, '--work--/2026-01-02T09-00-00-000Z_parent.jsonl', [header('parent', day(9)), ...shared,
+    turn('a4', 'u2', day(13), [['toolu_4', 'write']], counts(300, 10, 20, 3, 0.5))]);
+  // Pi names the parent by path and copies its entries as they are.
+  await write(root, '--work--/2026-01-02T14-00-00-000Z_fork.jsonl', [header('fork', day(14), parent), ...shared,
+    turn('b1', 'u2', day(15), [['toolu_1', 'bash']], counts(400, 10, 20, 3, 0.5)), result('s1', 'b1', day(15), 'toolu_1', 'bash', nested)]);
+  // An oh-my-pi /tan clone: the inherited entries cost nothing there, and its own start after the mark.
+  const free = entry => entry.message.usage ? { ...entry, message: { ...entry.message, usage: { ...entry.message.usage, cost: { total: 0 } } } } : entry;
+  await write(root, '--work--/2026-01-02T09-00-00-000Z_parent/tan.jsonl', [title, header('tan', day(16), 'parent', { inheritedThroughEntryId: 'u2' }),
+    ...shared.map(free), turn('t1', 'u2', day(17), [['toolu_5', 'grep']], counts(500, 10, 20, 3, 0.5))]);
+  // Were a copy ever written under new ids, what precedes its last copied model call would still be the parent's,
+  // the calls listed on that call's result included.
+  await write(root, '--work--/2026-01-02T14-00-00-000Z_renamed.jsonl', [header('renamed', day(14), parent), said('x1', null, day(10), 'thank you'),
+    turn('x2', 'x1', day(10), [['other_1', 'read']], counts(100, 10, 20, 3, 0.5)), result('x3', 'x2', day(10), 'other_1', 'read'),
+    turn('x4', 'x3', day(11), [['other_2', 'codemode']], counts(200, 10, 20, 3, 0.5)),
+    result('x5', 'x4', day(11), 'other_2', 'codemode', { nestedCalls: { complete: true, calls: [{ id: 'other_2/1', name: 'mcp__docs__search', status: 'ok' }] } }),
+    turn('x6', 'x5', day(19), [['other_3', 'ls']], counts(600, 10, 20, 3, 0.5))]);
+  // A fork whose parent is not in the store keeps what it copied: it is the only record of it.
+  await write(root, '--work--/2026-01-02T18-00-00-000Z_orphan.jsonl', [header('orphan', day(18), 'gone'), ...shared.slice(0, 2)]);
+  for (const agent of ['pi', 'oh-my-pi']) {
+    const { events, toolEvents, activityEvents } = await scan(root, agent);
+    const names = ['parent', 'fork', 'tan', 'orphan', 'renamed'];
+    assert.deepEqual(kept(events, agent, names), [['fork', 400], ['orphan', 100], ['parent', 100], ['parent', 200], ['parent', 300],
+      ['renamed', 600], ['tan', 500]]);
+    assert.deepEqual(called(toolEvents, agent, names), [['fork', 'bash', day(15)], ['fork', 'mcp__docs__search', day(15)], ['orphan', 'read', day(10)],
+      ['parent', 'read', day(10)], ['parent', 'codemode', day(11)], ['parent', 'mcp__docs__search', day(11)], ['parent', 'edit', day(12)],
+      ['parent', 'write', day(13)], ['renamed', 'ls', day(19)], ['tan', 'grep', day(17)]]);
+    // Both thank-yous were typed in the parent, and the orphan's copy of the first is the only one it has.
+    assert.deepEqual(activityEvents.map(event => [event.sessionId, event.timestamp]).sort(),
+      [[hash(agent, 'orphan'), day(10)], [hash(agent, 'parent'), day(10)], [hash(agent, 'parent'), day(12)]].sort());
+  }
 });
 
 test('Pi and oh-my-pi roots', () => {

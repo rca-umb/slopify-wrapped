@@ -1,4 +1,4 @@
-import { currency, number, percent, politeness } from './presentation.js';
+import { currency, number, percent, politeness, rudeness } from './presentation.js';
 
 // The Wrapped as an ordered list of screens. Each screen is plain data, built
 // only from the recap summary, so the page and the share images cannot show
@@ -116,13 +116,24 @@ export function buildStory(summary) {
     }
   }
 
-  if (activity?.gratitudeTurns > 0) {
-    const thanks = politeness(s);
-    const favorite = activity.gratitudeAgents[0];
-    add({ id: 'polite', theme: 'pink', layout: 'hero', eyebrow: 'HOW POLITE!', hero: whole(thanks.turns),
-      lines: `${plural(thanks.turns, 'time')} you said thanks to an agent.`,
-      facts: [...(favorite ? [{ label: 'MOST THANKED', value: `${agentLabel(favorite.name)} · ${number(favorite.turns)}` }] : []),
-        { label: 'SESSIONS WITH A THANK-YOU', value: number(activity.gratitudeSessions) }] });
+  const polite = politeness(s);
+  if (polite.turns > 0) {
+    const favorite = activity.politeAgents[0];
+    const words = [polite.pleases && 'please', polite.thanks && 'thanks'].filter(Boolean).join(' or ');
+    add({ id: 'polite', theme: 'pink', layout: 'hero', eyebrow: 'HOW POLITE!', hero: whole(polite.turns),
+      lines: `${plural(polite.turns, 'time')} you said ${words} to an agent.`,
+      facts: [{ label: 'PLEASE', value: number(polite.pleases) }, { label: 'THANK YOU', value: number(polite.thanks) },
+        ...(favorite ? [{ label: 'MOST POLITE TO', value: `${agentLabel(favorite.name)} · ${number(favorite.turns)}` }] : [])] });
+  }
+
+  const rude = rudeness(s);
+  if (rude.turns > 0) {
+    const target = activity.swearAgents[0];
+    add({ id: 'rude', theme: 'coral', layout: 'hero', eyebrow: 'HOW RUDE!', hero: whole(rude.turns),
+      lines: `${plural(rude.turns, 'time')} you swore in a prompt.`,
+      facts: [...(target ? [{ label: 'MOST SWORN AT', value: `${agentLabel(target.name)} · ${number(target.turns)}` }] : []),
+        { label: 'SESSIONS WITH A SWEAR', value: number(activity.swearSessions) },
+        ...(polite.turns ? [{ label: 'PLEASE AND THANK YOU', value: number(polite.turns) }] : [])] });
   }
 
   if (history?.earlyAdopter) {

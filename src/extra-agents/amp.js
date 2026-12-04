@@ -1,3 +1,5 @@
+// Amp is closed source. The format follows ccusage's reader (https://github.com/ryoppippi/ccusage at c415dd4)
+// and has not been checked against a real thread file. Tool calls and typed messages are not read.
 import { join } from 'node:path';
 import { count, timestamp, total } from '../core.js';
 import { addUsage, bareModel, files, records } from './io.js';

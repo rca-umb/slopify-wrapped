@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { clineRoots, scanCline } from '../src/extra-agents/cline.js';
-import { hash, mergeEvents } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents } from '../src/core.js';
+import { mergeActivityEvents } from '../src/activity.js';
 import { estimateUsd } from '../src/pricing.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
@@ -99,7 +100,8 @@ test('Cline extension tasks give one event per finished request, with its own ca
   assert.equal(new Set(events.map(event => event.id)).size, events.length);
   assert.equal(estimateUsd(events[0]), 0.002);
   assert.ok(estimateUsd(events[3]) > 0);
-  assert.deepEqual([toolEvents, activityEvents], [[], []]);
+  // The one row that asks to read a file is a tool call; the model's own text is not typed by anyone.
+  assert.deepEqual([toolEvents.map(event => [event.name, event.timestamp]), activityEvents], [[['readFile', iso(0)]], []]);
   assert.deepEqual(diagnostics, { files: 1, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 0,
     unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 });
 });
@@ -288,4 +290,347 @@ test('CLINE_DATA_DIR replaces the default roots with a comma-separated list', ()
   assert.deepEqual(clineRoots('/home/someone', { CLINE_DATA_DIR: ' ~/.cline , /mnt/storage/saoudrizwan.claude-dev,, ~ ,~/.cline, ~other' }, 'linux'),
     ['/home/someone/.cline', '/mnt/storage/saoudrizwan.claude-dev', '/home/someone', '~other']);
   assert.deepEqual(clineRoots(undefined, { CLINE_DATA_DIR: '~/.cline,/data' }, 'linux'), ['/data']);
+});
+
+// Extension rows, as Task.ask and Task.say write them.
+const row = (seconds, type, kind, text, rest = {}) => ({ ts: start + seconds * 1000, type, [type]: kind, text,
+  conversationHistoryIndex: 3, ...(type === 'say' ? { modelInfo: { providerId: 'anthropic', modelId: 'claude-sonnet-4-5', mode: 'act' } } : {}), ...rest });
+const shown = (seconds, type, tool, rest) => row(seconds, type, 'tool',
+  JSON.stringify({ tool, path: privateText, content: privateText, diff: privateText, operationIsLocatedInWorkspace: true }), rest);
+const mcp = (seconds, type, detail) => row(seconds, type, 'use_mcp_server', JSON.stringify({ arguments: privateText, uri: privateText, ...detail }));
+const calls = events => events.map(event => [event.name, event.mcpServer, event.timestamp]);
+
+test('Cline extension tasks count the row that shows a tool call, once, whether it was asked or auto-approved', async t => {
+  const root = await tree(t);
+  await put(root, 'tasks/task-a/ui_messages.json', [
+    row(0, 'say', 'task', privateText),
+    request(1, used(10, 1)),
+    // Approved by hand: the ask is the call. Since 3.78 the finished read is logged again.
+    shown(2, 'ask', 'readFile'),
+    row(3, 'say', 'user_feedback', privateText),
+    row(4, 'say', 'hook_status', JSON.stringify({ hookName: 'PreToolUse', toolName: 'read_file', status: 'completed' })),
+    shown(5, 'say', 'readFile', { text: JSON.stringify({ tool: 'readFile', path: privateText, readLineStart: 1, readLineEnd: 9 }) }),
+    // Auto-approved in the same request: a call of its own, as is a second ask.
+    shown(6, 'say', 'readFile'),
+    shown(7, 'ask', 'readFile'),
+    request(8, used(10, 1)),
+    // Before 3.78 nothing repeated an ask, so a read in the next request is another call.
+    shown(9, 'say', 'readFile'),
+    shown(10, 'say', 'listFilesRecursive'),
+    shown(11, 'ask', 'editedExistingFile'),
+    shown(11, 'ask', 'newFileCreated'),
+    shown(12, 'say', 'searchFiles'),
+    // Still streaming, damaged, nameless or not a call at all.
+    shown(13, 'ask', 'fileDeleted', { partial: true }),
+    row(13, 'ask', 'tool', '{damaged'),
+    row(13, 'say', 'tool', JSON.stringify({ path: privateText })),
+    row(13, 'say', 'tool', JSON.stringify([{ tool: 'readFile' }])),
+    row(13, 'say', 'tool', undefined),
+    row(13, 'say', 'user_feedback_diff', JSON.stringify({ tool: 'editedExistingFile', path: privateText, diff: privateText })),
+    row(13, 'say', 'constructor', privateText),
+    row(13, 'ask', 'toString', privateText),
+    // A shell command, and what it printed.
+    row(14, 'ask', 'command', privateText),
+    row(15, 'ask', 'command_output', privateText),
+    row(16, 'say', 'command_output', privateText),
+    row(17, 'say', 'command', privateText),
+    row(17, 'ask', 'command', privateText, { partial: true }),
+    // The browser: one launch, two actions, and their screenshots.
+    row(18, 'say', 'browser_action_launch', privateText),
+    row(19, 'say', 'browser_action_result', JSON.stringify({ screenshot: privateText })),
+    row(20, 'say', 'browser_action', JSON.stringify({ action: 'click', coordinate: privateText })),
+    row(21, 'say', 'browser_action', JSON.stringify({ action: 'close' })),
+    row(22, 'ask', 'browser_action_launch', privateText),
+    // MCP goes through two wrapper tools; the server is named beside the arguments.
+    mcp(23, 'ask', { serverName: 'github', type: 'use_mcp_tool', toolName: privateText }),
+    row(24, 'say', 'mcp_server_request_started', ''),
+    row(25, 'say', 'mcp_server_response', privateText),
+    row(25, 'say', 'mcp_notification', privateText),
+    mcp(26, 'say', { serverName: ' linear ', type: 'access_mcp_resource' }),
+    mcp(27, 'say', { type: 'use_mcp_tool', toolName: privateText }),
+    mcp(27, 'say', { serverName: 'github', type: privateText }),
+    { ...mcp(27, 'ask', { serverName: 'github', type: 'use_mcp_tool' }), partial: true },
+    // The tools that only talk: each writes one row of its own kind.
+    row(28, 'ask', 'followup', JSON.stringify({ question: privateText, options: [privateText] })),
+    row(29, 'ask', 'plan_mode_respond', JSON.stringify({ response: privateText })),
+    row(30, 'say', 'completion_result', privateText),
+    row(31, 'ask', 'completion_result', ''),
+    row(32, 'ask', 'new_task', privateText),
+    row(33, 'ask', 'condense', privateText),
+    row(34, 'ask', 'report_bug', privateText),
+    row(35, 'say', 'use_subagents', JSON.stringify({ prompts: [privateText] })),
+    row(36, 'say', 'subagent', JSON.stringify({ status: 'completed', toolCalls: 9, items: [{ prompt: privateText, latestToolCall: privateText }] })),
+    row(37, 'say', 'load_mcp_documentation', ''),
+    row(38, 'say', 'generate_explanation', JSON.stringify({ title: privateText, status: 'complete' })),
+    // Neither asks nor says of these kinds are calls.
+    row(39, 'say', 'followup', privateText),
+    row(39, 'say', 'new_task', privateText),
+    row(39, 'ask', 'browser_action', privateText),
+    row(39, 'ask', 'resume_task', ''),
+    row(39, 'say', 'text', privateText),
+    row(39, 'say', 'reasoning', privateText),
+    // A call needs a time of its own.
+    { ...shown(40, 'say', 'webFetch'), ts: undefined },
+    { ...row(40, 'ask', 'command', privateText), ts: String(start) },
+  ]);
+  const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
+  assert.equal(events.length, 2);
+  assert.deepEqual(calls(toolEvents), [
+    ['readFile', null, iso(2)], ['readFile', null, iso(6)], ['readFile', null, iso(7)], ['readFile', null, iso(9)],
+    ['listFilesRecursive', null, iso(10)], ['editedExistingFile', null, iso(11)], ['newFileCreated', null, iso(11)], ['searchFiles', null, iso(12)],
+    ['execute_command', null, iso(14)], ['execute_command', null, iso(17)],
+    ['browser_action', null, iso(18)], ['browser_action', null, iso(20)], ['browser_action', null, iso(21)], ['browser_action', null, iso(22)],
+    ['use_mcp_tool', 'github', iso(23)], ['access_mcp_resource', 'linear', iso(26)], ['use_mcp_tool', null, iso(27)],
+    ['ask_followup_question', null, iso(28)], ['plan_mode_respond', null, iso(29)], ['attempt_completion', null, iso(30)],
+    ['new_task', null, iso(32)], ['condense', null, iso(33)], ['report_bug', null, iso(34)], ['use_subagents', null, iso(35)],
+    ['load_mcp_documentation', null, iso(37)], ['generate_explanation', null, iso(38)],
+  ]);
+  assert.ok(toolEvents.every(event => event.agent === 'cline' && event.machineId === 'local-machine' && event.sessionId === events[0].sessionId));
+  assert.equal(new Set(toolEvents.map(event => event.id)).size, toolEvents.length);
+  // A row is named by its time and its place among the calls of that millisecond: no tool name, no argument.
+  assert.equal(toolEvents[0].id, hash('cline', 'tool-call', ['task:task-a', 'tool', start + 2000, 0]));
+  assert.equal(toolEvents[6].id, hash('cline', 'tool-call', ['task:task-a', 'tool', start + 11000, 1]));
+  assert.deepEqual(activityEvents, []);
+  assert.equal(diagnostics.invalidToolRecords, 2);
+  assert.equal(diagnostics.invalidRecords, 0);
+});
+
+test('Cline extension tasks count a thank-you in the task and in typed feedback only', async t => {
+  const root = await tree(t);
+  await put(root, 'tasks/task-a/ui_messages.json', [
+    row(0, 'say', 'task', `thanks for last time. ${privateText}`),
+    { ...request(1, used(10, 1)), text: JSON.stringify({ request: `<task>\nthank you ${privateText}\n</task>`, ...used(10, 1) }) },
+    row(2, 'say', 'text', 'thanks, that helps'),
+    row(3, 'ask', 'followup', JSON.stringify({ question: 'thank you?', options: ['thanks'], selected: 'thanks' })),
+    // Feedback typed while rejecting a tool, twice within one millisecond.
+    shown(4, 'ask', 'editedExistingFile'),
+    row(5, 'say', 'user_feedback', `no, thank you. ${privateText}`),
+    row(5, 'say', 'user_feedback', 'thx'),
+    row(6, 'say', 'user_feedback', `${privateText} without the word`),
+    row(7, 'say', 'user_feedback', 'thanks', { partial: true }),
+    row(8, 'say', 'user_feedback', '<environment_details>thanks</environment_details>'),
+    row(9, 'say', 'user_feedback', undefined, { images: [privateText] }),
+    row(10, 'say', 'user_feedback_diff', JSON.stringify({ tool: 'editedExistingFile', diff: 'thanks' })),
+    row(11, 'say', 'command_output', 'thanks'),
+    row(12, 'say', 'completion_result', 'thank you'),
+    row(13, 'ask', 'user_feedback', 'thanks'),
+    row(14, 'say', 'hook_output_stream', 'thanks'),
+    { ...row(15, 'say', 'user_feedback', 'thanks'), ts: undefined },
+  ]);
+  const { activityEvents, toolEvents, diagnostics } = await scan(root);
+  assert.deepEqual(activityEvents.map(event => [event.kind, event.timestamp, event.mode]),
+    [['gratitude', iso(0), null], ['gratitude', iso(5), null], ['gratitude', iso(5), null]]);
+  assert.ok(activityEvents.every(event => event.agent === 'cline' && event.sessionId === hash('cline', 'task:task-a')));
+  assert.equal(activityEvents[1].id, hash('cline', 'gratitude', 'task:task-a', `${start + 5000} 0`));
+  assert.equal(activityEvents[2].id, hash('cline', 'gratitude', 'task:task-a', `${start + 5000} 1`));
+  assert.deepEqual(toolEvents.map(event => event.name), ['ask_followup_question', 'editedExistingFile', 'attempt_completion']);
+  assert.equal(diagnostics.invalidRecords, 0);
+});
+
+// CLI transcript messages, as the session store writes them.
+const said = (seconds, id, content, rest = {}) => ({ id, role: 'user', content, ts: start + seconds * 1000, ...rest });
+const typedIn = (text, mode = 'act') => [{ type: 'text', text: `<user_input mode="${mode}">${text}</user_input>` }];
+const use = (id, name) => ({ type: 'tool_use', id, name, input: { path: privateText, command: privateText } });
+const result = (seconds, id, call, name) => said(seconds, id, [{ type: 'tool_result', tool_use_id: call, name, content: `thanks ${privateText}` }]);
+const answer = (seconds, id, content, rest = {}) => ({ id, role: 'assistant', content, ts: start + seconds * 1000,
+  modelInfo: { id: 'claude-sonnet-4-5', provider: 'anthropic' }, ...rest });
+const stored = (session, messages, rest = {}) => ({ version: 1, updated_at: iso(0), agent: 'lead', sessionId: session,
+  origin: { source: 'cli', mode: 'user', sessionId: session }, messages, system_prompt: privateText, ...rest });
+
+test('Cline CLI transcripts count each tool_use block once, and the calls a provider ran by itself', async t => {
+  const root = await tree(t);
+  await put(root, 'data/sessions/session-a/session-a.messages.json', stored('session-a', [
+    said(0, 'msg_u1', typedIn(privateText)),
+    // A call needs no usage of its own.
+    answer(1, 'msg_a1', [{ type: 'thinking', thinking: privateText }, { type: 'text', text: privateText },
+      use('toolu_1', 'read_files'), use('toolu_2', 'run_commands')]),
+    result(2, 'msg_a1_tool_toolu_1', 'toolu_1', 'read_files'),
+    result(2, 'msg_a1_tool_toolu_2', 'toolu_2', 'run_commands'),
+    // An MCP tool is offered as <server>__<tool>; a name that already says mcp__ is passed as it is.
+    answer(3, 'msg_a2', [use('toolu_3', 'github__create_issue'), use('toolu_4', 'mcp__linear__list_issues'), use('toolu_5', 'editor')],
+      { metrics: spent(100, 10, 20, 0) }),
+    // Run by the provider, so kept beside the content with their results.
+    answer(4, 'msg_a3', [{ type: 'text', text: privateText }], { metadata: { modelToolActivities: [
+      { toolCallId: 'srvtoolu_1', toolName: 'web_search', execution: 'provider', input: { query: privateText }, output: privateText },
+      { toolCallId: 'srvtoolu_2', toolName: 'Bash', execution: 'client', input: { command: privateText }, isError: true },
+      { toolName: privateText.repeat(20) }, null, 'text'] } }),
+    // Some providers number their calls from zero in every reply.
+    answer(5, 'msg_a4', [use('call_0', 'read_files')]),
+    answer(6, 'msg_a5', [use('call_0', 'search_codebase')]),
+    // No ID: the message and the block's place stand in. No name: not a call.
+    answer(7, 'msg_a6', [{ type: 'tool_use', name: 'skills', input: {} }, { type: 'tool_use', id: 'toolu_9', input: { name: privateText } },
+      { type: 'tool_use', id: 'toolu_10', name: '  ' }]),
+    // Not calls: a call without a time, a display-only copy, and blocks in a user message.
+    { ...answer(8, 'msg_a7', [use('toolu_11', 'editor')]), ts: undefined },
+    answer(9, 'msg_a8', [use('toolu_12', 'editor')], { metadata: { displayOnly: true } }),
+    said(10, 'msg_u2', [use('toolu_13', 'editor')]),
+    { id: 'msg_x', role: 'tool', ts: start + 11000, content: [use('toolu_14', 'editor')] },
+  ]));
+  const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
+  assert.deepEqual(calls(toolEvents), [
+    ['read_files', null, iso(1)], ['run_commands', null, iso(1)],
+    ['github__create_issue', 'github', iso(3)], ['mcp__linear__list_issues', 'linear', iso(3)], ['editor', null, iso(3)],
+    ['web_search', null, iso(4)], ['Bash', null, iso(4)],
+    ['read_files', null, iso(5)], ['search_codebase', null, iso(6)], ['skills', null, iso(7)],
+  ]);
+  assert.ok(toolEvents.every(event => event.agent === 'cline' && event.sessionId === hash('cline', 'cli:session-a')));
+  assert.equal(toolEvents[0].id, hash('cline', 'tool-call', ['cli:session-a', 'tool', 'toolu_1', 0]));
+  assert.equal(toolEvents[8].id, hash('cline', 'tool-call', ['cli:session-a', 'tool', 'call_0', 1]));
+  assert.equal(toolEvents[9].id, hash('cline', 'tool-call', ['cli:session-a', 'tool in', 'msg_a6', 0]));
+  assert.equal(new Set(toolEvents.map(event => event.id)).size, 10);
+  assert.deepEqual(events.map(event => [event.tokens.input, event.sessionId]), [[80, toolEvents[0].sessionId]]);
+  assert.deepEqual(activityEvents, []);
+  assert.equal(diagnostics.invalidToolRecords, 1);
+});
+
+test('Cline CLI transcripts count a thank-you inside the user_input wrapper, not in what the runtime writes around it', async t => {
+  const root = await tree(t);
+  const notice = '<mode_notice>The user switched from plan mode to act mode before sending this message.</mode_notice>';
+  await put(root, 'sessions/session-a/session-a.messages.json', stored('session-a', [
+    said(0, 'msg_u1', typedIn(`thanks! now ${privateText}`)),
+    said(1, 'msg_u2', [{ type: 'text', text: `${notice}\n<user_input mode="act">thank you</user_input>` }]),
+    // Older transcripts, and a prompt sent while the agent was running, are not wrapped.
+    said(2, 'msg_u3', 'thx'),
+    said(3, 'msg_u4', [{ type: 'text', text: 'ok, thanks' }, { type: 'image', data: privateText, mediaType: 'image/png' }], { metadata: { userRunSpan: 0 } }),
+    // An attached file and a command's instructions are not typed.
+    said(4, 'msg_u5', [{ type: 'text', text: `<user_input mode="plan">${privateText}</user_input>\n<file_content path="${privateText}">\nthanks\n</file_content>` },
+      { type: 'file', path: privateText, content: 'thanks' }]),
+    said(5, 'msg_u6', typedIn(`<user_command slash="review">thanks for ${privateText}</user_command> ${privateText}`)),
+    said(6, 'msg_u7', [{ type: 'text', text: `<user_command slash="team">thank you ${privateText}</user_command>` }]),
+    // Written by the runtime in the user's name.
+    result(7, 'msg_a1_tool_toolu_1', 'toolu_1', 'read_files'),
+    said(8, 'msg_u8', [{ type: 'tool_result', tool_use_id: 'toolu_2', name: 'editor', content: privateText }, { type: 'text', text: 'thanks' }]),
+    said(9, 'msg_u9', [{ type: 'text', text: 'thanks' }], { metadata: { kind: 'compaction_summary', userRunSpan: 4 } }),
+    said(10, 'msg_u10', [{ type: 'text', text: 'thanks' }], { metadata: { kind: 'completion_reminder', userRunSpan: 0 } }),
+    said(11, 'msg_u11', [{ type: 'text', text: 'thanks' }], { metadata: { userRunSpan: 0, displayRole: 'system' } }),
+    said(12, 'msg_u12', [{ type: 'text', text: 'thanks' }], { metadata: { displayOnly: true } }),
+    said(13, 'msg_u13', typedIn(`[TASK RESUMPTION] thanks ${privateText}`)),
+    said(14, 'msg_u14', typedIn(`System-delivered teammate async run updates:\nthanks ${privateText}`)),
+    said(15, 'msg_u15', typedIn('The user approved switching to act mode. Continue with the approved plan now. thanks')),
+    // Not the user, no ID of its own, or no time.
+    answer(16, 'msg_a2', [{ type: 'text', text: 'thanks' }]),
+    said(17, undefined, typedIn('thanks')),
+    said(17, '  ', typedIn('thanks')),
+    { ...said(18, 'msg_u16', typedIn('thanks')), ts: undefined },
+    said(19, 'msg_u17', typedIn(privateText)),
+    said(20, 'msg_u18', undefined),
+    // An unclosed wrapper is read as it stands, and so opens with a tag.
+    said(21, 'msg_u19', '<user_input mode="act">thanks'),
+  ]));
+  const { activityEvents, toolEvents, diagnostics } = await scan(root);
+  assert.deepEqual(activityEvents.map(event => [event.kind, event.timestamp]),
+    [['gratitude', iso(0)], ['gratitude', iso(1)], ['gratitude', iso(2)], ['gratitude', iso(3)]]);
+  assert.ok(activityEvents.every(event => event.agent === 'cline' && event.sessionId === hash('cline', 'cli:session-a')));
+  assert.equal(activityEvents[0].id, hash('cline', 'gratitude', 'cli:session-a', 'msg_u1'));
+  assert.deepEqual(toolEvents, []);
+  assert.equal(diagnostics.invalidRecords, 0);
+});
+
+test('Cline counts tool calls and thank-yous once however many roots and layouts reach a task', async t => {
+  const root = await tree(t);
+  const home = join(root, '.cline');
+  const task = [row(0, 'say', 'task', 'thanks'), request(1, used(8, 4)), shown(2, 'ask', 'readFile'), shown(3, 'say', 'readFile'),
+    row(4, 'say', 'command', privateText), row(5, 'say', 'user_feedback', 'thank you')];
+  const session = stored('same-id', [said(0, 'msg_u1', typedIn('thanks')), answer(1, 'msg_a1', [use('toolu_1', 'editor')], { metrics: spent(50, 5) })]);
+  await put(home, 'data/tasks/same-id/ui_messages.json', task);
+  await put(home, 'data/sessions/same-id/same-id.messages.json', session);
+  // An editor's copy of the task that has since gone further.
+  const editor = join(root, 'Cursor', 'User', 'globalStorage', 'saoudrizwan.claude-dev');
+  await put(editor, 'tasks/same-id/ui_messages.json', [...task, shown(6, 'say', 'searchFiles'), row(7, 'say', 'user_feedback', 'thx')]);
+
+  const once = await scan(home);
+  assert.deepEqual(once.toolEvents.map(event => event.name), ['readFile', 'execute_command', 'editor']);
+  assert.equal(once.activityEvents.length, 3);
+  // ~/.cline and ~/.cline/data reach the same files through two layouts each.
+  const twice = await scan(home, join(home, 'data'), home);
+  assert.equal(twice.toolEvents.length, 9);
+  assert.equal(twice.activityEvents.length, 9);
+  assert.equal(twice.events.length, 6);
+  assert.deepEqual(mergeToolEvents(twice.toolEvents).map(event => event.id).sort(), once.toolEvents.map(event => event.id).sort());
+  assert.deepEqual(mergeActivityEvents(twice.activityEvents).map(event => event.id).sort(), once.activityEvents.map(event => event.id).sort());
+
+  const all = await scan(home, join(home, 'data'), editor);
+  assert.deepEqual(mergeToolEvents(all.toolEvents).map(event => event.name), ['editor', 'readFile', 'execute_command', 'searchFiles']);
+  assert.deepEqual(mergeActivityEvents(all.activityEvents).map(event => event.timestamp), [iso(0), iso(0), iso(5), iso(7)]);
+  assert.equal(mergeEvents(all.events).length, 2);
+});
+
+test('Cline leaves the history a forked or restarted CLI session inherited to the session it came from', async t => {
+  const root = await tree(t);
+  const history = [
+    said(0, 'msg_u1', typedIn('thanks')),
+    answer(1, 'msg_a1', [use('toolu_1', 'read_files')], { metrics: spent(100, 10, 20, 0, { cost: 0.01 }) }),
+    result(2, 'msg_a1_tool_toolu_1', 'toolu_1', 'read_files'),
+    answer(3, 'msg_a2', [{ type: 'text', text: privateText }], { metrics: spent(200, 20) }),
+  ];
+  await put(root, 'data/sessions/1790000000000_aaaaa/1790000000000_aaaaa.messages.json', stored('1790000000000_aaaaa', history));
+  // The fork starts as a copy, message for message, and then goes its own way.
+  await put(root, 'data/sessions/1790000000500_bbbbb/1790000000500_bbbbb.messages.json', stored('1790000000500_bbbbb', [...history,
+    said(10, 'msg_u2', typedIn('thank you')),
+    answer(11, 'msg_a3', [use('toolu_2', 'editor'), use('toolu_1', 'read_files')], { metrics: spent(300, 30) }),
+  ]));
+  // Not a copy: an ID that another session happens to use at another time.
+  await put(root, 'data/sessions/1790000000900_ccccc/1790000000900_ccccc.messages.json', stored('1790000000900_ccccc', [
+    said(20, 'msg_u1', typedIn('thanks')),
+    answer(21, 'msg_a1', [use('toolu_1', 'read_files')], { metrics: spent(400, 40) }),
+  ]));
+  const source = hash('cline', 'cli:1790000000000_aaaaa');
+  const fork = hash('cline', 'cli:1790000000500_bbbbb');
+  const other = hash('cline', 'cli:1790000000900_ccccc');
+  const { events, toolEvents, activityEvents } = await scan(root, join(root, 'data'));
+  assert.deepEqual(mergeEvents(events).map(event => [event.tokens.input, event.sessionId, event.recordedUsd]),
+    [[80, source, 0.01], [200, source, undefined], [300, fork, undefined], [400, other, undefined]]);
+  assert.deepEqual(mergeToolEvents(toolEvents).map(event => [event.timestamp, event.name, event.sessionId]).sort(),
+    [[iso(1), 'read_files', source], [iso(11), 'editor', fork], [iso(11), 'read_files', fork], [iso(21), 'read_files', other]]);
+  assert.deepEqual(mergeActivityEvents(activityEvents).map(event => [event.sessionId, event.timestamp]), [[source, iso(0)], [fork, iso(10)], [other, iso(20)]]);
+});
+
+test('Cline leaves a classic task that the SDK extension resumed to the task files it was converted from', async t => {
+  const root = await tree(t);
+  const warning = 'Warning: this is a legacy conversation, which means tool names may have changed. Please use the most up-to-date tools you are aware of.';
+  await put(root, 'tasks/1790000000000/ui_messages.json', [row(0, 'say', 'task', 'thanks'), request(1, used(100, 10, 5, 5, { cost: 0.02 })),
+    shown(2, 'say', 'readFile'), request(3, used(200, 20))]);
+  // Resumed at 100s: the converted history is stamped with that time, and the task's totals sit on its last reply.
+  await put(root, 'data/sessions/1790000000000/1790000000000.messages.json', stored('1790000000000', [
+    said(100, 'msg_mr1_1', [{ type: 'text', text: `<task>\nthanks\n</task>\n${privateText}` }]),
+    answer(100, 'msg_mr1_2', [use('toolu_old', 'read_file')], { modelInfo: undefined }),
+    result(100, 'msg_mr1_3', 'toolu_old', 'read_file'),
+    answer(100, 'msg_mr1_4', [{ type: 'text', text: privateText }], { metrics: spent(310, 30, 5, 5, { cost: 0.02 }), modelInfo: { id: 'claude-sonnet-4-20250514', provider: 'unknown' } }),
+    said(100, 'msg_mr1_5', [{ type: 'text', text: warning }]),
+    said(101, 'msg_u1', typedIn('thank you')),
+    answer(102, 'msg_a1', [use('toolu_new', 'read_files')], { metrics: spent(50, 5) }),
+  ], { origin: { source: 'vscode', mode: 'user', sessionId: '1790000000000' } }));
+  const { events, toolEvents, activityEvents } = await scan(root);
+  assert.deepEqual(events.map(event => [event.tokens.input, event.timestamp, event.recordedUsd]),
+    [[100, iso(1), 0.02], [200, iso(3), undefined], [50, iso(102), undefined]]);
+  assert.deepEqual(calls(toolEvents), [['readFile', null, iso(2)], ['read_files', null, iso(102)]]);
+  assert.deepEqual(activityEvents.map(event => event.timestamp), [iso(0), iso(101)]);
+});
+
+test('Cline leaves a transcript imported from another agent to that agent, up to the import', async t => {
+  const root = await tree(t);
+  const origin = { source: 'desktop', mode: 'import', sessionId: 'x', trigger: 'claude-code' };
+  const imported = [
+    said(0, 'a1b2c3d4e5f6g7h8i9j0k', [{ type: 'text', text: 'thanks' }]),
+    answer(1, 'b1b2c3d4e5f6g7h8i9j0k', [use('toolu_cc', 'Read')], { metrics: spent(10, 5, 1000, 500, { cost: 0 }) }),
+    answer(2, 'c1b2c3d4e5f6g7h8i9j0k', [use('toolu_cd', 'Bash')], { metrics: spent(900, 5) }),
+  ];
+  const manifest = at => ({ version: 1, session_id: 'x', source: 'desktop', cwd: privateText, prompt: privateText,
+    metadata: { title: privateText, sessionHistoryOrigin: { mode: 'import', trigger: 'claude-code' },
+      importedFrom: { tool: 'claude-code', sourceSessionId: privateText, sourcePath: privateText, importedAt: at } } });
+  // Carried on in Cline after the import.
+  await put(root, 'sessions/resumed/resumed.messages.json', stored('resumed', [...imported,
+    said(200, 'msg_u1', typedIn('thank you')), answer(201, 'msg_a1', [use('toolu_1', 'editor')], { metrics: spent(70, 7) })], { origin }));
+  await put(root, 'sessions/resumed/resumed.json', manifest(iso(100)));
+  // Never touched again, and one whose manifest does not say when it was imported.
+  await put(root, 'sessions/untouched/untouched.messages.json', stored('untouched', imported, { origin }));
+  await put(root, 'sessions/untouched/untouched.json', manifest(iso(100)));
+  await put(root, 'sessions/undated/undated.messages.json', stored('undated', [...imported, answer(201, 'msg_a9', [use('toolu_9', 'editor')], { metrics: spent(70, 7) })], { origin }));
+  await put(root, 'sessions/undated/undated.json', manifest('yesterday'));
+  await put(root, 'sessions/bare/bare.messages.json', stored('bare', imported, { origin }));
+  const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
+  assert.deepEqual(events.map(event => [event.tokens.input, event.timestamp]), [[70, iso(201)]]);
+  assert.deepEqual(calls(toolEvents), [['editor', null, iso(201)]]);
+  assert.deepEqual(activityEvents.map(event => event.timestamp), [iso(200)]);
+  assert.deepEqual([diagnostics.invalidRecords, diagnostics.invalidToolRecords, diagnostics.files], [0, 0, 7]);
 });

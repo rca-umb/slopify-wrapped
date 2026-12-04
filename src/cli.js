@@ -63,7 +63,7 @@ ${MORE_AGENTS.map(([flag, , text]) => `  --${flag} <path>`.padEnd(31) + `${text}
   --no-mcp                    Hide MCP tool and server names, preserving totals
   --exclude-mcp <pattern>     Hide matching MCP server names (repeatable)
   --help                     Show this help
-  --version                  Show the development version
+  --version                  Show the version
 
 No network calls: the page is served to this machine only, and loads nothing else.
 Exports contain allowlisted usage fields, never conversations.

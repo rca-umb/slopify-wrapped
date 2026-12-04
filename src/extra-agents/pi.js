@@ -1,7 +1,8 @@
+// Log format checked against the agent's own source: Pi: https://github.com/badlogic/pi-mono at 10abb0f. oh-my-pi: https://github.com/can1357/oh-my-pi at 95ebe3e.
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { timestamp, total } from '../core.js';
-import { isGratitude } from '../activity.js';
-import { addActivity, addUsage, bareModel, files, records } from './io.js';
+import { manners } from '../activity.js';
+import { addActivity, addTool, addUsage, bareModel, files, records } from './io.js';
 
 const text = value => typeof value === 'string' && value.trim() ? value.trim() : null;
 // A count that is missing or is not a whole number reads as zero.
@@ -46,6 +47,17 @@ function call(record, line) {
     key: JSON.stringify([time, name, tokens.input, tokens.output || surplus, tokens.cacheWrite, tokens.cacheRead, sum + surplus]) };
 }
 
+// The tool calls in what an assistant wrote: a toolCall part, or in oh-my-pi a
+// call to a tool that Anthropic runs itself. Each has an id and a name; the
+// arguments beside them are never opened.
+function* invocations(content) {
+  if (!Array.isArray(content)) return;
+  for (const part of content) {
+    if (part?.type === 'toolCall') yield part;
+    else if (part?.type === 'anthropicServerTool' && part.block?.type === 'server_tool_use') yield part.block;
+  }
+}
+
 function cyclic(parents) {
   const safe = new Set();
   for (const start of parents.keys()) {
@@ -82,10 +94,30 @@ function replayOrders(links, usage) {
   return [branch.reverse(), written];
 }
 
-async function readSession(path, primary, out) {
+async function readSession(path, primary, servers, out) {
   const { diagnostics } = out;
-  const session = { path: resolve(path), header: null, usage: [], thanks: [], inherited: 0, orders: null };
+  const session = { path: resolve(path), header: null, usage: [], thanks: [], tools: [], marks: new Set(), inherited: 0, orders: null };
   const links = [];
+  // The latest call made under each id, for the result that answers it.
+  const issued = new Map();
+  // A fork copies entries whole, so the time of an entry and the id of a call
+  // in it name the same call in every copy. Some models repeat an id from one
+  // reply to the next, or within one, or leave it out: the time keeps replies
+  // apart, and within a reply the place among its calls stands in for the id.
+  const invoke = (kind, calls, at, stamp) => {
+    const time = millis(stamp);
+    const seen = new Set();
+    let place = -1;
+    for (const call of calls) {
+      place++;
+      const own = text(call?.id);
+      const tail = [kind, time, own && !seen.has(own) ? own : place];
+      const row = { line: at, time: stamp, tail, mark: JSON.stringify(tail), name: call?.name, server: null };
+      session.tools.push(row);
+      session.marks.add(row.mark);
+      if (own) { seen.add(own); issued.set(own, row); }
+    }
+  };
   const broken = diagnostics.malformedLines;
   let leading = true, line = -1, known = false, marked = null, boundary = null;
   for await (const record of records(path, diagnostics)) {
@@ -111,11 +143,37 @@ async function readSession(path, primary, out) {
     if (!message || typeof message !== 'object' || (type !== null && type !== 'message')) continue;
     known = true;
     if (message.role === 'user') {
-      // Only the words are tested here; none of them are kept.
-      if (primary && id && isGratitude(message.content)) session.thanks.push({ id, line, time: record.timestamp });
+      // oh-my-pi marks what the harness or another agent sent in the user's
+      // name: a subagent's task, a continuation, a relayed result. Only the
+      // words are tested here; none of them are kept.
+      const typed = message.attribution !== 'agent' && message.synthetic !== true;
+      const kinds = typed && id ? manners(message.content) : [];
+      if (kinds.length) {
+        const mark = JSON.stringify(['said', id, record.timestamp]);
+        session.marks.add(mark);
+        if (primary) session.thanks.push({ id, line, time: record.timestamp, mark, kinds });
+      }
       continue;
     }
-    if (message.role !== 'assistant' || message.usage == null) continue;
+    if (message.role === 'toolResult') {
+      const caller = issued.get(text(message.toolCallId));
+      // oh-my-pi joins an MCP server and its tool with a single underscore, so
+      // the name alone does not say where the server ends. The result does.
+      const server = typeof message.toolName === 'string' && message.toolName.startsWith('mcp__') ? text(message.details?.serverName) : null;
+      if (server) {
+        servers.set(message.toolName, server);
+        if (caller) caller.server = server;
+      }
+      // Pi lists here the calls a tool made to other tools while it ran. That is
+      // how a codemode script reaches MCP tools, which appear nowhere else. They
+      // belong with the reply that started the script, wherever a fork cut the file.
+      const nested = message.nestedCalls?.calls;
+      if (Array.isArray(nested)) invoke('nested', nested, caller?.line ?? line, record.timestamp);
+      continue;
+    }
+    if (message.role !== 'assistant') continue;
+    invoke('tool', invocations(message.content), line, record.timestamp);
+    if (message.usage == null) continue;
     try {
       const row = call(record, line);
       if (row) session.usage.push(row);
@@ -184,7 +242,7 @@ function copiedCalls(sessions) {
   const copied = new Map();
   for (const [index, parent] of parents) {
     if (clear(index) && sessions[index].orders && sessions[parent].orders) {
-      copied.set(index, copiedPrefix(sessions[index], sessions[parent]));
+      copied.set(index, { parent, calls: copiedPrefix(sessions[index], sessions[parent]) });
     }
   }
   return copied;
@@ -194,18 +252,22 @@ function copiedCalls(sessions) {
 // folders beneath. The same reader serves oh-my-pi under its own agent id.
 export async function scanPi(root, out, agent = 'pi') {
   const sessions = [];
+  // MCP tool name -> server, learned from results, for calls that never got one.
+  const servers = new Map();
   for await (const path of files(root, out.diagnostics, name => name.endsWith('.jsonl'), 16)) {
     const parts = relative(root, path).split(sep);
     // pi-subagents keeps debug transcripts here that repeat calls already in the session files.
     if (parts.includes('subagent-artifacts')) continue;
     // Deeper files are subagent runs and clones, where a "user" may be another model: no thank-yous from those.
-    sessions.push(await readSession(path, parts.length <= 2, out));
+    // Their tool calls are made nowhere else, so those count like their tokens do.
+    sessions.push(await readSession(path, parts.length <= 2, servers, out));
   }
   const copied = copiedCalls(sessions);
   sessions.forEach((session, index) => {
     const stem = basename(session.path, '.jsonl');
     const id = session.header?.id ?? stem.slice(stem.indexOf('_') + 1);
-    const skipped = copied.get(index) ?? 0;
+    const fork = copied.get(index);
+    const skipped = fork?.calls ?? 0;
     session.usage.forEach((row, position) => {
       if (position < skipped || !total(row.tokens)) return;
       // Pi writes zero for a model it has no price for, and a /tan clone zeroes
@@ -214,10 +276,16 @@ export async function scanPi(root, out, agent = 'pi') {
       addUsage(out, { agent, session: id, identity: row.id ? [id, 'entry', row.id] : [id, 'call', row.time, row.tokens],
         model: bareModel(row.model ?? 'unknown'), time: row.time, tokens: row.tokens }, priced ? { recordedUsd: row.usd } : {});
     });
-    // What was typed before the last copied call was typed in the parent.
+    // What was typed or called before the last copied call belongs to the parent,
+    // and so does anything else the parent's own file holds.
     const from = skipped ? session.usage[skipped - 1].line : -1;
-    for (const thanks of session.thanks) {
-      if (thanks.line > from) addActivity(out, { agent, session: id, time: thanks.time, kind: 'gratitude', requestId: thanks.id });
+    const own = row => row.line > from && !(fork && sessions[fork.parent].marks.has(row.mark));
+    for (const thanks of session.thanks.filter(own)) {
+      for (const kind of thanks.kinds) addActivity(out, { agent, session: id, time: thanks.time, kind, requestId: thanks.id });
+    }
+    for (const tool of session.tools.filter(own)) {
+      addTool(out, { agent, session: id, identity: [id, ...tool.tail], name: tool.name, time: tool.time,
+        mcpServer: tool.server ?? servers.get(tool.name) ?? null });
     }
   });
 }

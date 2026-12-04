@@ -148,7 +148,7 @@ test('overlapping log roots scan each file once; invalid usage is skipped', asyn
 
 test('import rejects content-bearing documents and does not store them', async t => {
   const { root, run } = await workspace(t);
-  await writeFile(join(root, 'unsafe.json'), JSON.stringify({ schemaVersion: 1, events: [], conversations: 'PRIVATE' }));
+  await writeFile(join(root, 'unsafe.json'), JSON.stringify({ schemaVersion: 3, events: [], toolEvents: [], activityEvents: [], conversations: 'PRIVATE' }));
   const result = run('import', 'unsafe.json');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Invalid stats file/);
@@ -189,7 +189,7 @@ test('tool counts scan all three agents, export with privacy, and deduplicate ac
   assert.ok(!after.stdout.includes('grep_search'));
 });
 
-test('tool/MCP config and flags mask names; legacy imports upgrade without losing usage', async t => {
+test('tool/MCP config and flags mask names; a usage-only import keeps its usage and an older format is refused', async t => {
   const { root, claudeDir, run, flags } = await workspace(t);
   const row = claude();
   row.message.content = [{ type: 'tool_use', id: 'one', name: 'mcp__acme-private__search' },
@@ -204,8 +204,13 @@ test('tool/MCP config and flags mask names; legacy imports upgrade without losin
   await writeFile(join(root, '.slopifyrc'), JSON.stringify({ tools: false, mcp: false, excludeTools: ['B*'], excludeMcp: ['acme-*'] }));
   assert.ok(!run(...flags).stdout.includes('Bash'));
   const exportData = JSON.parse(run('export', ...flags).stdout);
-  await writeFile(join(root, 'legacy.json'), JSON.stringify({ schemaVersion: 1, events: exportData.events }));
-  const imported = run('import', 'legacy.json');
+  // An export from before tools and activity were added is no longer read.
+  await writeFile(join(root, 'old.json'), JSON.stringify({ schemaVersion: 1, events: exportData.events }));
+  const old = run('import', 'old.json');
+  assert.equal(old.status, 1);
+  assert.match(old.stderr, /expected a version 3 Slopify export/);
+  await writeFile(join(root, 'usage.json'), JSON.stringify({ ...exportData, toolEvents: [] }));
+  const imported = run('import', 'usage.json');
   assert.equal(imported.status, 0, imported.stderr);
   const stored = JSON.parse(await readFile(join(root, 'data', 'slopify-wrapped', 'imported.json'), 'utf8'));
   assert.equal(stored.schemaVersion, 3);

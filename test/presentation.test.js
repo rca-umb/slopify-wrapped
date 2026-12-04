@@ -47,8 +47,8 @@ test('every poster keeps labels as text and needs no network, script or font fil
   const summary = { ...stats, models: [{ name: unsafe, tokens: 5 }], weekendModel: { name: unsafe },
     tools: [{ name: unsafe, calls: 3 }], mcpServers: 1, mcpServersMax: 1,
     pricing: { knownUsd: 0.003, recordedUsd: 0, pricedEvents: 1, unpricedEvents: 1, mostExpensiveDay: { date: '2026-12-03', usd: 0.003 } },
-    activity: { gratitudeTurns: 2, gratitudeSessions: 1, gratitudeAgents: [{ name: unsafe, turns: 2 }], handsOffSessions: 0,
-      permissionModes: [{ mode: 'default', sessions: 1 }] },
+    activity: { gratitudeTurns: 2, pleaseTurns: 0, politeSessions: 1, politeAgents: [{ name: unsafe, turns: 2 }], handsOffSessions: 0,
+      swearTurns: 3, swearSessions: 1, swearAgents: [{ name: unsafe, turns: 3 }], permissionModes: [{ mode: 'default', sessions: 1 }] },
     history: { earlyAdopter: { model: unsafe, days: 1, date: '2026-04-02' },
       legacyModel: { model: unsafe, successor: 'next-model', days: 30, date: '2026-05-01' },
       launchWeek: { model: unsafe, tokens: 15000, priorWeekTokens: 12000 } } };
@@ -75,17 +75,39 @@ test('every poster keeps labels as text and needs no network, script or font fil
 
 test('a card with nothing to show is refused rather than drawn empty', () => {
   const summary = { ...stats, pricing: { knownUsd: 0, recordedUsd: 0, pricedEvents: 0, unpricedEvents: stats.events, mostExpensiveDay: null },
-    activity: { gratitudeTurns: 0, gratitudeSessions: 0, gratitudeAgents: [], permissionModes: [] }, history: {} };
+    activity: { gratitudeTurns: 0, pleaseTurns: 0, politeSessions: 0, politeAgents: [], permissionModes: [] }, history: {} };
   const kinds = buildStory(summary).map(slide => slide.id);
-  for (const kind of ['cost', 'expensive-day', 'polite', 'early-adopter', 'legacy-model', 'permissions']) {
+  for (const kind of ['cost', 'expensive-day', 'polite', 'rude', 'early-adopter', 'legacy-model', 'permissions']) {
     assert.ok(!kinds.includes(kind), kind);
     assert.throws(() => renderShareCard(summary, kind), /nothing to put on it/);
   }
-  assert.doesNotMatch(render(summary), /\$0\.00|POLITE/);
-  const thanked = { ...summary, activity: { gratitudeTurns: 1, gratitudeSessions: 1, gratitudeAgents: [{ name: 'codex', turns: 1 }], permissionModes: [] } };
-  assert.match(render(thanked), /HOW POLITE!\n  You said thanks 1 time\n  Across 1 session\n  Most thanked · codex · 1\n/);
+  assert.doesNotMatch(render(summary), /\$0\.00|POLITE|RUDE/);
+  const thanked = { ...summary, activity: { gratitudeTurns: 1, pleaseTurns: 0, politeSessions: 1, politeAgents: [{ name: 'codex', turns: 1 }], permissionModes: [] } };
+  assert.match(render(thanked), /HOW POLITE!\n  You said thanks 1 time\n  Across 1 session\n  Most polite to · codex · 1\n/);
   assert.match(renderShareCard(thanked, 'polite'), />time you said thanks to an<\/text>/);
   assert.match(renderShareCard(thanked, 'polite'), />Codex · 1</);
+  const sworn = { ...summary, activity: { gratitudeTurns: 2, pleaseTurns: 5, politeSessions: 3, politeAgents: [{ name: 'codex', turns: 7 }],
+    swearTurns: 12, swearSessions: 4, swearAgents: [{ name: 'claude-code', turns: 9 }, { name: 'codex', turns: 3 }], permissionModes: [] } };
+  assert.match(render(sworn), /HOW RUDE!\n  You swore 12 times\n  Across 4 sessions\n  Most sworn at · claude-code · 9\n/);
+  const rude = renderShareCard(sworn, 'rude');
+  assert.match(rude, /HOW RUDE!/);
+  assert.match(rude, /data-final="12">12</);
+  assert.match(rude, />times you swore in a prompt\.<\/text>/);
+  assert.match(rude, />MOST SWORN AT<[\s\S]*>Claude Code · 9<[\s\S]*>SESSIONS WITH A SWEAR<[\s\S]*>PLEASE AND THANK YOU<[\s\S]*>7</);
+  assert.ok(buildStory(sworn).map(slide => slide.id).join().includes('polite,rude'));
+  // Swearing alone makes a rude card and no polite one.
+  const onlyRude = { ...summary, activity: { ...sworn.activity, gratitudeTurns: 0, pleaseTurns: 0, politeSessions: 0, politeAgents: [] } };
+  assert.throws(() => renderShareCard(onlyRude, 'polite'), /nothing to put on it/);
+  assert.doesNotMatch(renderShareCard(onlyRude, 'rude'), /PLEASE AND THANK YOU/);
+  const asked = { ...summary, activity: { gratitudeTurns: 0, pleaseTurns: 1200, politeSessions: 40, politeAgents: [{ name: 'codex', turns: 1200 }], permissionModes: [] } };
+  assert.match(render(asked), /HOW POLITE!\n  You said please 1,200 times\n  Across 40 sessions\n/);
+  assert.match(renderShareCard(asked, 'polite'), />times you said please to an<\/text>/);
+  const both = { ...summary, activity: { gratitudeTurns: 3, pleaseTurns: 1, politeSessions: 2, politeAgents: [{ name: 'codex', turns: 4 }], permissionModes: [] } };
+  assert.match(render(both), /You said please 1 time and thanks 3 times\n/);
+  const card = renderShareCard(both, 'polite');
+  assert.match(card, /data-final="4">4</);
+  assert.match(card, />times you said please or thanks<\/text>|>times you said please or<\/text>/);
+  assert.match(card, />PLEASE<[\s\S]*>THANK YOU<[\s\S]*>MOST POLITE TO</);
   const empty = buildStory(buildRecap({ events: [], toolEvents: [], activityEvents: [] }, { year: 2031, timezone: 'UTC', privacy: {} }));
   assert.deepEqual(empty.map(slide => slide.id), ['intro']);
   assert.match(empty[0].lines, /No usage found/);

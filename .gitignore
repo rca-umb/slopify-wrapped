@@ -5,5 +5,7 @@ coverage/
 .slopify/
 slopify-export.json
 slopify-share.svg
+/wrapped.svg
+.claude/worktrees/
 .env
 .env.*

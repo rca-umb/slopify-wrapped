@@ -12,29 +12,44 @@ export const PERMISSION_MODES = Object.values(modes).flat();
 // Modes in which an agent acts without stopping to ask.
 const HANDS_OFF = ['bypassPermissions', 'danger-full-access', 'allow-all', 'autopilot', 'autoApprove'];
 
-// A thank-you anywhere in a message the person typed counts once for that message.
-// Quoted or reported thanks ("she said thanks"), "thanks to X" in the sense of
-// "because of X", and anything deep inside a long paste do not.
-const thanks = /(?<![\p{L}\p{N}_"'“‘`])(?<!\b(?:say|says|said|saying|type|types|typed|typing|word)\s+)(?:thanks(?!\s+to\b)|thank\s+(?:you|u)|thx|tysm)(?![\p{L}\p{N}_"'”’`])/giu;
+// A thank-you, a please or a swear anywhere in a message the person typed
+// counts once each for that message, in any letter case. Quoted or reported
+// words ("she said thanks"), "thanks to X" in the sense of "because of X", and
+// anything deep inside a long paste do not.
+const worded = words => new RegExp('(?<![\\p{L}\\p{N}_"\'“‘`])(?<!\\b(?:say|says|said|saying|type|types|typed|typing|word)\\s+)'
+  + `(?:${words})` + '(?![\\p{L}\\p{N}_"\'”’`])', 'giu');
+const thanks = worded('thanks(?!\\s+to\\b)|thank\\s+(?:you|u)|thx|tysm');
+const please = worded('please|pls|plz');
+// Swear words and their common spellings, not insults in general, and no slurs:
+// a slur is not something to put a number on a card for. Words with an innocent
+// reading in code or as a name ("ass", "dick", "bloody") are left out.
+const swear = worded([
+  '(?:mother|cluster|bull|horse|dip|dog|bat)?(?:fuck|shit)\\p{L}*', 'f\\*{2,}\\p{L}+', 'f\\*{3,}', 'sh\\*+t\\p{L}*', 'wtf', 'ffs', 'stfu', 'omfg', 'jfc', 'effing',
+  '(?:god)?dam(?:n(?:ed|it)?|mit)', 'crap(?:py)?', 'ass(?:hole|hat|wipe)s?', '(?:dumb|jack|smart)ass(?:es)?', 'arse(?:hole)?s?',
+  'bitch\\p{L}*', 'bastards?', 'piss(?:ed|ing|es)?', 'dickheads?', 'cunts?', 'twats?', 'wankers?', 'bollocks', 'bugger\\p{L}*',
+  '(?:what|who|why|how|where) the hell', 'bloody hell', 'hell no', 'go to hell', 'screw (?:you|this|that)',
+].join('|'));
 const bareThanks = /^ty[\s.!🙏❤️♥]*$/iu;
 const EDGE = 500;
+const said = (text, words) => text.matchAll(words).some(match => match.index < EDGE || text.length - match.index - match[0].length < EDGE);
+export const COURTESIES = ['gratitude', 'please'];
+export const MANNERS = [...COURTESIES, 'swear'];
 
-export function isGratitude(content) {
+// What a message shows of its writer's manners: 'gratitude' for a thank-you,
+// 'please' for a please, 'swear' for a swear word.
+export function manners(content) {
   if (Array.isArray(content)) {
     // Tool results answer a model request; attachments and images carry no typed words.
-    if (content.some(block => block?.type === 'tool_result')) return false;
+    if (content.some(block => block?.type === 'tool_result')) return [];
     content = content.filter(block => ['text', 'input_text'].includes(block?.type) && typeof block.text === 'string')
       .map(block => block.text).join(' ');
   }
-  if (typeof content !== 'string') return false;
+  if (typeof content !== 'string') return [];
   const text = content.trim();
   // Harness wrappers (command output, reminders, relayed messages) open with a tag.
-  if (!text || text.startsWith('<')) return false;
-  if (bareThanks.test(text)) return true;
-  for (const match of text.matchAll(thanks)) {
-    if (match.index < EDGE || text.length - match.index - match[0].length < EDGE) return true;
-  }
-  return false;
+  if (!text || text.startsWith('<')) return [];
+  return [...(bareThanks.test(text) || said(text, thanks) ? ['gratitude'] : []), ...(said(text, please) ? ['please'] : []),
+    ...(said(text, swear) ? ['swear'] : [])];
 }
 
 export function createActivityParser(agent, fallbackSession) {
@@ -108,16 +123,17 @@ export function createActivityParser(agent, fallbackSession) {
     } else return events;
 
     if (user) {
-      const grateful = !user.automated && isGratitude(user.content);
+      const kinds = user.automated ? [] : manners(user.content);
+      const polite = kinds.join();
       // A Codex rollout can encode one input in two adjacent representations.
       // Match the mirror only once. No text, even hashed text, is retained.
       const mirror = user.source && lastUser?.source && lastUser.source !== user.source
-        && lastUser.turn === turn && lastUser.grateful === grateful;
-      lastUser = mirror ? null : { source: user.source, turn, grateful };
-      if (!mirror && grateful) {
+        && lastUser.turn === turn && lastUser.polite === polite;
+      lastUser = mirror ? null : { source: user.source, turn, polite };
+      for (const kind of mirror ? [] : kinds) {
         const instant = timestamp(time);
-        const id = hash(agent, 'gratitude', sessionId, user.id ?? instant);
-        events.push({ kind: 'gratitude', mode: null, id, timestamp: instant, agent, sessionId: hash(agent, sessionId) });
+        const id = hash(agent, kind, sessionId, user.id ?? instant);
+        events.push({ kind, mode: null, id, timestamp: instant, agent, sessionId: hash(agent, sessionId) });
       }
     }
     // A model response separates one input from the next.
@@ -133,16 +149,19 @@ export function mergeActivityEvents(...collections) {
 }
 
 export function summarizeActivity(activityEvents) {
-  const thankedAgents = new Map();
-  const thankedSessions = new Set();
+  const politeAgents = new Map();
+  const politeSessions = new Set();
+  const swearAgents = new Map();
+  const swearSessions = new Set();
   const permissions = new Map();
   const handsOff = new Set();
-  let gratitudeTurns = 0;
+  const turns = { gratitude: 0, please: 0, swear: 0 };
   for (const event of mergeActivityEvents(activityEvents)) {
-    if (event.kind === 'gratitude') {
-      gratitudeTurns++;
-      thankedSessions.add(event.sessionId);
-      thankedAgents.set(event.agent, (thankedAgents.get(event.agent) ?? 0) + 1);
+    if (MANNERS.includes(event.kind)) {
+      turns[event.kind]++;
+      const [sessions, agents] = COURTESIES.includes(event.kind) ? [politeSessions, politeAgents] : [swearSessions, swearAgents];
+      sessions.add(event.sessionId);
+      agents.set(event.agent, (agents.get(event.agent) ?? 0) + 1);
     }
     if (event.kind === 'permission') {
       const sessions = permissions.get(event.mode) ?? new Set();
@@ -151,9 +170,10 @@ export function summarizeActivity(activityEvents) {
       if (HANDS_OFF.includes(event.mode)) handsOff.add(event.sessionId);
     }
   }
-  return { gratitudeTurns, gratitudeSessions: thankedSessions.size, handsOffSessions: handsOff.size,
-    gratitudeAgents: [...thankedAgents].map(([name, turns]) => ({ name, turns }))
-      .sort((a, b) => b.turns - a.turns || a.name.localeCompare(b.name)),
+  // A message with both a please and a thank-you counts under each, and twice for its agent.
+  const ranked = agents => [...agents].map(([name, turns]) => ({ name, turns })).sort((a, b) => b.turns - a.turns || a.name.localeCompare(b.name));
+  return { gratitudeTurns: turns.gratitude, pleaseTurns: turns.please, politeSessions: politeSessions.size, politeAgents: ranked(politeAgents),
+    swearTurns: turns.swear, swearSessions: swearSessions.size, swearAgents: ranked(swearAgents), handsOffSessions: handsOff.size,
     permissionModes: [...permissions].map(([mode, sessions]) => ({ mode, sessions: sessions.size }))
       .sort((a, b) => b.sessions - a.sessions || a.mode.localeCompare(b.mode)) };
 }

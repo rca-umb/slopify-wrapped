@@ -1,6 +1,6 @@
 import { basename, join } from 'node:path';
 import { count } from '../core.js';
-import { isGratitude } from '../activity.js';
+import { manners } from '../activity.js';
 import { addActivity, addUsage, addTool, children, files, hasId, records } from './io.js';
 
 const atom = true;
@@ -8,7 +8,7 @@ const extensionSchema = { value: atom };
 const requestSchema = {
   requestId: atom, modelId: atom, timestamp: atom, responseTimestamp: atom,
   agent: { id: atom, extensionId: extensionSchema },
-  message: { text: isGratitude }, modeInfo: { permissionLevel: atom },
+  message: { text: manners }, modeInfo: { permissionLevel: atom },
   result: { metadata: { promptTokens: atom, outputTokens: atom, resolvedModel: atom, modelMessageId: atom,
     toolCallRounds: [{ toolCalls: [{ id: atom, name: atom }], timestamp: atom }] } },
   promptTokens: atom, completionTokens: atom,
@@ -75,7 +75,7 @@ function consume(session, request, responder, out, transcriptTools) {
   const common = { agent, session, time };
   const mode = request.modeInfo?.permissionLevel;
   if (['default', 'autoApprove', 'autopilot'].includes(mode)) addActivity(out, { ...common, kind: 'permission', mode });
-  if (request.message?.text === true) addActivity(out, { ...common, kind: 'gratitude', requestId: request.requestId });
+  for (const kind of request.message?.text ?? []) addActivity(out, { ...common, kind, requestId: request.requestId });
   const meta = request.result?.metadata;
   // A workspace transcript records actual execution starts. Use request tool data
   // when the session has no transcript tool events.

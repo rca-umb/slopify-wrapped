@@ -1,7 +1,9 @@
+// Log format checked against the agent's own source: https://github.com/deepseek-ai/deepseek-harness at 841f76d.
 import { lstat, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import * as zlib from 'node:zlib';
-import { addUsage, bareModel, files, records } from './io.js';
+import { manners } from '../activity.js';
+import { addActivity, addTool, addUsage, bareModel, files, hasId, records } from './io.js';
 
 const AGENT = 'deepseek-harness';
 // Sessions sit two folders below sessions/. The spare levels allow for nesting
@@ -10,6 +12,9 @@ const DEPTH = 4;
 // The most of a compressed log held in memory at once: the file itself, one
 // decoded frame, or one line carried from frame to frame.
 const MAX_BYTES = 128 * 1024 * 1024;
+// A program the model wrote can call tools itself; each such call is logged as
+// it starts. Formats 0 to 2 named the record after "code mode".
+const INNER_CALLS = new Set(['tool/ptc-dispatch-start', 'tool/code-dispatch-start']);
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = value => typeof value === 'string' && value.trim() ? value.trim() : null;
@@ -124,8 +129,10 @@ async function scanSession(path, out) {
   let header = null;
   let route = null;
   let awaitingSeedEnd = false;
+  let seedLength = 0;
   let rows = [];
   let skipped = 0;
+  let skippedTools = 0;
   const source = path.endsWith('.zstd') ? zstdRecords(path, out.diagnostics) : records(path, out.diagnostics);
   for await (const record of source) {
     if (!header) {
@@ -133,8 +140,12 @@ async function scanSession(path, out) {
         out.diagnostics.unsupportedLogFiles++;
         return;
       }
-      header = { session: text(record.id) ?? basename(dirname(path)), created: millis(record.createdAt) };
+      header = { session: text(record.id) ?? basename(dirname(path)), created: millis(record.createdAt),
+        // A subagent's session is driven by the agent that started it.
+        delegated: record.origin === 'subagent' || record.delegationDepth > 0 };
       awaitingSeedEnd = record.isSeeded === true;
+      // Formats 0 and 1 have no marker: the header says how many rows a fork copied.
+      seedLength = whole(record.seedLength) ?? 0;
       continue;
     }
     const data = record?.data;
@@ -147,9 +158,41 @@ async function scanSession(path, out) {
     if (type === 'session/end-seed') {
       // A fork can inherit more than one marker from its ancestry; only what
       // follows the last one is its own.
-      if (data.inherited === true) { rows = []; skipped = 0; awaitingSeedEnd = false; }
+      if (data.inherited === true) { rows = []; skipped = 0; skippedTools = 0; awaitingSeedEnd = false; }
       continue;
     }
+    const seq = Number.isSafeInteger(record.seq) ? record.seq : null;
+    // Sequence numbers count a log's rows from zero, so the copied rows of a
+    // format 0 or 1 fork are the ones numbered below its seed length.
+    if (seedLength && !(seq >= seedLength)) continue;
+    const time = millis(record.time) ?? header.created;
+
+    if (type === 'tool/call' || INNER_CALLS.has(type)) {
+      // The call is logged before approval and dispatch, so a denied or failed
+      // one is here too. Its result, approval and settlement are other records.
+      const inner = type !== 'tool/call';
+      const call = inner ? data.subCallId : data.callId;
+      if (!hasId(call)) { skippedTools++; continue; }
+      // A provider may reuse a call id once the call is answered; the turn and
+      // step tell the two apart. An inner call's id is unique in its session.
+      const identity = inner ? ['inner', header.session, call]
+        : ['call', header.session, whole(data.turn) ?? null, whole(data.step) ?? null, call];
+      rows.push([addTool, { agent: AGENT, session: header.session, identity, name: data.name, time }]);
+      continue;
+    }
+    if (type === 'user/message' || type === 'steering/message') {
+      // The record is the message itself; the earliest steering records wrapped it.
+      const message = type === 'steering/message' && isObject(data.message) ? data.message : data;
+      // Only the user's own input has the source "user": context, reminders,
+      // skills, summaries and other agents' messages each name their producer.
+      // A replacement restates history instead of adding to it.
+      if (header.delegated || isObject(record.surfaceOp) || message.source?.kind !== 'user') continue;
+      // The harness gave a message logged without an id this one when it migrated the log.
+      const requestId = hasId(message.id) ? message.id : seq === null ? null : `legacy-message:${header.session}:${seq}`;
+      for (const kind of requestId ? manners(message.content) : []) rows.push([addActivity, { agent: AGENT, session: header.session, time, kind, requestId }]);
+      continue;
+    }
+
     let usage, model;
     if (type === 'assistant/message' || type === 'assistant/attempt') {
       usage = isObject(data.usage) ? data.usage : streamedUsage(data.stream);
@@ -163,22 +206,22 @@ async function scanSession(path, out) {
     const { tokens, unplaced } = readTokens(usage);
     const billable = tokens.input + tokens.cacheRead + tokens.cacheWrite + tokens.output;
     if (!billable && !unplaced) continue;
-    const time = millis(record.time) ?? header.created;
     // A total with no counters behind it cannot be put in a bucket.
     if (!billable || !time) { skipped++; continue; }
-    const seq = Number.isSafeInteger(record.seq) ? record.seq : null;
     // The same request in another root, or in a log that lost its sequence
     // numbers, must come out as the same event. A copy that kept only its total
     // matches the one that kept its output.
     const identity = seq !== null ? ['seq', header.session, seq]
       : ['turn', header.session, time, tokens.input, tokens.output || unplaced, tokens.cacheWrite, tokens.cacheRead];
-    rows.push({ agent: AGENT, session: header.session, identity, model: bareModel(model ?? 'unknown'), time, tokens });
+    rows.push([addUsage, { agent: AGENT, session: header.session, identity, model: bareModel(model ?? 'unknown'), time, tokens }]);
   }
   // A fork starts as a copy of its parent's log up to the inherited marker. A
-  // seeded log cut off before that marker holds nothing but the parent's usage.
+  // seeded log cut off before that marker holds nothing but the parent's
+  // usage, tool calls and messages.
   if (awaitingSeedEnd) return;
   out.diagnostics.invalidRecords += skipped;
-  for (const row of rows) addUsage(out, row);
+  out.diagnostics.invalidToolRecords += skippedTools;
+  for (const [add, row] of rows) add(out, row);
 }
 
 // sessions/<project>/<session>/session.jsonl or session.v<N>.jsonl

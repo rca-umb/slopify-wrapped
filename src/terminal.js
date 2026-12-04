@@ -1,5 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { currency, dailyEstimate, politeness, percent, number } from './presentation.js';
+import { currency, dailyEstimate, politeness, percent, number, rudeness } from './presentation.js';
 
 function ranking(rows, field, limit) {
   return rows.slice(0, limit).map(row => `${row.name.padEnd(26)} ${number(row[field])}`);
@@ -9,7 +9,7 @@ function chapters(summary) {
   const pages = [];
   const add = (title, ...lines) => pages.push({ title, lines });
   const { pricing, activity, history } = summary;
-  const hasActivity = activity?.gratitudeTurns || activity?.permissionModes?.length;
+  const hasActivity = activity?.gratitudeTurns || activity?.pleaseTurns || activity?.swearTurns || activity?.permissionModes?.length;
   add(`SLOPIFY WRAPPED / ${summary.year}`,
     `${number(summary.sessions)} sessions · ${number(summary.events)} usage records · ${summary.timezone}`);
   if (!summary.events && !summary.toolCalls && !hasActivity) {
@@ -38,7 +38,9 @@ function chapters(summary) {
   }
   if (activity) {
     const thanks = politeness(summary);
-    if (thanks.turns) add('HOW POLITE!', thanks.said, `Across ${thanks.sessions}`, ...(thanks.favorite ? [`Most thanked · ${thanks.favorite}`] : []));
+    if (thanks.turns) add('HOW POLITE!', thanks.said, `Across ${thanks.sessions}`, ...(thanks.favorite ? [`Most polite to · ${thanks.favorite}`] : []));
+    const swears = rudeness(summary);
+    if (swears.turns) add('HOW RUDE!', swears.said, `Across ${swears.sessions}`, ...(swears.favorite ? [`Most sworn at · ${swears.favorite}`] : []));
     if (activity.permissionModes.length) add('RECORDED PERMISSION MODES', ...activity.permissionModes.map(({ mode, sessions }) =>
       `${mode} · ${number(sessions)} ${sessions === 1 ? 'session' : 'sessions'}`));
   }

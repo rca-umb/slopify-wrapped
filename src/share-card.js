@@ -187,7 +187,7 @@ export const slideColors = slide => THEMES[slide.theme] ?? THEMES.ink;
 
 // Every screen the story can contain. A year without the data for one has no such card.
 export const CARD_KINDS = ['summary', 'tokens', 'agents', 'models', 'cost', 'expensive-day', 'weekend', 'late-night',
-  'polite', 'early-adopter', 'legacy-model', 'tools', 'mcp', 'permissions', 'intro'];
+  'polite', 'rude', 'early-adopter', 'legacy-model', 'tools', 'mcp', 'permissions', 'intro'];
 
 export function renderShareCard(summary, card = 'summary', options = {}) {
   if (!CARD_KINDS.includes(card)) throw new Error(`Unknown card. Choose ${CARD_KINDS.join(', ')}.`);

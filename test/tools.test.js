@@ -109,7 +109,7 @@ test('tool-only summaries respect timezone/year, rank calls and render without r
   assert.ok(!render(summary).includes('No usage found'));
 });
 
-test('tool exports reject extra fields and preserve earlier token and tool imports', () => {
+test('tool exports reject extra fields, missing arrays and other format versions', () => {
   const toolEvents = withMachine(parser('copilot-cli')(copilot()));
   const encoded = encodeExport([], { tools: false }, toolEvents);
   const decoded = decodeCollection(JSON.parse(encoded));
@@ -119,14 +119,15 @@ test('tool exports reject extra fields and preserve earlier token and tool impor
   for (const secret of ['PRIVATE', 'grep_search', 'toolCallId', 'arguments']) {
     assert.ok(!encoded.includes(secret));
   }
-  assert.deepEqual(decodeCollection({ schemaVersion: 1, events: [] }), { events: [], toolEvents: [], activityEvents: [] });
+  const empty = { schemaVersion: 3, events: [], toolEvents: [], activityEvents: [] };
+  assert.deepEqual(decodeCollection(empty), { events: [], toolEvents: [], activityEvents: [] });
   const base = toolEvents[0];
   for (const invalid of [{ ...base, arguments: 'PRIVATE' }, { ...base, name: { content: 'PRIVATE' } },
     { ...base, mcpServer: '\u001b[31msecret' }, { ...base, timestamp: 'yesterday' }, { ...base, id: 'raw-call-id' }]) {
-    assert.throws(() => decodeCollection({ schemaVersion: 2, events: [], toolEvents: [invalid] }));
+    assert.throws(() => decodeCollection({ ...empty, toolEvents: [invalid] }));
   }
-  assert.throws(() => decodeCollection({ schemaVersion: 2, events: [] }));
-  assert.throws(() => decodeCollection({ schemaVersion: 1, events: [], toolEvents: [] }));
+  for (const missing of ['events', 'toolEvents', 'activityEvents']) assert.throws(() => decodeCollection({ ...empty, [missing]: undefined }), /Missing records/);
+  for (const schemaVersion of [1, 2, 4, '3']) assert.throws(() => decodeCollection({ ...empty, schemaVersion }), /Unsupported export format/);
 });
 
 test('a malformed tool record does not throw or expose raw content', () => {
