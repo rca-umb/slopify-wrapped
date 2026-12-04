@@ -1,5 +1,5 @@
 import { buildStory } from './story.js';
-import { renderSlide, slideColors } from './share-card.js';
+import { renderSlide, slideAccent } from './share-card.js';
 
 // The whole Wrapped as one self-contained document: no fonts, images, scripts
 // or requests beyond itself. Slides are the same SVG posters the share button
@@ -7,36 +7,37 @@ import { renderSlide, slideColors } from './share-card.js';
 
 const STYLE = `
 *{box-sizing:border-box}
-html,body{margin:0;height:100%;background:#0b1111;color:#f4f2e6;font-family:system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif;overflow:hidden}
+html,body{margin:0;height:100%;background:#121212;color:#fff;font-family:system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif;overflow:hidden}
 #deck{height:100vh;height:100dvh;overflow-y:auto;scroll-snap-type:y mandatory;scrollbar-width:none;outline:none}
 #deck::-webkit-scrollbar{display:none}
 .slide{height:100vh;height:100dvh;scroll-snap-align:start;scroll-snap-stop:always;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:44px 16px 20px;
-  background:radial-gradient(120% 80% at 50% 0%,color-mix(in srgb,var(--bg) 46%,#000),color-mix(in srgb,var(--bg) 14%,#000))}
+  background:radial-gradient(90% 70% at 18% 0%,color-mix(in srgb,var(--accent) 20%,#121212),#121212 72%)}
 .card{height:min(calc(100dvh - 148px),calc((100vw - 32px)*16/9));aspect-ratio:9/16;border-radius:28px;overflow:hidden;cursor:pointer;
-  box-shadow:0 30px 80px rgba(0,0,0,.5);transform:scale(.94);opacity:.5;transition:transform .6s cubic-bezier(.2,.8,.2,1),opacity .4s}
+  box-shadow:0 30px 80px rgba(0,0,0,.55);transform:scale(.94);opacity:.5;transition:transform .6s cubic-bezier(.2,.8,.2,1),opacity .4s}
 .slide.on .card{transform:none;opacity:1}
 .card svg{display:block;width:100%;height:100%}
 .rise{opacity:0;transform:translateY(46px);transition:opacity .6s,transform .7s cubic-bezier(.2,.8,.2,1);transition-delay:calc(var(--i)*110ms + 150ms)}
 .on .rise{opacity:1;transform:none}
 .bar{transform-box:fill-box;transform-origin:left center;transform:scaleX(0);transition:transform .9s cubic-bezier(.2,.8,.2,1) .7s}
 .on .bar{transform:none}
-.deco{transform-origin:0 0;animation:drift 40s linear infinite}
-@keyframes drift{to{rotate:360deg}}
+.blob{transform-box:fill-box;transform-origin:center}
+.on .blob{animation:morph var(--time) ease-in-out infinite}
+@keyframes morph{50%{transform:translate(var(--dx),var(--dy)) scale(var(--grow))}}
 .actions{display:flex;gap:10px;height:48px}
-button{font:inherit;font-weight:700;font-size:16px;border:0;border-radius:999px;padding:0 24px;height:48px;cursor:pointer;color:var(--bg);background:var(--fg);transition:transform .15s}
+button{font:inherit;font-weight:700;font-size:16px;border:0;border-radius:999px;padding:0 24px;height:48px;cursor:pointer;color:#121212;background:#fff;transition:transform .15s}
 button:hover{transform:scale(1.05)}
 button:focus-visible,.card:focus-visible{outline:3px solid #fff;outline-offset:3px}
-button.quiet{background:rgba(255,255,255,.14);color:#fff}
+button.quiet{background:rgba(255,255,255,.12);color:#fff}
 button[disabled]{opacity:.6;cursor:progress}
 #progress{position:fixed;top:14px;left:50%;translate:-50%;width:min(92vw,560px);display:flex;gap:5px;z-index:2}
 #progress i{flex:1;height:4px;border-radius:2px;background:rgba(255,255,255,.25);transition:background .3s}
 #progress i.done{background:#fff}
-#badge{position:fixed;top:28px;left:50%;translate:-50%;font:700 12px ui-monospace,Menlo,Consolas,monospace;letter-spacing:.12em;opacity:.8;z-index:2}
+#badge{position:fixed;top:28px;left:50%;translate:-50%;font-weight:700;font-size:12px;letter-spacing:.12em;white-space:nowrap;opacity:.8;z-index:2}
 #hint{position:fixed;right:18px;bottom:18px;font-size:13px;opacity:.55}
 #toast{position:fixed;left:50%;bottom:84px;translate:-50%;background:#fff;color:#111;font-weight:600;font-size:14px;padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .25s;pointer-events:none;z-index:3}
 #toast.show{opacity:1}
 @media (max-width:640px){#hint{display:none}.slide{padding-top:36px}.card{border-radius:20px}}
-@media (prefers-reduced-motion:reduce){.rise,.bar,.card{transition:none}.deco{animation:none}}
+@media (prefers-reduced-motion:reduce){.rise,.bar,.card{transition:none}.on .blob{animation:none}}
 `;
 
 // Runs in the browser. It only reads the posters already in the document.
@@ -153,13 +154,10 @@ export function renderPage(summary, { demo = false } = {}) {
   const year = Number(summary.year);
   const story = buildStory(summary);
   const note = demo ? 'demo · synthetic data, not real usage' : undefined;
-  const slides = story.map(slide => {
-    const { bg, fg } = slideColors(slide);
-    return `<section class="slide" data-id="${escapeHtml(slide.id)}" style="--bg:${bg};--fg:${fg}">
+  const slides = story.map(slide => `<section class="slide" data-id="${escapeHtml(slide.id)}" style="--accent:${slideAccent(slide)}">
 <div class="card">${renderSlide(slide, { year, ...(note ? { note } : {}) })}</div>
 <div class="actions"><button type="button">Share</button><button type="button" class="quiet">Save image</button></div>
-</section>`;
-  }).join('\n');
+</section>`).join('\n');
   return `<!doctype html>
 <html lang="en">
 <head>

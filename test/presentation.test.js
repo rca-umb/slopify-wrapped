@@ -57,21 +57,24 @@ test('every poster keeps labels as text and needs no network, script or font fil
   for (const kind of CARD_KINDS) {
     const svg = renderShareCard(summary, kind);
     assert.match(svg, /<svg[^>]+width="1080" height="1920"[^>]+role="img"/);
-    assert.doesNotMatch(svg, /<script|href\s*=|<foreignObject|@import|data:image|url\(|<image|<style/i);
+    assert.doesNotMatch(svg, /<script|href\s*=|<foreignObject|@import|data:image|url\((?!#)|<image|<style/i);
     assert.doesNotMatch(svg, /undefined|NaN|null/);
   }
   assert.match(renderShareCard(summary, 'weekend'), /&lt;script&gt;/);
   assert.match(renderShareCard(summary, 'expensive-day'), /&lt;\$0\.01/);
-  assert.match(renderShareCard(summary, 'expensive-day'), /On December 3 you burned/);
+  assert.match(renderShareCard(summary, 'expensive-day'), />On December 3 you</);
   const polite = renderShareCard(summary, 'polite');
-  assert.match(polite, /HOW POLITE!/);
+  assert.match(polite, /How polite!/);
   assert.match(polite, /data-count="2"[^>]*data-final="2">2<\/text>/);
-  assert.match(polite, /times you said thanks/);
+  assert.match(polite, />times you said</);
   assert.match(polite, /&lt;script&gt;alert\("1"\)&lt;\/script&gt; · 2/);
   assert.doesNotMatch(polite, /\$/);
   assert.match(renderShareCard(summary, 'permissions'), />Never</);
   assert.throws(() => renderShareCard(summary, 'toString'), /Unknown card/);
 });
+
+// The words on a card, whatever lines they were wrapped onto.
+const words = svg => [...svg.matchAll(/>([^<>]+)<\/text>/g)].map(match => match[1]).join(' ');
 
 test('a card with nothing to show is refused rather than drawn empty', () => {
   const summary = { ...stats, pricing: { knownUsd: 0, recordedUsd: 0, pricedEvents: 0, unpricedEvents: stats.events, mostExpensiveDay: null },
@@ -84,30 +87,30 @@ test('a card with nothing to show is refused rather than drawn empty', () => {
   assert.doesNotMatch(render(summary), /\$0\.00|POLITE|RUDE/);
   const thanked = { ...summary, activity: { gratitudeTurns: 1, pleaseTurns: 0, politeSessions: 1, politeAgents: [{ name: 'codex', turns: 1 }], permissionModes: [] } };
   assert.match(render(thanked), /HOW POLITE!\n  You said thanks 1 time\n  Across 1 session\n  Most polite to · codex · 1\n/);
-  assert.match(renderShareCard(thanked, 'polite'), />time you said thanks to an<\/text>/);
+  assert.match(words(renderShareCard(thanked, 'polite')), /time you said thanks to an agent\./);
   assert.match(renderShareCard(thanked, 'polite'), />Codex · 1</);
   const sworn = { ...summary, activity: { gratitudeTurns: 2, pleaseTurns: 5, politeSessions: 3, politeAgents: [{ name: 'codex', turns: 7 }],
     swearTurns: 12, swearSessions: 4, swearAgents: [{ name: 'claude-code', turns: 9 }, { name: 'codex', turns: 3 }], permissionModes: [] } };
   assert.match(render(sworn), /HOW RUDE!\n  You swore 12 times\n  Across 4 sessions\n  Most sworn at · claude-code · 9\n/);
   const rude = renderShareCard(sworn, 'rude');
-  assert.match(rude, /HOW RUDE!/);
+  assert.match(rude, /How rude!/i);
   assert.match(rude, /data-final="12">12</);
-  assert.match(rude, />times you swore in a prompt\.<\/text>/);
-  assert.match(rude, />MOST SWORN AT<[\s\S]*>Claude Code · 9<[\s\S]*>SESSIONS WITH A SWEAR<[\s\S]*>PLEASE AND THANK YOU<[\s\S]*>7</);
+  assert.match(words(rude), /times you swore in a prompt\./);
+  assert.match(words(rude), /Most sworn at Claude Code · 9 Sessions with a swear 4 Please and thank you 7/i);
   assert.ok(buildStory(sworn).map(slide => slide.id).join().includes('polite,rude'));
   // Swearing alone makes a rude card and no polite one.
   const onlyRude = { ...summary, activity: { ...sworn.activity, gratitudeTurns: 0, pleaseTurns: 0, politeSessions: 0, politeAgents: [] } };
   assert.throws(() => renderShareCard(onlyRude, 'polite'), /nothing to put on it/);
-  assert.doesNotMatch(renderShareCard(onlyRude, 'rude'), /PLEASE AND THANK YOU/);
+  assert.doesNotMatch(renderShareCard(onlyRude, 'rude'), /please and thank you/i);
   const asked = { ...summary, activity: { gratitudeTurns: 0, pleaseTurns: 1200, politeSessions: 40, politeAgents: [{ name: 'codex', turns: 1200 }], permissionModes: [] } };
   assert.match(render(asked), /HOW POLITE!\n  You said please 1,200 times\n  Across 40 sessions\n/);
-  assert.match(renderShareCard(asked, 'polite'), />times you said please to an<\/text>/);
+  assert.match(words(renderShareCard(asked, 'polite')), /times you said please to an agent\./);
   const both = { ...summary, activity: { gratitudeTurns: 3, pleaseTurns: 1, politeSessions: 2, politeAgents: [{ name: 'codex', turns: 4 }], permissionModes: [] } };
   assert.match(render(both), /You said please 1 time and thanks 3 times\n/);
   const card = renderShareCard(both, 'polite');
   assert.match(card, /data-final="4">4</);
-  assert.match(card, />times you said please or thanks<\/text>|>times you said please or<\/text>/);
-  assert.match(card, />PLEASE<[\s\S]*>THANK YOU<[\s\S]*>MOST POLITE TO</);
+  assert.match(words(card), /times you said please or thanks to an agent\./);
+  assert.match(words(card), /Please 1 Thank you 3 Most polite to Codex · 4/i);
   const empty = buildStory(buildRecap({ events: [], toolEvents: [], activityEvents: [] }, { year: 2031, timezone: 'UTC', privacy: {} }));
   assert.deepEqual(empty.map(slide => slide.id), ['intro']);
   assert.match(empty[0].lines, /No usage found/);
@@ -122,7 +125,7 @@ test('model history posters show observed dates and both launch-week totals', ()
   const early = renderShareCard({ ...stats, history }, 'early-adopter');
   const legacy = renderShareCard({ ...stats, history }, 'legacy-model');
   assert.match(early, />1 day</);
-  assert.match(early, /CLAUDE FABLE 5\.2 LAUNCH WEEK/);
+  assert.match(early, /Claude Fable 5\.2 launch week/);
   assert.match(early, />April 2</);
   assert.match(early, />15\.0K tokens</);
   assert.match(early, />12\.0K tokens</);
@@ -131,7 +134,7 @@ test('model history posters show observed dates and both launch-week totals', ()
   assert.match(legacy, />May 1</);
   const dayOne = renderShareCard({ ...stats, history: { earlyAdopter: { model: 'new-model', days: 0, date: '2026-04-01' } } }, 'early-adopter');
   assert.match(dayOne, />Day one</);
-  assert.doesNotMatch(dayOne, /LAUNCH WEEK/);
+  assert.doesNotMatch(dayOne, /launch week/i);
 });
 
 test('names and big numbers are made readable without changing what they refer to', () => {
