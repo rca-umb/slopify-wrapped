@@ -5,7 +5,8 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
 import { deepSeekRoots, scanDeepSeek } from '../src/extra-agents/deepseek.js';
-import { hash, mergeEvents } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents } from '../src/core.js';
+import { mergeActivityEvents } from '../src/activity.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
 const start = Date.parse('2026-09-20T10:01:02.000Z');
@@ -48,6 +49,22 @@ async function session(root, id, lines, file = 'session.v4.jsonl') {
   return path;
 }
 const shape = events => events.map(event => [event.model, event.timestamp, event.tokens]);
+
+// Records shaped as the harness writes them: a call, its result, a call made by a program, and a user-role message.
+const call = (seq, offset, callId, name, extra = {}) => ({ type: 'tool/call', seq, time: start + offset * 1000,
+  data: { turn: 1, step: 1, callId, name, arguments: JSON.stringify({ path: `/home/${privateText}` }), ...extra } });
+const result = (seq, callId, isError = false) => ({ type: 'tool/result', seq, time: start, surfaceOp: 'append', sourceEventSeqs: [seq - 1],
+  data: { turn: 1, step: 1, message: { id: `result-${seq}`, role: 'tool', toolCallId: callId, ...(isError ? { isError } : {}),
+    content: [{ type: 'text', text: `thanks ${privateText}` }], source: { kind: 'tool', callId } }, meta: { diff: privateText } } });
+const inner = (seq, offset, parent, number, name) => ({ type: 'tool/ptc-dispatch-start', seq, time: start + offset * 1000,
+  data: { rootCallId: parent, parentCallId: parent, subCallId: `${parent}:ptc:${number}`, name, arguments: { pattern: privateText } } });
+const settled = (seq, parent, number, name) => ({ ...inner(seq, 0, parent, number, name), type: 'tool/ptc-dispatch',
+  data: { ...inner(seq, 0, parent, number, name).data, isError: false, content: [{ type: 'text', text: privateText }] } });
+const typed = { kind: 'user', rpcId: 'request-1', clientTimeZone: 'Europe/Paris' };
+const said = (seq, offset, words, source = typed, id = `message-${seq}`) => ({ type: 'user/message', seq, time: start + offset * 1000, surfaceOp: 'append',
+  data: { ...(id ? { id } : {}), role: 'user', content: [{ type: 'text', text: words }], source } });
+const tools = events => events.map(event => [event.name, event.mcpServer, event.timestamp]);
+const thanks = (session, ...requests) => requests.map(request => hash('deepseek-harness', 'gratitude', session, request));
 const bucket = (input, output, cacheRead = 0, cacheWrite = 0) => ({ input, cacheRead, cacheWrite, output });
 
 test('DeepSeek Harness maps its disjoint counters and bills each reply to the latest request', async t => {
@@ -58,7 +75,8 @@ test('DeepSeek Harness maps its disjoint counters and bills each reply to the la
     request(2, 'deepseek-v4-pro'),
     // Settled usage wins over whatever the stream reported along the way.
     reply(3, 1, { inputTokens: 1200, outputTokens: 300, cacheReadTokens: 8000, totalTokens: 9500 }, { stream: [chunk({ inputTokens: 999 })] }),
-    { type: 'user/message', seq: 4, time: start, data: { message: { role: 'user', content: `thanks ${privateText}` } } },
+    // Context the harness injected is a user-role message with its producer as the source.
+    said(4, 0, `thanks ${privateText}`, { kind: 'agent-instructions', form: 'instructions' }),
     context(5, 'anthropic/claude-sonnet-4.5', 'openrouter'),
     reply(6, 2, { inputTokens: 10, outputTokens: 5, cacheWriteTokens: 20 }),
     // A request that names no model leaves the route alone.
@@ -159,6 +177,182 @@ test('DeepSeek Harness counts a fork only after the history it copied from its p
   ].sort());
   assert.equal(diagnostics.invalidRecords, 0);
   assert.equal(diagnostics.files, 4);
+});
+
+test('DeepSeek Harness counts each tool call once, denied and failed ones included, and nothing that mirrors it', async t => {
+  const root = await tree(t);
+  const block = (id, name) => ({ type: 'tool-call', id, name, arguments: JSON.stringify({ path: privateText }) });
+  await session(root, 'sid', [
+    header('sid'),
+    context(1, 'deepseek-v4-pro'),
+    // The reply's own tool-call blocks and streamed arguments repeat the calls that follow.
+    reply(2, 0, { inputTokens: 10, outputTokens: 5 }, {
+      message: { id: 'assistant-2', role: 'assistant', source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        content: [block('call_1', 'read'), block('call_2', 'shell'), block('call_3', 'mcp__github__create_issue'), block('call_4', 'run_code')] },
+      stream: [{ type: 'tool-call-chunks', time0: start, index: 0, dt: [], id: 'call_1', name: 'read', args: [privateText] },
+        { type: 'chunk', time: start, chunk: { type: 'block-end', index: 0, block: block('call_1', 'read') } }] }),
+    call(3, 1, 'call_1', 'read'),
+    result(4, 'call_1'),
+    // A call is logged before the user is asked, so a refused one is a call like any other.
+    call(5, 2, 'call_2', 'shell'),
+    { type: 'approval/asked', seq: 6, time: start, data: { id: 'approval-1', toolName: 'shell', callId: 'call_2', reason: privateText } },
+    { type: 'approval/decided', seq: 7, time: start, data: { id: 'approval-1', outcome: { kind: 'denied' } } },
+    { type: 'hook/invoked', seq: 8, time: start, data: { turn: 1, point: 'PreToolUse', dialect: 'claude-code', matcher: 'shell', handlerId: 'h1' } },
+    { ...result(9, 'call_2', true), data: { ...result(9, 'call_2', true).data, error: { name: 'ToolDenied', code: 'DENIED', reason: privateText } } },
+    call(10, 3, 'call_3', 'mcp__github__create_issue'),
+    result(11, 'call_3'),
+    // A program the model wrote calls tools itself: each call starts once, then settles.
+    call(12, 4, 'call_4', 'run_code'),
+    inner(13, 5, 'call_4', 1, 'grep'),
+    settled(14, 'call_4', 1, 'grep'),
+    { ...inner(15, 6, 'call_4', 2, 'mcp__docs__search'), type: 'tool/code-dispatch-start' },
+    { ...settled(16, 'call_4', 2, 'mcp__docs__search'), type: 'tool/code-dispatch' },
+    { type: 'job/registered', seq: 17, time: start, data: { jobId: 'job-1', callId: 'call_4', rootCallId: 'call_4', ownerSessionId: 'sid' } },
+    { type: 'deliverables/presented', seq: 18, time: start, data: { turn: 1, callId: 'call_4', files: [{ path: privateText }] } },
+    result(19, 'call_4'),
+    // A provider may hand out an id again once the first call is answered.
+    call(20, 7, 'call_1', 'read', { step: 2 }),
+    result(21, 'call_1'),
+    // A name that is not a plain tool name is not kept, and a call without a time takes the session's.
+    call(22, 8, 'call_5', `/home/${privateText}/tool`, { step: 2 }),
+    { ...call(23, 0, 'call_6', 'write', { step: 2 }), time: undefined },
+    // A call with no id cannot be told from its copies.
+    call(24, 9, undefined, 'read'), call(25, 9, '', 'read'), call(26, 9, 7, 'read'), { ...inner(27, 9, 'call_4', 3, 'read'), data: { name: 'read' } },
+    { type: 'tool/call', seq: 28, time: start, data: privateText },
+  ]);
+  // Without a time on the call or the session there is nothing to date it by.
+  await session(root, 'undated', [header('undated', { createdAt: 0 }), { ...call(1, 0, 'call_1', 'read'), time: undefined }, call(2, 1, 'call_2', 'read')]);
+  const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
+  assert.deepEqual(tools(toolEvents.filter(event => event.sessionId === hash('deepseek-harness', 'sid'))), [
+    ['read', null, iso(1)], ['shell', null, iso(2)], ['mcp__github__create_issue', 'github', iso(3)], ['run_code', null, iso(4)],
+    ['grep', null, iso(5)], ['mcp__docs__search', 'docs', iso(6)], ['read', null, iso(7)], ['unknown', null, iso(8)], ['write', null, iso(0)],
+  ]);
+  assert.deepEqual(tools(toolEvents.filter(event => event.sessionId === hash('deepseek-harness', 'undated'))), [['read', null, iso(1)]]);
+  assert.equal(new Set(toolEvents.map(event => event.id)).size, toolEvents.length);
+  assert.ok(toolEvents.every(event => event.agent === 'deepseek-harness' && event.machineId === 'local-machine'));
+  // The identity is the session, the turn and step, and the log's own call id: no name and no argument.
+  assert.equal(toolEvents[0].id, hash('deepseek-harness', 'tool-call', ['call', 'sid', 1, 1, 'call_1']));
+  assert.equal(toolEvents[4].id, hash('deepseek-harness', 'tool-call', ['inner', 'sid', 'call_4:ptc:1']));
+  assert.deepEqual([events.length, activityEvents.length, diagnostics.invalidToolRecords, diagnostics.invalidRecords], [1, 0, 5, 0]);
+});
+
+test('DeepSeek Harness counts a thank-you only where the user typed it', async t => {
+  const root = await tree(t);
+  const words = `thanks, that fixed ${privateText}`;
+  const injected = kind => ({ kind, form: 'notice', summary: privateText });
+  await session(root, 'main', [
+    header('main'),
+    said(1, 1, words),
+    // A prompt sent through the SDK or the command line names no request; an attachment adds no words.
+    { ...said(2, 2, 'Thank you!', { kind: 'user' }), data: { ...said(2, 2, 'Thank you!', { kind: 'user' }).data,
+      content: [{ type: 'image', attachment: { id: privateText } }, { type: 'text', text: 'Thank you!' }] } },
+    said(3, 3, `now rename ${privateText}`),
+    // Everything else in the user's role names the part of the harness that wrote it.
+    said(4, 3, '<system-reminder>\nthanks\n</system-reminder>', { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'time', text: privateText }] }),
+    said(5, 3, words, { kind: 'agent-instructions', form: 'instructions' }),
+    said(6, 3, words, { kind: 'skill-invocation', name: 'review' }),
+    said(7, 3, words, { kind: 'goal', round: 2 }),
+    said(8, 3, words, { kind: 'agent-message', form: 'relay', senderSessionId: 'child' }),
+    said(9, 3, words, { ...injected('subagent-settled'), senderSessionId: 'child' }),
+    said(10, 3, words, { kind: 'im', form: 'relay' }),
+    said(11, 3, words, injected('schedule')),
+    said(12, 3, words, { kind: 'plugin', plugin: 'compact' }),
+    { ...said(13, 3, '', { kind: 'retry', rpcId: 'request-2' }), data: { ...said(13, 3, '', { kind: 'retry', rpcId: 'request-2' }).data, content: [] } },
+    said(14, 3, words, null),
+    // A summary stands in for the history it replaces, and a rewritten message is one already counted.
+    { type: 'compaction/summary', seq: 15, time: start, data: { compactionId: 'c1', summary: [{ type: 'text', text: words }], model: 'deepseek-flash', provider: 'p' } },
+    { ...said(16, 3, words, { kind: 'compact-checkpoint', compactionId: 'c1' }), surfaceOp: { op: 'replace', startSeq: 1, endSeq: 14 }, sourceEventSeqs: [[1, 14]] },
+    { ...said(17, 3, words, typed, 'message-1'), surfaceOp: { op: 'replace', startSeq: 16, endSeq: 16 }, sourceEventSeqs: [16] },
+    // A queued message is written again when a turn takes it; a slash command and its outcome are not messages.
+    { type: 'agent/inbox/spliced', seq: 18, time: start, data: { target: 'next-turn', start: 0, inserted: [said(0, 0, words).data] } },
+    { type: 'command/run', seq: 19, time: start, data: { commandId: 'cmd-1', name: 'feedback', args: words, source: { kind: 'user' } } },
+    { type: 'command/done', seq: 20, time: start, data: { commandId: 'cmd-1', kind: 'success', text: words } },
+    { type: 'feedback/record', seq: 21, time: start, data: { text: words } },
+    reply(22, 3, { inputTokens: 5, outputTokens: 1 }, { message: { id: 'assistant-22', role: 'assistant', content: [{ type: 'text', text: words }], source: { kind: 'model', provider: 'p', model: 'm' } } }),
+    result(23, 'call_1'),
+    { type: 'session/title', seq: 24, time: start, data: { title: words, messageSeqs: [1], source: { kind: 'user' } } },
+    // The earliest logs kept a steering message under its own name, wrapped or bare, and gave a message no id.
+    { type: 'steering/message', seq: 25, time: start + 4000, data: { turn: 2, message: said(0, 0, 'thx').data } },
+    { type: 'steering/message', seq: 26, time: start + 5000, data: { turn: 2, content: [{ type: 'text', text: words }], source: { kind: 'user' } } },
+    { type: 'steering/message', seq: 27, time: start, data: { turn: 2, content: [{ type: 'text', text: words }], source: { kind: 'plugin', plugin: 'goal' } } },
+    said(28, 6, 'ty', { kind: 'user' }, null),
+    { ...said(29, 6, 'ty', { kind: 'user' }, null), seq: undefined },
+    { type: 'user/message', seq: 30, time: start, data: { id: 'message-30', role: 'user', content: privateText, source: privateText } },
+    { type: 'user/message', seq: 31, time: start, data: { id: 'message-31', role: 'user', content: { text: words }, source: { kind: 'user' } } },
+  ]);
+  // A subagent is briefed by the agent that started it, and what is typed to it is not typed in a main session.
+  await session(root, 'child', [header('child', { origin: 'subagent', parentSession: 'main', delegationDepth: 1 }),
+    said(1, 1, words, { kind: 'agent-message', form: 'relay', senderSessionId: 'main' }), said(2, 2, words), call(3, 3, 'call_1', 'read')]);
+  await session(root, 'grandchild', [header('grandchild', { delegationDepth: 2 }), said(1, 1, words)]);
+  // A side conversation is the user's own, after the history it was forked with.
+  await session(root, 'side', [header('side', { origin: 'side', parentSession: 'main', isSeeded: true }), said(1, 1, words), endSeed(2, true), said(3, 7, 'thanks! one more please')]);
+  await session(root, 'undated', [header('undated', { createdAt: 0 }), { ...said(1, 0, words), time: undefined }]);
+  const { activityEvents, toolEvents, diagnostics } = await scan(root);
+  assert.deepEqual(activityEvents.map(event => [event.sessionId, event.timestamp, event.id]), [
+    [hash('deepseek-harness', 'main'), iso(1), ...thanks('main', 'message-1')],
+    [hash('deepseek-harness', 'main'), iso(2), ...thanks('main', 'message-2')],
+    [hash('deepseek-harness', 'main'), iso(4), ...thanks('main', 'message-0')],
+    // A message the log gave no id is known by the one the harness gives it when it migrates the log.
+    [hash('deepseek-harness', 'main'), iso(5), ...thanks('main', 'legacy-message:main:26')],
+    [hash('deepseek-harness', 'main'), iso(6), ...thanks('main', 'legacy-message:main:28')],
+    [hash('deepseek-harness', 'side'), iso(7), ...thanks('side', 'message-3')],
+    // The same message also said please.
+    [hash('deepseek-harness', 'side'), iso(7), hash('deepseek-harness', 'please', 'side', 'message-3')],
+  ]);
+  assert.deepEqual(activityEvents.map(event => event.kind), [...Array(6).fill('gratitude'), 'please']);
+  assert.ok(activityEvents.every(event => event.agent === 'deepseek-harness' && event.mode === null && event.machineId === 'local-machine'));
+  // A subagent's tool calls are its own session's.
+  assert.deepEqual(toolEvents.map(event => [event.sessionId, event.name]), [[hash('deepseek-harness', 'child'), 'read']]);
+  assert.equal(diagnostics.invalidRecords, 1);
+});
+
+test('DeepSeek Harness drops the tool calls and thank-yous a fork copied, and knows the rest wherever a copy turns up', async t => {
+  const [first, second] = [join(await tree(t), 'a'), join(await tree(t), 'b')];
+  const inherited = [context(0, 'deepseek-v4-pro'), said(1, 1, 'thanks'), call(2, 2, 'call_1', 'read'), result(3, 'call_1'), inner(4, 3, 'call_1', 1, 'grep')];
+  const own = [said(6, 5, 'thank you', typed, 'message-own'), call(7, 6, 'call_2', 'edit', { turn: 2 }), result(8, 'call_2')];
+  await session(first, 'parent', [header('parent'), ...inherited, call(5, 4, 'call_2', 'shell')]);
+  await session(first, 'fork', [header('fork', { isSeeded: true, version: 3 }), ...inherited, endSeed(5, true), ...own], 'session.v3.jsonl');
+  // A fork of the fork inherits both markers; a log cut off before its own marker holds nothing of its own.
+  await session(first, 'second-fork', [header('second-fork', { isSeeded: true }), ...inherited, endSeed(5, true), ...own, endSeed(9, true), call(10, 7, 'call_3', 'glob', { turn: 3 })]);
+  await session(first, 'torn-fork', [header('torn-fork', { isSeeded: true }), ...inherited, call(5, 4, undefined, 'read')]);
+  // Formats 0 and 1 mark no end: the header counts the copied rows, and a streamed reply is packed into rows numbered by their first member.
+  const old = (id, extra) => ({ type: 'session', version: 1, id, createdAt: start, delegationDepth: 0, ...extra });
+  const packed = seq0 => ({ type: 'text-chunks', seq0, time0: start, data: { turn: 1, step: 1, index: 0, dt: [3], texts: ['thanks', privateText] } });
+  const numbered = [context(0, 'deepseek-v4-pro'), said(1, 1, 'thanks'), call(2, 2, 'call_1', 'read'), packed(3), reply(5, 3, { inputTokens: 700, outputTokens: 70 }),
+    said(6, 5, 'thank you', typed, 'message-own'), call(7, 6, 'call_2', 'edit', { turn: 2 }), packed(8), reply(10, 7, { inputTokens: 900, outputTokens: 90 }),
+    // A row that lost its number cannot be placed on either side of the cut.
+    { ...call(11, 8, 'call_3', 'glob'), seq: undefined }];
+  await session(first, 'old-parent', [old('old-parent'), ...numbered.slice(0, 5)], 'session.v1.jsonl');
+  await session(first, 'old-fork', [old('old-fork', { seedLength: 6, parentSession: 'old-parent' }), ...numbered], 'session.v1.jsonl');
+  await session(first, 'old-empty-seed', [old('old-empty-seed', { seedLength: 0 }), ...numbered.slice(0, 3)], 'session.jsonl');
+
+  // The same fork in a second root, migrated to a newer format: the rows were renumbered, the calls and messages kept their ids.
+  const later = record => ({ ...record, seq: record.seq + 3 });
+  await session(second, 'fork', [header('fork', { isSeeded: true }), ...inherited, endSeed(5, true), { type: 'system/message', seq: 6, time: start, data: { turn: 2, step: 1,
+    message: { id: 'system-6', role: 'system', content: [{ type: 'text', text: `thanks ${privateText}` }], source: { kind: 'system-prompt' } } }, surfaceOp: 'append' },
+    ...own.map(later), call(12, 9, 'call_9', 'write', { turn: 3 })]);
+
+  const session_ = name => hash('deepseek-harness', name);
+  const one = await scan(first);
+  assert.deepEqual(one.toolEvents.map(event => [event.sessionId, event.name]).sort(), [
+    [session_('parent'), 'read'], [session_('parent'), 'grep'], [session_('parent'), 'shell'],
+    [session_('fork'), 'edit'], [session_('second-fork'), 'glob'],
+    [session_('old-parent'), 'read'], [session_('old-fork'), 'edit'], [session_('old-empty-seed'), 'read'],
+  ].sort());
+  assert.deepEqual(one.activityEvents.map(event => [event.sessionId, event.timestamp]).sort(), [
+    [session_('parent'), iso(1)], [session_('fork'), iso(5)], [session_('old-parent'), iso(1)], [session_('old-fork'), iso(5)], [session_('old-empty-seed'), iso(1)],
+  ].sort());
+  // The copied reply is the parent's usage, in the old formats as in the new.
+  assert.deepEqual(one.events.map(event => [event.sessionId, event.tokens.input]).sort(), [[session_('old-parent'), 700], [session_('old-fork'), 900]].sort());
+  assert.deepEqual([one.diagnostics.invalidToolRecords, one.diagnostics.invalidRecords], [0, 0]);
+
+  for (const roots of [[first, second], [second, first], [first, second, second]]) {
+    const both = await scan(roots);
+    const forked = mergeToolEvents(both.toolEvents).filter(event => event.sessionId === session_('fork'));
+    assert.deepEqual(forked.map(event => event.name).sort(), ['edit', 'write']);
+    assert.equal(mergeToolEvents(both.toolEvents).length, one.toolEvents.length + 1);
+    assert.deepEqual(mergeActivityEvents(both.activityEvents), mergeActivityEvents(one.activityEvents));
+  }
 });
 
 test('DeepSeek Harness reads only the newest generation of a session', async t => {

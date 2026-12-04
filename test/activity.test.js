@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createActivityParser, isGratitude, mergeActivityEvents, summarizeActivity } from '../src/activity.js';
+import { manners, createActivityParser, mergeActivityEvents, summarizeActivity } from '../src/activity.js';
+
+const isGratitude = content => manners(content).includes('gratitude');
+const isPlease = content => manners(content).includes('please');
+const isSwear = content => manners(content).includes('swear');
 
 const time = '2026-04-15T15:00:00.000Z';
 const source = 'private-session';
@@ -21,6 +25,70 @@ test('quoted, reported, idiomatic, pasted and injected thanks do not count', () 
     [{ type:'tool_result',content:'thanks'}], [{ type:'image' }]]) assert.equal(isGratitude(text), false, JSON.stringify(text).slice(0, 60));
 });
 
+test('a typed please counts in any letter case, alone or beside a thank-you', () => {
+  for (const text of ['please fix the tests', 'Could you PLEASE run it?', 'Please.', 'run it again pls', 'plz', 'yes please!',
+    [{ type:'image' }, { type:'text', text:'one more time, please' }], 'x'.repeat(3000) + ' please']) {
+    assert.deepEqual(manners(text), ['please'], JSON.stringify(text).slice(0, 60));
+  }
+  assert.deepEqual(manners('Thanks, please deploy'), ['gratitude', 'please']);
+  assert.deepEqual(manners('Thank You'), ['gratitude']);
+});
+
+test('quoted, reported, pasted and injected pleases do not count, nor words that only contain one', () => {
+  for (const text of ['say please', 'the button is labelled "Please wait"', 'I am pleased with this', 'displeased', 'plsql migration', '',
+    '<system-reminder>please continue</system-reminder>', 'x'.repeat(800) + ' please ' + 'y'.repeat(800),
+    [{ type:'tool_result', content:'please retry' }]]) assert.equal(isPlease(text), false, JSON.stringify(text).slice(0, 60));
+});
+
+test('a message with a please and a thank-you is one of each, and a Codex mirror of it adds nothing', () => {
+  const parse = createActivityParser('claude-code', source);
+  const both = parse(human('id-1', 'Please rerun that. Thanks!'));
+  assert.deepEqual(both.map(event => event.kind), ['gratitude', 'please']);
+  assert.equal(new Set(both.map(event => event.id)).size, 2);
+  const summary = summarizeActivity([...both, ...parse(human('id-2', 'please stop'))]);
+  assert.deepEqual([summary.gratitudeTurns, summary.pleaseTurns, summary.politeSessions, summary.politeAgents],
+    [1, 2, 1, [{ name: 'claude-code', turns: 3 }]]);
+  const codex = createActivityParser('codex', source);
+  const time = '2026-03-14T12:00:00Z';
+  const kinds = [
+    ...codex({ type: 'response_item', timestamp: time, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'please fix it' }] } }),
+    ...codex({ type: 'event_msg', timestamp: time, payload: { type: 'user_message', message: 'please fix it' } }),
+  ].map(event => event.kind);
+  assert.deepEqual(kinds, ['please']);
+});
+
+test('a typed swear counts in any letter case and spelling, once for the message', () => {
+  for (const text of ['what the fuck is this', 'WTF', 'Fucking FIX IT', 'this is bullshit', 'holy shit', 'damn it', 'goddammit', 'dammit', 'that is crappy',
+    'you dumbass', 'assholes', 'what the hell', 'f***ing tests', 'f**k', 'sh*t', 'ffs', 'pissed off now', 'shit shit shit',
+    [{ type:'image' }, { type:'text', text:'oh for fucks sake' }], 'x'.repeat(3000) + ' fuck']) {
+    assert.deepEqual(manners(text), ['swear'], JSON.stringify(text).slice(0, 60));
+  }
+  assert.deepEqual(manners('Shit, sorry. Please undo that, thanks'), ['gratitude', 'please', 'swear']);
+});
+
+test('words that only look like a swear, and quoted, reported, pasted or injected ones, do not count', () => {
+  for (const text of ['brainfuck interpreter', 'the shell script says hello', 'pass the class and assert it', 'scrap that', 'rm f*.js', '**f** is bold',
+    'a massive bass', 'Dick wrote the bloody parser', 'cockpit', 'shiitake', 'Scunthorpe', 'what the help text says', 'he said shit',
+    'the test is named "damn"', '', '<task-notification>what the hell</task-notification>', 'x'.repeat(800) + ' fuck ' + 'y'.repeat(800),
+    [{ type:'tool_result', content:'fuck' }]]) assert.equal(isSwear(text), false, JSON.stringify(text).slice(0, 60));
+});
+
+test('swears are summed apart from the courtesies, with their own sessions and agents', () => {
+  const parse = createActivityParser('claude-code', source);
+  const events = [...parse(human('id-1', 'fuck, that broke it')), ...parse(human('id-2', 'damn. please fix it')), ...parse(human('id-3', 'thanks'))];
+  assert.deepEqual(events.map(event => event.kind), ['swear', 'please', 'swear', 'gratitude']);
+  assert.ok(!/fuck|damn/.test(JSON.stringify(events)));
+  const summary = summarizeActivity(events);
+  assert.deepEqual([summary.swearTurns, summary.swearSessions, summary.swearAgents], [2, 1, [{ name: 'claude-code', turns: 2 }]]);
+  assert.deepEqual([summary.gratitudeTurns, summary.pleaseTurns, summary.politeAgents], [1, 1, [{ name: 'claude-code', turns: 2 }]]);
+  // Told which model each message went to, swears and courtesies are each ranked by model.
+  const byModel = summarizeActivity(events, event => (event.id === events[0].id ? 'model-a' : event.kind === 'gratitude' ? undefined : 'model-b'));
+  assert.deepEqual(byModel.swearModels, [{ name: 'model-a', turns: 1 }, { name: 'model-b', turns: 1 }]);
+  // The thank-you went to a session with no usage record, so only the please has a model.
+  assert.deepEqual(byModel.politeModels, [{ name: 'model-b', turns: 1 }]);
+  assert.deepEqual([summary.swearModels, summary.politeModels], [[], []]);
+});
+
 test('thanks are counted per message, per session and per agent without keeping any text', () => {
   const parse = createActivityParser('claude-code', source);
   const activities = parse(human('id-1','Thanks!',{ permissionMode:'bypassPermissions' }));
@@ -28,7 +96,8 @@ test('thanks are counted per message, per session and per agent without keeping 
   activities.push(...parse(human('id-2','thank you')));
   parse(human('id-3','PRIVATE_TASK_PROMPT'));
   const summary = summarizeActivity([...activities,...activities]);
-  assert.deepEqual(summary,{gratitudeTurns:2,gratitudeSessions:1,handsOffSessions:1,gratitudeAgents:[{name:'claude-code',turns:2}],
+  assert.deepEqual(summary,{gratitudeTurns:2,pleaseTurns:0,politeSessions:1,politeAgents:[{name:'claude-code',turns:2}],politeModels:[],
+    swearTurns:0,swearSessions:0,swearAgents:[],swearModels:[],handsOffSessions:1,
     permissionModes:[{mode:'bypassPermissions',sessions:1}]});
   assert.ok(!JSON.stringify(activities).includes('Thanks'));
   assert.ok(!JSON.stringify(activities).includes(source));

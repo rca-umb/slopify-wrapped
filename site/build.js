@@ -91,6 +91,9 @@ function client() {
   });
 }
 
+// The function's source carries the line endings of the checkout it was read from. The page is the same everywhere.
+const script = client.toString().replace(/\r\n/g, '\n');
+
 export async function renderSite() {
   const demo = JSON.parse(await readFile(new URL('../examples/demo.json', import.meta.url), 'utf8'));
   const story = buildStory(buildRecap(demo, { year: 2026, timezone: 'UTC', privacy: {} }));
@@ -139,7 +142,7 @@ ${logo(accent, ground)}
 <div class="links"><a href="${REPO}">GitHub</a><a href="${PACKAGE}">npm</a></div>
 <small>Demo cards show synthetic data. An independent project, not affiliated with Spotify.</small>
 </footer>
-<script>(${client.toString()})();</script>
+<script>(${script})();</script>
 </body>
 </html>
 `;

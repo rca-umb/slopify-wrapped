@@ -194,10 +194,14 @@ export function summarize(events, { year, timezone = 'UTC', toolEvents = [] } = 
   const toolAgents = new Map();
   let toolCalls = 0;
   let mcpCalls = 0;
+  const servers = new Map();
   for (const event of mergeToolEvents(toolEvents)) {
     if (year !== undefined && dateParts(event.timestamp, timezone).year !== year) continue;
     toolCalls = count(toolCalls + 1);
-    if (event.mcpServer !== null) mcpCalls = count(mcpCalls + 1);
+    if (event.mcpServer !== null) {
+      mcpCalls = count(mcpCalls + 1);
+      servers.set(event.mcpServer, count((servers.get(event.mcpServer) ?? 0) + 1));
+    }
     sessions.add(event.sessionId);
     tools.set(event.name, count((tools.get(event.name) ?? 0) + 1));
     toolAgents.set(event.agent, count((toolAgents.get(event.agent) ?? 0) + 1));
@@ -210,5 +214,5 @@ export function summarize(events, { year, timezone = 'UTC', toolEvents = [] } = 
     agents: rank(agents), models: rank(models), busiestDay: rank(days)[0] ?? null,
     weekendTokens, weekdayTokens: total(tokens) - weekendTokens,
     weekendModel: rank(weekendModels)[0] ?? null, busiestWeekday: rank(weekdays)[0] ?? null, lateNights: lateDates.size,
-    toolCalls, mcpCalls, tools: rankCalls(tools), toolsByAgent: rankCalls(toolAgents) };
+    toolCalls, mcpCalls, tools: rankCalls(tools), toolsByAgent: rankCalls(toolAgents), mcpServerCalls: rankCalls(servers) };
 }

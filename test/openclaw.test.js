@@ -4,8 +4,9 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
+import * as zlib from 'node:zlib';
 import { openClawRoots, scanOpenClaw } from '../src/extra-agents/openclaw.js';
-import { hash, mergeEvents } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents } from '../src/core.js';
 import { estimateUsd } from '../src/pricing.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
@@ -287,4 +288,230 @@ test('OpenClaw homes default to its current and earlier names, and OPENCLAW_DIR 
   for (const blank of ['', ' ', ' , , ']) assert.deepEqual(openClawRoots(home, { OPENCLAW_DIR: blank }), defaults);
   assert.deepEqual(openClawRoots(home, { OPENCLAW_DIR: ' /data/openclaw , ~/archive/.clawdbot,~,/data/openclaw' }),
     ['/data/openclaw', join(home, 'archive', '.clawdbot'), home]);
+});
+
+// A transcript entry as the session writer appends it, and the messages it wraps.
+let entries = 0;
+const entry = (message, extra = {}) => ({ type: 'message', id: `e${++entries}`, parentId: entries > 1 ? `e${entries - 1}` : null,
+  timestamp: new Date(message.timestamp ?? start).toISOString(), ...extra, message });
+const call = (id, name, type = 'toolCall') => ({ type, ...(id === null ? {} : { id }), name, arguments: { command: privateText, server: privateText } });
+const asks = (offset, ...blocks) => entry({ role: 'assistant', content: [{ type: 'text', text: privateText }, { type: 'thinking', thinking: privateText }, ...blocks],
+  api: 'openai-responses', provider: 'openai', model: 'gpt-5.2', stopReason: 'toolUse', timestamp: start + offset * 1000 });
+const answers = (offset, id, name, details) => entry({ role: 'toolResult', toolCallId: id, toolName: name, content: [{ type: 'text', text: privateText }],
+  ...(details ? { details } : {}), isError: false, timestamp: start + offset * 1000 });
+// What a script or `dispatch_action` ran for the model, written once when the tool finished.
+const nested = (offset, id, name, parent, details) => entry({ role: 'custom', customType: 'openclaw.nested-tool.v1', display: true, excludeFromContext: true, content: '',
+  details: { runId: 'run-1', scopeId: 'scope-1', afterEntryId: null, startOrder: 0, parentToolCallId: parent, toolCallId: id, toolName: name, input: { query: privateText },
+    result: { content: [{ type: 'text', text: privateText }], ...(details ? { details } : {}) }, isError: false, startedAt: start + offset * 1000, timestamp: start + offset * 1000 + 500 },
+  timestamp: start + offset * 1000 });
+const says = (offset, content, fields = {}) => entry({ role: 'user', content, timestamp: start + offset * 1000, ...fields });
+const person = { provenance: { kind: 'external_user' } };
+const tools = out => out.toolEvents.map(event => [event.name, event.mcpServer, event.timestamp]);
+const session = name => hash('openclaw', name);
+
+// One conversation: seven calls the model made, and everything around them that is not a call.
+const conversation = () => [
+  { type: 'session', version: 3, id: 'chat', timestamp: iso(0), cwd: `/Users/${privateText}` },
+  asks(1, call('call_1', 'exec'), call('call_2', 'granola__list_meetings')),
+  answers(2, 'call_1', 'exec', { status: 'completed', exitCode: 0, aggregated: privateText }),
+  // Only the result of an MCP tool says which server it belongs to.
+  answers(2, 'call_2', 'granola__list_meetings', { mcpServer: 'Granola Notes', mcpTool: 'list_meetings', text: privateText }),
+  // Older block names, a failed call, and a block with no ID, which OpenClaw itself does not take for a call.
+  asks(3, call('toolu_3', 'read', 'toolUse'), call('fc_4', 'web_search', 'functionCall'), call(null, 'ignored'), call('', 'ignored'), 'not-a-block', null),
+  entry({ role: 'toolResult', toolCallId: 'toolu_3', toolName: 'read', content: [{ type: 'text', text: privateText }], isError: true, timestamp: start + 3500 }),
+  // A wrapper counts as the call it is, and so does what it ran. A nested record of a call already asked for adds nothing.
+  asks(5, call('call_5', 'dispatch_action')),
+  nested(6, 'nested_6', 'granola__get_notes', 'call_5', { mcpServer: 'Granola Notes', mcpTool: 'get_notes' }),
+  nested(6, 'call_5', 'dispatch_action', undefined),
+  answers(7, 'call_5', 'dispatch_action', { result: { details: { mcpServer: privateText } } }),
+  // Some models number their calls from one in every message: the same ID later is another call.
+  asks(8, call('call_1', 'exec')),
+  // Neither a call nor a result.
+  entry({ role: 'custom', customType: 'openclaw.note', display: true, content: privateText, details: { toolCallId: 'x', toolName: privateText }, timestamp: start + 9000 }),
+  entry({ role: 'bashExecution', command: privateText, output: privateText, exitCode: 0, timestamp: start + 9000 }),
+  { type: 'custom', id: 'c1', parentId: null, timestamp: iso(9), customType: 'openclaw.cache-ttl', data: { toolCallId: 'call_9', name: privateText } },
+  { type: 'compaction', id: 'c2', parentId: 'c1', timestamp: iso(9), summary: `thanks ${privateText}`, firstKeptEntryId: 'e1', tokensBefore: 5 },
+];
+const counted = [
+  ['exec', null, iso(1)], ['granola__list_meetings', 'Granola Notes', iso(1)], ['web_search', null, iso(3)], ['read', null, iso(3)],
+  ['dispatch_action', null, iso(5)], ['granola__get_notes', 'Granola Notes', iso(6)], ['exec', null, iso(8)],
+];
+
+test('OpenClaw counts each tool call the model made once, and names the MCP server from the result', async t => {
+  const root = await tree(t);
+  await sessionFile(root, 'agents/main/sessions/chat.jsonl', conversation());
+  const out = await scan(root);
+  assert.deepEqual(tools(out).sort(), [...counted].sort());
+  assert.ok(out.toolEvents.every(event => event.agent === 'openclaw' && event.sessionId === session('chat') && event.machineId === 'local-machine'));
+  assert.equal(new Set(out.toolEvents.map(event => event.id)).size, 7);
+  assert.deepEqual([out.events, out.activityEvents], [[], []]);
+  assert.deepEqual(out.diagnostics, { ...fresh().diagnostics, files: 1 });
+
+  // A call that cannot be dated is reported, not counted.
+  const undated = await tree(t);
+  await sessionFile(undated, 'agents/main/sessions/undated.jsonl', [
+    { type: 'message', message: { role: 'assistant', content: [call('call_1', 'exec')] } }]);
+  const none = await scan(undated);
+  assert.deepEqual(none.toolEvents, []);
+  assert.equal(none.diagnostics.invalidToolRecords, 1);
+});
+
+test('OpenClaw reads the same tool calls from the database, and counts a call found in both stores or in two homes once', async t => {
+  const root = await tree(t);
+  const [files, database, both, renamed] = ['files', 'database', 'both', 'renamed'].map(name => join(root, name));
+  const rows = conversation();
+  await sessionFile(files, 'agents/main/sessions/chat.jsonl', rows);
+  await agentDb(database, rows.map(row => ['chat', row]));
+  // A row that only looks like a call is still not one, and a broken one is not opened.
+  await agentDb(database, [['other', { type: 'message', message: { role: 'user', content: `"toolCall" ${privateText}` } }],
+    ['other', `{"type":"message","message":{"role":"toolResult","content":"${privateText}`]], { agent: 'worker' });
+  await sessionFile(both, 'agents/main/sessions/chat.jsonl', rows);
+  await agentDb(both, rows.map(row => ['chat', row]));
+  await sessionFile(renamed, 'agents/main/sessions/chat.jsonl.reset.2026-09-21T06-34-44.520Z', rows);
+
+  const fromFiles = await scan(files);
+  const fromDatabase = await scan(database);
+  assert.deepEqual(fromDatabase.toolEvents, fromFiles.toolEvents);
+  assert.deepEqual(tools(fromDatabase).sort(), [...counted].sort());
+  for (const homes of [[both], [files, database, renamed], [renamed, both, files]]) {
+    const out = fresh();
+    const other = { id: 'someone-else', agent: 'grok' };
+    out.toolEvents.push(other);
+    await scan(homes, { out });
+    assert.equal(out.toolEvents[0], other);
+    assert.deepEqual(out.toolEvents.slice(1), fromFiles.toolEvents);
+  }
+  // A stats file written before the migration merges with a scan made after it.
+  assert.equal(mergeToolEvents(fromFiles.toolEvents, fromDatabase.toolEvents).length, 7);
+});
+
+// What people and programs put into a session as user messages.
+const inputs = () => [
+  // Typed in the web chat, the apps or the terminal, and a direct Telegram message: OpenClaw marks these as a person's.
+  says(1, 'thanks, that fixed it', { idempotencyKey: 'run-1:user', ...person }),
+  says(2, [{ type: 'text', text: 'Thank you!' }, { type: 'image', data: privateText, mimeType: 'image/png' }],
+    { provenance: { kind: 'external_user', sourceChannel: 'telegram' }, __openclaw: { senderId: privateText, senderName: privateText, senderIsOwner: true,
+      senderIdentity: { type: 'observation', id: privateText, pluginId: 'telegram', accountId: null, senderKind: 'human' }, transport: { channel: 'telegram', messageId: '77' } } }),
+  says(3, `no gratitude here ${privateText}`, person),
+  // No mark: a WhatsApp or Slack message, a group's chatter, or anything written before the mark existed, envelope and all.
+  says(4, 'thanks'),
+  says(5, `[WhatsApp +15550001111 Mon 2026-09-20 10:01 UTC] thanks ${privateText}\n[message_id: ${privateText}]`),
+  says(6, 'Read HEARTBEAT.md if it exists. thanks'),
+  // Marked as coming from the host or from another session.
+  says(7, 'thanks', { provenance: { kind: 'internal_system', sourceTool: 'heartbeat' } }),
+  says(8, 'thanks', { display: false, provenance: { kind: 'internal_system', sourceTool: 'cron_execution', jobId: privateText } }),
+  says(9, `[Inter-session message] sourceSession=${privateText} isUser=false\nthanks`, { provenance: { kind: 'inter_session', sourceTool: 'subagent_announce', sourceSessionKey: privateText } }),
+  says(10, 'thanks', { provenance: { kind: 'inter_session', sourceTool: 'sessions_send', sourceRole: 'subagent' } }),
+  says(11, 'thanks', { provenance: 'external_user' }),
+  // A person's, but not typed to the agent: spoken, forwarded, a bot's, addressed to other people, hidden, or filed late with a picture.
+  says(12, 'thanks', { provenance: { kind: 'external_user', sourceChannel: 'voice', sourceTool: 'gateway.voice.transcript' } }),
+  says(13, 'thanks', { ...person, __openclaw: { forwarded: true } }),
+  says(14, 'thanks', { ...person, __openclaw: { senderIdentity: { type: 'observation', id: 'b', pluginId: 'telegram', accountId: null, senderKind: 'bot' } } }),
+  says(15, 'thanks', { ...person, __openclaw: { humanAddressed: true } }),
+  says(16, 'thanks', { ...person, display: false }),
+  says(17, 'thanks', { ...person, __openclaw: { lateMedia: true } }),
+  says(18, 'thanks', { ...person, synthetic: true }),
+  // Other records that hold words.
+  entry({ role: 'assistant', content: [{ type: 'text', text: 'thanks' }], timestamp: start + 19_000, ...person }),
+  entry({ role: 'custom', customType: 'openclaw.runtime-context', content: 'thanks', display: false, timestamp: start + 19_000, ...person }),
+  { type: 'custom_message', id: 'm1', parentId: null, timestamp: iso(19), customType: 'note', content: 'thanks', display: true, ...person },
+  { type: 'branch_summary', id: 'm2', parentId: 'm1', timestamp: iso(19), fromId: 'e1', summary: 'thanks' },
+];
+const thanked = out => out.activityEvents.map(event => [event.kind, event.sessionId, event.timestamp]);
+
+test('OpenClaw counts a thank-you only in a message it marks as written by a person, from files and from the database alike', async t => {
+  const root = await tree(t);
+  const [files, database, both] = ['files', 'database', 'both'].map(name => join(root, name));
+  const rows = inputs();
+  await sessionFile(files, 'agents/main/sessions/chat.jsonl', rows);
+  await agentDb(database, rows.map(row => ['chat', row]));
+  await sessionFile(both, 'agents/main/sessions/chat.jsonl.deleted.2026-09-21T06-34-44.520Z', rows);
+  await agentDb(both, rows.map(row => ['chat', row]));
+
+  const fromFiles = await scan(files);
+  assert.deepEqual(thanked(fromFiles), [['gratitude', session('chat'), iso(1)], ['gratitude', session('chat'), iso(2)]]);
+  assert.ok(fromFiles.activityEvents.every(event => event.agent === 'openclaw' && event.mode === null && event.machineId === 'local-machine'));
+  assert.equal(new Set(fromFiles.activityEvents.map(event => event.id)).size, 2);
+  assert.deepEqual([fromFiles.events, fromFiles.toolEvents], [[], []]);
+  for (const homes of [[database], [both], [files, both, database], [database, files]]) {
+    const out = fresh();
+    const other = { id: 'someone-else', agent: 'grok' };
+    out.activityEvents.push(other);
+    await scan(homes, { out });
+    assert.equal(out.activityEvents[0], other);
+    assert.deepEqual(out.activityEvents.slice(1), fromFiles.activityEvents);
+  }
+});
+
+test('OpenClaw reads the compressed events of a session in cold storage', { skip: !zlib.zstdCompressSync }, async t => {
+  const root = await tree(t);
+  const file = await agentDb(root, [], { schema: `CREATE TABLE transcript_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+    event_json TEXT, event_zstd BLOB, event_utf8_bytes INTEGER, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, seq))` });
+  const db = new DatabaseSync(file);
+  const insert = db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, ?, ?)');
+  const pack = event => { const text = Buffer.from(JSON.stringify(event)); return [null, zlib.zstdCompressSync(text), text.length]; };
+  const reply = (id, time, model) => ({ id, type: 'message', message: { role: 'assistant', ...(model ? { model } : {}), timestamp: time,
+    content: [{ type: 'text', text: privateText }, { type: 'toolCall', id: `call-${id}`, name: 'bash', arguments: { command: privateText } }],
+    usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 } } });
+  // A cold session: every row is compressed, and the model comes from an earlier row.
+  insert.run('cold', 0, ...pack({ id: 'm0', type: 'model_change', modelId: 'gpt-5.2' }), start);
+  insert.run('cold', 1, ...pack(reply('a1', start + 1000)), start);
+  // A live session beside it keeps its text, and a blob that is not zstd is one bad row.
+  insert.run('live', 0, JSON.stringify(reply('a2', start + 2000, 'gpt-5')), null, null, start);
+  insert.run('live', 1, null, Buffer.from(privateText), 28, start);
+  db.close();
+  const out = await scan(root);
+  assert.deepEqual(seen(out).map(([model, time]) => [model, time]), [['gpt-5.2', iso(1)], ['gpt-5', iso(2)]]);
+  assert.deepEqual(out.toolEvents.map(event => [event.name, event.timestamp]).sort(), [['bash', iso(1)], ['bash', iso(2)]]);
+  assert.equal(out.diagnostics.malformedLines, 1);
+});
+
+test('OpenClaw gives what a fork copied to the session it was copied from', async t => {
+  const root = await tree(t);
+  const shared = [asks(1, call('call_1', 'exec')), answers(2, 'call_1', 'granola__x', { mcpServer: 'Granola Notes' }), says(3, 'thanks', person)];
+  const parent = [{ type: 'session', version: 3, id: 'parent', timestamp: iso(0), cwd: privateText }, ...shared, asks(4, call('call_2', 'read'))];
+  // A fork names its source in its header, a newer one also the copied entries its source already counts.
+  const header = marks => ({ type: 'session', version: 3, id: 'fork', timestamp: iso(5), cwd: privateText, ...marks });
+  const own = [asks(6, call('call_1', 'write')), says(7, 'thank you, again please', person)];
+  const expected = {
+    tools: [['exec', 'Granola Notes', iso(1), session('parent')], ['read', null, iso(4), session('parent')], ['write', null, iso(6), session('a-fork')]],
+    thanks: [['gratitude', session('parent'), iso(3)], ['gratitude', session('a-fork'), iso(7)], ['please', session('a-fork'), iso(7)]],
+  };
+  const seen = out => ({ tools: out.toolEvents.map(event => [event.name, event.mcpServer, event.timestamp, event.sessionId]), thanks: thanked(out) });
+
+  for (const marks of [{ parentSession: `/Users/${privateText}/parent.jsonl` }, { inheritedThrough: ['e3'] }]) {
+    const home = await tree(t);
+    // The fork sorts first, so it is read first; the copies still go to the parent.
+    await sessionFile(home, 'agents/main/sessions/a-fork.jsonl', [header(marks), ...shared, ...own]);
+    await sessionFile(home, 'agents/main/sessions/parent.jsonl', parent);
+    assert.deepEqual(seen(await scan(home)), expected);
+  }
+  // The same in the database, and with the fork in one home and its parent in another, read in either order.
+  await agentDb(join(root, 'db'), [...[header({ inheritedThrough: ['e3'] }), ...shared, ...own].map(row => ['a-fork', row]), ...parent.map(row => ['parent', row])]);
+  const fromDatabase = await scan(join(root, 'db'));
+  assert.deepEqual(seen(fromDatabase), expected);
+  await sessionFile(join(root, 'one'), 'agents/main/sessions/a-fork.jsonl', [header({ parentSession: 'parent' }), ...shared, ...own]);
+  await sessionFile(join(root, 'two'), 'agents/main/sessions/parent.jsonl', parent);
+  for (const homes of [['one', 'two'], ['two', 'one']]) {
+    const out = await scan(homes.map(name => join(root, name)));
+    assert.deepEqual([out.toolEvents, out.activityEvents], [fromDatabase.toolEvents, fromDatabase.activityEvents]);
+  }
+  // With its parent gone, a fork keeps what it copied. The calls keep their identities.
+  const alone = await scan(join(root, 'one'));
+  assert.deepEqual(seen(alone).tools, [['exec', 'Granola Notes', iso(1), session('a-fork')], ['write', null, iso(6), session('a-fork')]]);
+  assert.equal(mergeToolEvents(alone.toolEvents, fromDatabase.toolEvents).length, 3);
+});
+
+test('OpenClaw leaves out compaction checkpoints and trajectory logs, which copy a session under another name', async t => {
+  const root = await tree(t);
+  const rows = [assistant({ input: 10, output: 20 }, { model: 'gpt-5.2' }), asks(1, call('call_1', 'exec')), says(2, 'thanks', person)];
+  await sessionFile(root, 'agents/main/sessions/chat.jsonl', rows);
+  await sessionFile(root, 'agents/main/sessions/chat.checkpoint.0b5e8a52-7c0f-4d53-9a52-3c1f2a6d9e10.jsonl', rows);
+  await sessionFile(root, 'agents/main/sessions/chat.checkpoint.0B5E8A52-7C0F-4D53-9A52-3C1F2A6D9E10.jsonl.deleted.2026-09-21T06-34-44.520Z', rows);
+  await sessionFile(root, 'agents/main/sessions/chat.trajectory.jsonl', rows);
+  // Not a checkpoint's name, so a session of its own.
+  await sessionFile(root, 'agents/main/sessions/chat.checkpoint.notes.jsonl', [assistant({ input: 1, output: 1 }, { model: 'gpt-5.2', time: start + 5000 })]);
+  const out = await scan(root);
+  assert.deepEqual(out.events.map(event => [event.sessionId, event.tokens.input]), [[session('chat'), 10], [session('chat.checkpoint.notes'), 1]]);
+  assert.deepEqual([out.toolEvents.length, out.activityEvents.length, out.diagnostics.files], [1, 1, 2]);
 });

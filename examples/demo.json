@@ -298,6 +298,24 @@
       "timestamp": "2026-02-17T16:12:00.000Z"
     },
     {
+      "id": "e84d2997f39c40499c97819dfe97887757c8687ff286b1d4771bfef627953062",
+      "sessionId": "5b865759912c4dfc0574e1894b43b94850f0f70720d71a5cb7bb915a667b5166",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "gemini-cli",
+      "kind": "swear",
+      "mode": null,
+      "timestamp": "2026-02-22T03:09:00.000Z"
+    },
+    {
+      "id": "e6cff0b8a94d102a1d41a8c43e77e9833af6c192614fc3c5fc5971353dd63fb6",
+      "sessionId": "5b865759912c4dfc0574e1894b43b94850f0f70720d71a5cb7bb915a667b5166",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "gemini-cli",
+      "kind": "please",
+      "mode": null,
+      "timestamp": "2026-02-22T03:15:00.000Z"
+    },
+    {
       "id": "5f3b394364892f285d7fdc2086b5e229d9d80ba0d8a49567f3a83ea4ada5c152",
       "sessionId": "5b865759912c4dfc0574e1894b43b94850f0f70720d71a5cb7bb915a667b5166",
       "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
@@ -314,6 +332,51 @@
       "kind": "permission",
       "mode": "autopilot",
       "timestamp": "2026-09-08T19:20:00.000Z"
+    },
+    {
+      "id": "26a78a33b2d50cbcccfe79f4afcfef003127053fe7c00f6500b45a577bffe7d4",
+      "sessionId": "277f1d94b542e3b4e1803a7c9de19850bcbe8731e85c2a369600d52a036f5f92",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "codex",
+      "kind": "swear",
+      "mode": null,
+      "timestamp": "2026-11-12T16:11:20.000Z"
+    },
+    {
+      "id": "88848223f9725ffdc7f4c7655a640215f6a2590a2a4aa78858a21493d76dd18f",
+      "sessionId": "277f1d94b542e3b4e1803a7c9de19850bcbe8731e85c2a369600d52a036f5f92",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "codex",
+      "kind": "swear",
+      "mode": null,
+      "timestamp": "2026-11-12T16:14:05.000Z"
+    },
+    {
+      "id": "ed08e4f15f90df9ceb4696ea9b4661b5fc1e14341a01ac01bee5e02d1cc0a802",
+      "sessionId": "277f1d94b542e3b4e1803a7c9de19850bcbe8731e85c2a369600d52a036f5f92",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "codex",
+      "kind": "swear",
+      "mode": null,
+      "timestamp": "2026-11-12T16:19:40.000Z"
+    },
+    {
+      "id": "8a6044cf345a30b2523753d8c27962ef4ef814cdc1ed88825c48b14a3f175640",
+      "sessionId": "277f1d94b542e3b4e1803a7c9de19850bcbe8731e85c2a369600d52a036f5f92",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "codex",
+      "kind": "please",
+      "mode": null,
+      "timestamp": "2026-11-12T16:20:45.000Z"
+    },
+    {
+      "id": "239d2b204b7484d29230a2b67ab796cf7466b799d71d8dee203fa9e81624b57b",
+      "sessionId": "277f1d94b542e3b4e1803a7c9de19850bcbe8731e85c2a369600d52a036f5f92",
+      "machineId": "369149bb00d24c8b7bf25dc1467ebe2492af0f7225775f40baaba4fb7a2c5a14",
+      "agent": "codex",
+      "kind": "please",
+      "mode": null,
+      "timestamp": "2026-11-12T16:21:45.000Z"
     },
     {
       "id": "8a3bc1bc63b37250ac8af3cb6c31d3153826391f38740e1476bb1d4914181f3f",

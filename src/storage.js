@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { PERMISSION_MODES, mergeActivityEvents } from './activity.js';
+import { MANNERS, PERMISSION_MODES, mergeActivityEvents } from './activity.js';
 import { estimateUsd } from './pricing.js';
 export { machineIdentity, writePrivate } from './collection.js';
 import { modelName, toolName, SECRET_MODEL, TOKEN_KEYS, count, total, timestamp, mergeEvents, applyPrivacy,
@@ -46,13 +46,10 @@ export function mergePrivateUsage(...groups) {
 
 export function decodeCollection(value) {
   keys(value, ['schemaVersion', 'events', 'toolEvents', 'activityEvents']);
-  if (![1, 2, 3].includes(value.schemaVersion) || !Array.isArray(value.events)) throw new Error('Unsupported export format.');
-  if (value.schemaVersion === 1) keys(value, ['schemaVersion', 'events']);
-  if (value.schemaVersion === 2) keys(value, ['schemaVersion', 'events', 'toolEvents']);
-  if (value.schemaVersion === 3 && !Array.isArray(value.activityEvents)) throw new Error('Missing activity records.');
-  if (value.schemaVersion >= 2 && !Array.isArray(value.toolEvents)) throw new Error('Missing tool records.');
+  if (value.schemaVersion !== 3) throw new Error('Unsupported export format.');
+  if (![value.events, value.toolEvents, value.activityEvents].every(Array.isArray)) throw new Error('Missing records.');
   const events = value.events.map(event => {
-    keys(event, value.schemaVersion >= 3 ? [...EVENT_KEYS, ...USAGE_DETAILS] : EVENT_KEYS);
+    keys(event, [...EVENT_KEYS, ...USAGE_DETAILS]);
     if (!identifiers(event)
       || typeof event.model !== 'string' || event.model !== modelName(event.model)) {
       throw new Error('Invalid export record.');
@@ -65,8 +62,8 @@ export function decodeCollection(value) {
     return { id: event.id, sessionId: event.sessionId, machineId: event.machineId,
       agent: event.agent, model: event.model, timestamp: timestamp(event.timestamp), tokens, ...usageDetails(event, tokens) };
   });
-  const toolEvents = (value.toolEvents ?? []).map(event => {
-    keys(event, value.schemaVersion >= 3 ? [...TOOL_KEYS, 'serverKey'] : TOOL_KEYS);
+  const toolEvents = value.toolEvents.map(event => {
+    keys(event, [...TOOL_KEYS, 'serverKey']);
     if (event.serverKey !== undefined && !(typeof event.serverKey === 'string' && ID.test(event.serverKey) && event.mcpServer !== null)) {
       throw new Error('Invalid private server identifier.');
     }
@@ -78,11 +75,11 @@ export function decodeCollection(value) {
       agent: event.agent, name: event.name, mcpServer: event.mcpServer, timestamp: timestamp(event.timestamp),
       ...(event.serverKey ? { serverKey: event.serverKey } : {}) };
   });
-  const activityEvents = (value.activityEvents ?? []).map(event => {
+  const activityEvents = value.activityEvents.map(event => {
     keys(event, ACTIVITY_KEYS);
     const validMode = event.kind === 'permission' && PERMISSION_MODES.includes(event.mode);
-    const gratitude = event.kind === 'gratitude' && event.mode === null;
-    if (!identifiers(event) || (!validMode && !gratitude)) throw new Error('Invalid activity record.');
+    const manner = MANNERS.includes(event.kind) && event.mode === null;
+    if (!identifiers(event) || (!validMode && !manner)) throw new Error('Invalid activity record.');
     return { id: event.id, sessionId: event.sessionId, machineId: event.machineId,
       agent: event.agent, kind: event.kind, mode: event.mode, timestamp: timestamp(event.timestamp) };
   });
@@ -114,7 +111,7 @@ export async function readCollection(path, { optional = false } = {}) {
     throw new Error('Unable to read stats file.');
   }
   try { return decodeCollection(JSON.parse(content)); }
-  catch { throw new Error('Invalid stats file: expected a version 1, 2, or 3 Slopify export with allowlisted stats only.'); }
+  catch { throw new Error('Invalid stats file: expected a version 3 Slopify export with allowlisted stats only.'); }
 }
 
 export async function readExport(path, options) {

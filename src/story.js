@@ -1,4 +1,4 @@
-import { currency, number, percent, politeness } from './presentation.js';
+import { currency, number, percent, politeness, rudeness } from './presentation.js';
 
 // The Wrapped as an ordered list of screens. Each screen is plain data, built
 // only from the recap summary, so the page and the share images cannot show
@@ -72,7 +72,7 @@ export function buildStory(summary) {
       lines: `${number(s.totalTokens)} tokens went through a model on your behalf.`,
       facts: [{ label: 'Read from cache', value: `${compact(s.tokens.cacheRead)} · ${percent(s.tokens.cacheRead, s.totalTokens)}` },
         { label: 'New input', value: compact(s.tokens.input + s.tokens.cacheWrite) },
-        { label: 'Written by models', value: compact(s.tokens.output) }] });
+        { label: 'Model replies', value: compact(s.tokens.output) }] });
     add({ id: 'agents', theme: 'coral', layout: 'rank', eyebrow: plural(s.agents.length, 'Your agent', 'Your top agents'),
       headline: agentLabel(s.agents[0].name),
       lines: s.agents.length === 1 ? 'The only agent you needed.' : `${percent(s.agents[0].tokens, s.totalTokens)} of your tokens, across ${number(s.agents.length)} agents.`,
@@ -84,21 +84,16 @@ export function buildStory(summary) {
   }
 
   if (pricing?.pricedEvents > 0) {
-    const records = pricing.pricedEvents + pricing.unpricedEvents;
+    const top = pricing.mostExpensiveDay;
     const facts = [];
-    if (pricing.recordedUsd > 0) {
-      facts.push({ label: 'From your agents’ own cost records', value: currency(pricing.recordedUsd) },
-        { label: 'Estimated from list prices', value: currency(Math.max(0, pricing.knownUsd - pricing.recordedUsd)) });
+    if (top) facts.push({ label: 'Most expensive day', value: `${day(top.date)} · ${dollars(top.usd).text}` });
+    if (s.busiestDay) facts.push({ label: 'Busiest day by tokens', value: `${day(s.busiestDay.name)} · ${compact(s.busiestDay.tokens)}` });
+    // A total that leaves usage out says so; one that covers everything needs no footnote.
+    if (pricing.unpricedEvents > 0) {
+      facts.push({ label: 'Left out, no public price', value: `${percent(pricing.unpricedEvents, pricing.pricedEvents + pricing.unpricedEvents)} of requests` });
     }
-    facts.push({ label: 'Usage records with a price', value: `${number(pricing.pricedEvents)} of ${number(records)}` });
     add({ id: 'cost', theme: 'amber', layout: 'hero', eyebrow: 'At API prices', hero: dollars(pricing.knownUsd),
       lines: 'What this year would have cost pay-as-you-go.', facts });
-    if (pricing.mostExpensiveDay) {
-      const top = pricing.mostExpensiveDay;
-      add({ id: 'expensive-day', theme: 'coral', layout: 'hero', eyebrow: 'Most expensive day', hero: dollars(top.usd),
-        lines: `On ${day(top.date)} you burned through more than on any other day.`,
-        facts: s.busiestDay ? [{ label: 'Busiest day by tokens', value: `${day(s.busiestDay.name)} · ${compact(s.busiestDay.tokens)}` }] : [] });
-    }
   }
 
   if (s.events && s.totalTokens) {
@@ -108,30 +103,48 @@ export function buildStory(summary) {
     if (s.busiestWeekday) facts.push({ label: 'Busiest day of the week', value: WEEKDAYS[s.busiestWeekday.name] ?? s.busiestWeekday.name });
     const pct = Math.round(share * 100);
     add({ id: 'weekend', theme: 'teal', layout: 'hero', eyebrow: 'Weekend warrior', hero: { text: `${pct}%`, count: { value: pct, suffix: '%' } },
-      // Two days in seven is an even spread.
-      lines: `of your tokens were spent on Saturdays and Sundays. ${share > 2 / 7 ? 'No days off.' : 'Weekends were mostly yours.'}`, facts });
+      // Two days in seven, 29%, is a weekend worked like any other day. The comment follows the number shown.
+      lines: `of your tokens were spent on Saturdays and Sundays. ${pct < 25 ? 'You mostly took weekends off.' : pct <= 33 ? 'No days off.' : 'Weekends were your busiest days.'}`, facts });
     if (s.lateNights > 0) {
       add({ id: 'late-night', theme: 'periwinkle', layout: 'hero', eyebrow: 'Late-night prompting', hero: whole(s.lateNights),
         lines: `${plural(s.lateNights, 'night')} you were still prompting at 3 am.`, facts: [] });
     }
   }
 
-  if (activity?.gratitudeTurns > 0) {
-    const thanks = politeness(s);
-    const favorite = activity.gratitudeAgents[0];
-    add({ id: 'polite', theme: 'mint', layout: 'hero', eyebrow: 'How polite!', hero: whole(thanks.turns),
-      lines: `${plural(thanks.turns, 'time')} you said thanks to an agent.`,
-      facts: [...(favorite ? [{ label: 'Most thanked', value: `${agentLabel(favorite.name)} · ${number(favorite.turns)}` }] : []),
-        { label: 'Sessions with a thank-you', value: number(activity.gratitudeSessions) }] });
+  const polite = politeness(s);
+  if (polite.turns > 0) {
+    // The model that heard the most of it, or the agent where no usage record names one.
+    const model = activity.politeModels?.[0];
+    const favorite = model ?? activity.politeAgents[0];
+    const words = [polite.pleases && 'please', polite.thanks && 'thanks'].filter(Boolean).join(' or ');
+    add({ id: 'polite', theme: 'mint', layout: 'hero', eyebrow: 'How polite!', hero: whole(polite.turns),
+      lines: `${plural(polite.turns, 'time')} you said ${words} to an agent.`,
+      facts: [{ label: 'Please', value: number(polite.pleases) }, { label: 'Thank you', value: number(polite.thanks) },
+        ...(favorite ? [{ label: 'Most polite to', value: `${model ? modelLabel(favorite.name) : agentLabel(favorite.name)} · ${number(favorite.turns)}` }] : [])] });
+  }
+
+  const rude = rudeness(s);
+  if (rude.turns > 0) {
+    // The model that took the most of it, or the agent where no usage record names one.
+    const model = activity.swearModels?.[0];
+    const target = model ?? activity.swearAgents[0];
+    const name = target && (model ? modelLabel(target.name) : agentLabel(target.name));
+    add({ id: 'rude', theme: 'coral', layout: 'hero', eyebrow: 'How rude!', hero: whole(rude.turns),
+      lines: `${plural(rude.turns, 'time')} you swore in a prompt.`,
+      facts: [...(target ? [{ label: 'Most sworn at', value: `${name} · ${number(target.turns)}` }] : []),
+        { label: 'Sessions with a swear', value: number(activity.swearSessions) },
+        ...(polite.turns ? [{ label: 'Please and thank you', value: number(polite.turns) }] : [])] });
   }
 
   if (history?.earlyAdopter) {
     const { model, days, date } = history.earlyAdopter;
     const facts = [{ label: 'First recorded use', value: day(date) }];
     if (history.launchWeek) {
+      // Everything you used that week, on any model, against the week before.
       const week = history.launchWeek;
-      facts.push({ label: `${modelLabel(week.model)} launch week`, value: `${compact(week.tokens)} tokens` },
-        { label: 'The week before', value: `${compact(week.priorWeekTokens)} tokens` });
+      const growth = week.tokens / week.priorWeekTokens;
+      facts.push({ label: week.model === model ? 'All your usage in its launch week' : `All usage, ${modelLabel(week.model)} launch week`,
+        value: growth >= 2 ? `${growth.toFixed(1)}× the week before` : `Up ${Math.round((growth - 1) * 100)}% on the week before` });
     }
     add({ id: 'early-adopter', theme: 'lime', layout: 'hero', eyebrow: 'Early adopter',
       hero: days === 0 ? { text: 'Day one' } : whole(days, ` ${plural(days, 'day')}`),
@@ -150,10 +163,11 @@ export function buildStory(summary) {
       ranks: s.tools.slice(0, 5).map(row => ({ name: row.name, value: number(row.calls), share: row.calls / (s.tools[0].calls || 1) })) });
     if (s.mcpCalls > 0 && s.mcpServers !== undefined) {
       const range = s.mcpServersMax > s.mcpServers;
-      add({ id: 'mcp', theme: 'periwinkle', layout: 'hero', eyebrow: 'MCP collector',
-        hero: range ? { text: `${number(s.mcpServers)}–${number(s.mcpServersMax)}` } : whole(s.mcpServers),
-        lines: `MCP ${plural(range ? 2 : s.mcpServers, 'server')} plugged into your agents.`,
-        facts: [{ label: 'Calls to MCP tools', value: number(s.mcpCalls) }] });
+      const servers = s.mcpServerCalls ?? [];
+      add({ id: 'mcp', theme: 'periwinkle', layout: 'rank', eyebrow: 'MCP collector',
+        headline: range ? `${number(s.mcpServers)}–${number(s.mcpServersMax)}` : number(s.mcpServers), ...(range ? {} : { count: { value: s.mcpServers } }),
+        lines: `MCP ${plural(range ? 2 : s.mcpServers, 'server')} plugged into your agents, called ${number(s.mcpCalls)} ${plural(s.mcpCalls, 'time')}.`,
+        ranks: servers.slice(0, 5).map(row => ({ name: row.name, value: number(row.calls), share: row.calls / (servers[0].calls || 1) })) });
     }
   }
 

@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { kimiRoots, scanKimi } from '../src/extra-agents/kimi.js';
-import { hash, mergeEvents } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents } from '../src/core.js';
+import { mergeActivityEvents } from '../src/activity.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
 const second = Date.parse('2026-09-20T10:01:02.000Z') / 1000;
@@ -34,13 +35,24 @@ const status = (usage, { at = second, id, ...payload } = {}) => ({ ...(at === nu
 const record = (usage, { at = second * 1000, scope = 'turn', model = 'kimi-code/kimi-for-coding' } = {}) => ({ type: 'usage.record',
   ...(model === null ? {} : { model }), usage, usageScope: scope, ...(at === null ? {} : { time: at }) });
 const shape = event => [event.model, event.timestamp, event.tokens];
+// Any other message of the old layout, and one repeated to the session by a subagent.
+const wire = (type, payload = {}, at = second) => ({ timestamp: at, message: { type, payload } });
+const relayed = (inner, { agent, at = inner.timestamp } = {}) => wire('SubagentEvent',
+  { ...(agent ? { parent_tool_call_id: 'Agent:0', agent_id: agent, subagent_type: 'coder' } : { task_tool_call_id: 'Task:0' }), event: inner.message }, at);
+const call = (id, name, at) => wire('ToolCall',
+  { type: 'function', ...(id ? { id } : {}), function: { name, arguments: JSON.stringify({ command: privateText }) }, extras: null }, at);
+// One step of Kimi Code's loop, and a prompt as it opens a turn.
+const loop = (event, at) => ({ type: 'context.append_loop_event', agentId: 'main', event, time: at });
+const prompt = (words, at, { id, origin = { kind: 'user' }, ...rest } = {}) => ({ type: 'turn.prompt', agentId: 'main',
+  input: typeof words === 'string' ? [{ type: 'text', text: words }] : words, origin, ...(id ? { promptId: id, turnId: 0, trigger: 'normal' } : {}), ...rest, time: at });
+const tool = event => [event.name, event.mcpServer, event.timestamp];
 
-test('Kimi CLI reads the four buckets, the fractional clock and the configured model from old wire logs', async t => {
+test('Kimi CLI reads the four buckets and the fractional clock from old wire logs, and never opens the configuration', async t => {
   const root = await tree(t);
   await put(root, 'config.json', JSON.stringify({ model: 'kimi-k2', api_key: privateText, providers: { moonshot: { base_url: `https://${privateText}` } } }));
   await put(root, `sessions/${privateText}/session-a/wire.jsonl`, [
     { type: 'metadata', protocol_version: '1.3', title: privateText },
-    { timestamp: second + 0.420942, message: { type: 'TurnBegin', payload: { user_input: `thanks ${privateText}` } } },
+    { timestamp: second + 0.420942, message: { type: 'TurnBegin', payload: { user_input: `please, and thanks ${privateText}` } } },
     { timestamp: second + 0.5, message: { type: 'ToolCall', payload: { id: 'call-1', function: { name: 'Shell', arguments: privateText } } } },
     status({ input_other: 100, output: 50, input_cache_read: 10, input_cache_creation: 20 }, { at: second + 1.123, id: 'msg-1' }),
     status({ input_other: 7, output: 3 }, { at: second + 2 }),
@@ -51,20 +63,21 @@ test('Kimi CLI reads the four buckets, the fractional clock and the configured m
   ]);
   const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
   assert.deepEqual(events.map(shape), [
-    ['kimi-k2', iso(1.123), { input: 100, cacheRead: 10, cacheWrite: 20, output: 50 }],
-    ['kimi-k2', iso(2), { input: 7, cacheRead: 0, cacheWrite: 0, output: 3 }],
+    ['kimi-for-coding', iso(1.123), { input: 100, cacheRead: 10, cacheWrite: 20, output: 50 }],
+    ['kimi-for-coding', iso(2), { input: 7, cacheRead: 0, cacheWrite: 0, output: 3 }],
   ]);
   assert.ok(events.every(event => event.agent === 'kimi-cli' && event.sessionId === hash('kimi-cli', 'session-a')
     && event.machineId === 'local-machine' && !('recordedUsd' in event)));
   assert.equal(new Set(events.map(event => event.id)).size, 2);
-  assert.deepEqual([toolEvents, activityEvents], [[], []]);
-  // The wire log and config.json.
-  assert.deepEqual(diagnostics, { files: 2, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 1, unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 });
+  assert.deepEqual(toolEvents.map(tool), [['Shell', null, iso(0.5)]]);
+  assert.deepEqual(activityEvents.map(event => [event.kind, event.timestamp]), [['gratitude', iso(0.42)], ['please', iso(0.42)]]);
+  assert.ok([...toolEvents, ...activityEvents].every(event => event.agent === 'kimi-cli' && event.sessionId === hash('kimi-cli', 'session-a')));
+  // The wire log alone: config.json holds keys and is left shut.
+  assert.deepEqual(diagnostics, { files: 1, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 1, unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 });
 });
 
 test('Kimi Code counts turn records only and files every agent under its session', async t => {
   const root = await tree(t);
-  await put(root, 'config.json', JSON.stringify({ model: 'not-used-by-new-logs' }));
   await put(root, 'sessions/workspace/session-b/agents/agent-1/wire.jsonl', [
     record({ inputOther: 3064, output: 76, inputCacheRead: 14848, inputCacheCreation: 0 }, { at: 1782113184943 }),
     // The running total of the session repeats the turns before it.
@@ -89,18 +102,17 @@ test('Kimi Code counts turn records only and files every agent under its session
     ['unknown', '2026-06-22T07:26:30.000Z', { input: 14, cacheRead: 0, cacheWrite: 0, output: 2 }],
   ]);
   assert.ok(events.every(event => event.sessionId === hash('kimi-cli', 'session-b')));
-  // config.json is opened only for logs that name no model.
   assert.deepEqual([diagnostics.files, diagnostics.invalidRecords], [2, 0]);
 });
 
-test('Kimi falls back to the plan name when no model is configured', async t => {
-  for (const config of [null, '{}', '{"model":"  "}', '{"model":42}', 'not json']) {
+test('Kimi files a log that names no model under the plan name, whatever the configuration says', async t => {
+  for (const config of [null, '{"model":"kimi-k2"}', 'not json']) {
     const root = await tree(t);
     if (config !== null) await put(root, 'config.json', config);
     await put(root, 'sessions/group/s/wire.jsonl', [status({ input_other: 5 })]);
     const { events, diagnostics } = await scan(root);
     assert.deepEqual(events.map(shape), [['kimi-for-coding', iso(0), { input: 5, cacheRead: 0, cacheWrite: 0, output: 0 }]], config);
-    assert.equal(diagnostics.malformedLines, config === 'not json' ? 1 : 0);
+    assert.deepEqual([diagnostics.files, diagnostics.malformedLines], [1, 0]);
   }
 });
 
@@ -161,16 +173,16 @@ test('Kimi keeps one copy of a repeated report, the one with the most output', a
     // A copy that never got its output keeps what it has.
     status({ input_other: 30, total: 45 }, { id: 'm4', at: second + 9 }),
   ]);
-  // The same report in another session is that session's own.
-  await put(root, 'sessions/group/session-b/wire.jsonl', [status(same, { id: 'm1' })]);
+  // The same report in another session is the copy a fork made of it.
+  await put(root, 'sessions/group/session-b/wire.jsonl', [status(same, { id: 'm1' }), status(same, { id: 'm1', at: second + 0.002 })]);
   const { events, diagnostics } = await scan(root);
-  assert.equal(events.length, 9);
+  assert.equal(events.length, 10);
   const merged = mergeEvents(events);
   assert.equal(merged.length, 8);
   assert.deepEqual(merged.at(-1).tokens, { input: 30, cacheRead: 0, cacheWrite: 0, output: 0 });
   assert.equal(diagnostics.invalidRecords, 0);
 
-  // Turn records carry no message id: the session, the instant and the counts identify them.
+  // Turn records carry no message id: the instant and the counts identify them.
   const code = await tree(t);
   const turn = { inputOther: 10, output: 2 };
   await put(code, 'sessions/ws/s/agents/main/wire.jsonl', [record(turn), record(turn), record(turn, { at: second * 1000 + 1 }), record({ ...turn, output: 3 })]);
@@ -183,24 +195,21 @@ test('Kimi gives a record the same identity in ~/.kimi and in ~/.kimi-code', asy
   const [cli, code] = kimiRoots(home, {});
   const rows = [status({ input_other: 100, output: 50, input_cache_read: 10 }, { id: 'msg-1' }),
     record({ inputOther: 30, output: 4 }, { at: (second + 5) * 1000 })];
-  await put(cli, 'config.json', JSON.stringify({ model: 'kimi-k2' }));
   await put(cli, 'sessions/group/session-a/wire.jsonl', [status({ input_other: 100, input_cache_read: 10, total: 160 }, { id: 'msg-1' }), rows[1]]);
-  // The copy sits under another group folder and another configured model.
-  await put(code, 'config.json', JSON.stringify({ model: 'kimi-k2.6' }));
+  // The copy sits under another group folder.
   await put(code, 'sessions/migrated/session-a/wire.jsonl', rows);
   await put(code, 'sessions/migrated/session-a/agents/main/wire.jsonl', rows);
   const out = await scan(cli);
   await scan(code, out);
   assert.equal(out.events.length, 6);
   assert.deepEqual(mergeEvents(out.events).map(shape), [
-    ['kimi-k2', iso(0), { input: 100, cacheRead: 10, cacheWrite: 0, output: 50 }],
+    ['kimi-for-coding', iso(0), { input: 100, cacheRead: 10, cacheWrite: 0, output: 50 }],
     ['kimi-for-coding', iso(5), { input: 30, cacheRead: 0, cacheWrite: 0, output: 4 }],
   ]);
-  // Three wire logs and, for the old records in them, each root's config.json.
-  assert.equal(out.diagnostics.files, 5);
+  assert.equal(out.diagnostics.files, 3);
 });
 
-test('Kimi opens only wire logs at the two known depths', async t => {
+test('Kimi opens only wire logs at the known depths', async t => {
   const root = await tree(t);
   const line = [record({ inputOther: 1, output: 1 })];
   await put(root, 'sessions/wire.jsonl', line);
@@ -212,18 +221,22 @@ test('Kimi opens only wire logs at the two known depths', async t => {
   await put(root, 'sessions/ws/session/agents/agent-1/other.jsonl', line);
   await put(root, 'sessions/ws/session/agents/agent-1/deeper/wire.jsonl', line);
   await put(root, 'sessions/ws/session/notes/agent-1/wire.jsonl', line);
+  await put(root, 'sessions/group/session/subagents/wire.jsonl', line);
+  await put(root, 'sessions/group/session/subagents/a1b2c3d4/context.jsonl', [{ role: 'user', content: privateText }]);
+  await put(root, 'sessions/group/session/subagents/a1b2c3d4/deeper/wire.jsonl', line);
   await put(root, 'wire.jsonl', line);
   assert.equal((await scan(root)).diagnostics.files, 0);
 
   await put(root, 'sessions/group/session/wire.jsonl', line);
   await put(root, 'sessions/ws/session/agents/agent-1/wire.jsonl', line);
+  await put(root, 'sessions/group/session/subagents/a1b2c3d4/wire.jsonl', line);
   // A wire log with no usage yet is normal; one that is not a wire log at all is reported.
   await put(root, 'sessions/group/quiet/wire.jsonl', [{ type: 'metadata', protocol_version: '1.3' }]);
   await put(root, 'sessions/group/empty/wire.jsonl', '');
   await put(root, 'sessions/group/strange/wire.jsonl', [{ role: 'user', content: privateText }, [1, 2], 7, null]);
   const { events, diagnostics } = await scan(root);
-  assert.equal(events.length, 2);
-  assert.deepEqual(diagnostics, { files: 5, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 0, unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 1 });
+  assert.equal(events.length, 3);
+  assert.deepEqual(diagnostics, { files: 6, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 0, unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 1 });
 });
 
 test('Kimi treats a missing or empty data root as nothing to read', async t => {
@@ -245,4 +258,224 @@ test('Kimi data roots default to both products and honour KIMI_DATA_DIR', () => 
   assert.deepEqual(kimiRoots(home, { KIMI_DATA_DIR: '/data/kimi' }), ['/data/kimi']);
   assert.deepEqual(kimiRoots(home, { KIMI_DATA_DIR: ' ~/first, /backup/kimi ,~/first, ,~, ~other/x ' }),
     [join(home, 'first'), '/backup/kimi', home, '~other/x']);
+});
+
+test('Kimi CLI counts each tool call once, a subagent\'s from its own log, and the thanks a person typed', async t => {
+  const root = await tree(t);
+  const reply = { input_other: 9, output: 1 };
+  await put(root, 'sessions/group/session-a/wire.jsonl', [
+    { type: 'metadata', protocol_version: '1.10' },
+    wire('TurnBegin', { user_input: `thanks for the help ${privateText}` }, second),
+    call('Shell:0', 'Shell', second + 1),
+    // Everything else about a call repeats it: a late piece, the approval, the result, the request to a client.
+    wire('ToolCallPart', { arguments_part: privateText }, second + 1.1),
+    wire('ApprovalRequest', { id: 'request-1', tool_call_id: 'Shell:0', sender: 'Shell', action: 'run command', description: privateText }, second + 1.2),
+    wire('ApprovalResponse', { request_id: 'request-1', response: 'reject', feedback: `thanks ${privateText}` }, second + 1.3),
+    wire('ToolResult', { tool_call_id: 'Shell:0', return_value: { is_error: true, output: privateText, message: privateText } }, second + 1.4),
+    wire('ToolCallRequest', { id: 'Shell:0', name: 'Shell', arguments: privateText }, second + 1.5),
+    // An MCP tool goes by its bare name, with no word of its server.
+    call('search_docs:1', 'search_docs', second + 2),
+    wire('SteerInput', { user_input: [{ type: 'text', text: 'thx' }] }, second + 3),
+    // Before wire 1.6 a subagent had no log of its own, only these copies.
+    relayed(call('ReadFile:0', 'ReadFile', second + 4)),
+    relayed(wire('TurnBegin', { user_input: `thank you ${privateText}` }, second + 4.1)),
+    relayed(status(reply, { at: second + 4.2, id: 'task-1' })),
+    // Since then the copy names the agent, whose own log is the one read.
+    relayed(call('Grep:0', 'Grep', second + 5.01), { agent: 'a1b2c3d4', at: second + 5.011 }),
+    relayed(status({ input_other: 20, output: 2 }, { at: second + 5.02, id: 'sub-1' }), { agent: 'a1b2c3d4', at: second + 5.021 }),
+    wire('TurnEnd', {}, second + 6),
+    // A flow opens turns of its own inside the one the person began.
+    wire('TurnBegin', { user_input: '/flow:release' }, second + 7),
+    wire('TurnBegin', { user_input: 'thanks, keep going' }, second + 7.1),
+    wire('TurnEnd', {}, second + 7.2),
+    wire('TurnEnd', {}, second + 7.3),
+    wire('TurnBegin', { user_input: `<system>thanks ${privateText}</system>` }, second + 8),
+    wire('TurnEnd', {}, second + 8.1),
+    wire('TurnBegin', { user_input: [{ type: 'text', text: 'Thank you!' }, { type: 'image_url', image_url: { url: `data:${privateText}`, id: null } }] }, second + 9),
+    // The model's ids count from nought again in a fresh context; the clock sets the calls apart.
+    call('Shell:0', 'Shell', second + 9.5),
+    call(null, 'Shell', second + 9.6),
+    wire('BtwBegin', { id: 'btw-1', question: `thanks ${privateText}` }, second + 9.7),
+    wire('TurnBegin', { user_input: 'no more words' }, second + 9.8),
+    wire('TurnEnd', {}),
+  ]);
+  await put(root, 'sessions/group/session-a/subagents/a1b2c3d4/wire.jsonl', [
+    { type: 'metadata', protocol_version: '1.10' },
+    wire('TurnBegin', { user_input: `thank you ${privateText}` }, second + 5),
+    call('Grep:0', 'Grep', second + 5.01),
+    status({ input_other: 20, output: 2 }, { at: second + 5.02, id: 'sub-1' }),
+    wire('SteerInput', { user_input: 'thanks' }, second + 5.03),
+    wire('TurnEnd', {}, second + 5.04),
+  ]);
+  const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
+  assert.deepEqual(toolEvents.map(tool), [
+    ['Shell', null, iso(1)], ['search_docs', null, iso(2)], ['ReadFile', null, iso(4)], ['Shell', null, iso(9.5)], ['Grep', null, iso(5.01)],
+  ]);
+  assert.equal(new Set(toolEvents.map(event => event.id)).size, 5);
+  assert.deepEqual(activityEvents.map(event => [event.kind, event.mode, event.timestamp]),
+    [['gratitude', null, iso(0)], ['gratitude', null, iso(3)], ['gratitude', null, iso(9)]]);
+  assert.equal(new Set(activityEvents.map(event => event.id)).size, 3);
+  // A subagent's usage is read where its calls are.
+  assert.deepEqual(events.map(shape), [
+    ['kimi-for-coding', iso(4.2), { input: 9, cacheRead: 0, cacheWrite: 0, output: 1 }],
+    ['kimi-for-coding', iso(5.02), { input: 20, cacheRead: 0, cacheWrite: 0, output: 2 }],
+  ]);
+  assert.ok([...events, ...toolEvents, ...activityEvents].every(event => event.sessionId === hash('kimi-cli', 'session-a')));
+  assert.deepEqual([diagnostics.invalidToolRecords, diagnostics.invalidRecords, diagnostics.unsupportedLogFiles], [1, 0, 0]);
+});
+
+test('Kimi Code counts tool.call steps and typed prompts, and sets injected text aside', async t => {
+  const root = await tree(t);
+  const at = 1795098852000;
+  const text = words => [{ type: 'text', text: words }];
+  await put(root, 'sessions/wd_ws/session_a/agents/main/wire.jsonl', [
+    { type: 'metadata', protocol_version: '1.5', created_at: at, min_protocol_version: '1.5' },
+    prompt([{ type: 'text', text: `thanks for that ${privateText}` },
+      { type: 'text', text: 'thank you', meta: { contentType: 'text/xml', source: 'user prompt submit hook' } }], at + 10, { id: 'msg_01' }),
+    // Words that only a hook added to the message.
+    prompt([{ type: 'text', text: 'run the build' },
+      { type: 'text', text: 'thank you', meta: { contentType: 'text/xml', source: 'user prompt submit hook' } }], at + 13, { id: 'msg_06' }),
+    // The same message as the model is shown it, and a reminder injected beside it.
+    { type: 'context.append_message', agentId: 'main', time: at + 11,
+      message: { role: 'user', content: text(`thanks for that ${privateText}`), toolCalls: [], id: 'msg_01', origin: { kind: 'user' } } },
+    { type: 'context.append_message', agentId: 'main', time: at + 12,
+      message: { role: 'user', content: text('thank you'), toolCalls: [], origin: { kind: 'injection', variant: 'date_change' } } },
+    loop({ type: 'step.begin', uuid: 'step-1', turnId: '0', step: 1 }, at + 20),
+    loop({ type: 'tool.call', uuid: 'c0ffee00-0000-4000-8000-000000000001', turnId: '0', step: 1, stepUuid: 'step-1', toolCallId: 'Bash:0', callIndex: 0,
+      rawId: 'Bash:0', name: 'Bash', args: { command: privateText }, argsRaw: privateText, display: { title: privateText } }, at + 30),
+    { type: 'permission.record_approval_result', agentId: 'main', turnId: 0, toolCallId: 'Bash:0', toolName: 'Bash', action: privateText,
+      result: { decision: 'rejected', feedback: `thanks ${privateText}` }, time: at + 31 },
+    loop({ type: 'tool.result', parentUuid: 'c0ffee00-0000-4000-8000-000000000001', toolCallId: 'Bash:0', result: { output: privateText, isError: true } }, at + 32),
+    { type: 'context.append_message', agentId: 'main', time: at + 33,
+      message: { role: 'tool', toolCallId: 'Bash:0', content: text(privateText), toolCalls: [] } },
+    loop({ type: 'tool.call', uuid: 'c0ffee00-0000-4000-8000-000000000002', stepUuid: 'step-1', toolCallId: 'mcp__github__create_issue:1',
+      name: 'mcp__github__create_issue', args: { title: privateText } }, at + 40),
+    // An older record without a uuid, a call id used again in a later context, and a record with neither.
+    loop({ type: 'tool.call', stepUuid: 'step-1', toolCallId: 'Read:2', name: 'Read' }, at + 50),
+    loop({ type: 'tool.call', stepUuid: 'step-9', toolCallId: 'Read:2', name: 'Read' }, at + 60),
+    loop({ type: 'tool.call', stepUuid: 'step-9', name: 'Read' }, at + 61),
+    loop({ type: 'content.part', uuid: 'part-1', stepUuid: 'step-1', part: { type: 'text', text: `thanks ${privateText}` } }, at + 62),
+    record({ inputOther: 100, output: 5 }, { at: at + 70 }),
+    // Not typed: a skill the person started, a shell command, a turn that only continues, a task's notice.
+    prompt(`thanks ${privateText}`, at + 80, { id: 'msg_02', origin: { kind: 'skill_activation', activationId: 'a', skillName: 'review', trigger: 'user-slash' } }),
+    prompt('thank you', at + 81, { id: 'msg_03', origin: { kind: 'shell_command', phase: 'input' } }),
+    prompt([], at + 82, { origin: { kind: 'user' }, turnId: 3, trigger: 'continue' }),
+    prompt('thanks', at + 83, { origin: { kind: 'task', taskId: 't', status: 'completed', notificationId: 'n' } }),
+    // Typed while a turn ran, in the current record and in the older one; and the turn it may open later.
+    { type: 'prompt.steered', agentId: 'main', activePromptId: 'msg_01', promptIds: ['msg_04'], messageId: 'msg_04', content: text('thx!'), steeredAt: '2026-11-19T14:34:12.474Z', time: at + 90 },
+    prompt('thx!', at + 91, { id: 'msg_04' }),
+    { type: 'turn.steer', agentId: 'main', input: text('thank you so much'), origin: { kind: 'user' }, messageId: 'msg_05', time: at + 95 },
+    { type: 'turn.steer', agentId: 'main', input: text('thanks'), origin: { kind: 'injection', variant: 'reminder' }, time: at + 96 },
+    // An old prompt has no id; its instant stands in.
+    { type: 'turn.prompt', input: text('many thanks'), origin: { kind: 'user' }, time: at + 100 },
+  ]);
+  // A subagent is prompted by the system, and its calls are its own.
+  await put(root, 'sessions/wd_ws/session_a/agents/agent-0/wire.jsonl', [
+    { type: 'metadata', protocol_version: '1.5', created_at: at + 35 },
+    prompt(`thank you ${privateText}`, at + 36, { id: 'msg_s1', origin: { kind: 'system_trigger', name: 'subagent' } }),
+    { ...loop({ type: 'tool.call', uuid: 'c0ffee00-0000-4000-8000-000000000003', stepUuid: 'step-s', toolCallId: 'Grep:0', name: 'Grep', args: { pattern: privateText } }, at + 37), agentId: 'agent-0' },
+  ]);
+  const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
+  assert.deepEqual(toolEvents.map(tool), [
+    ['Grep', null, new Date(at + 37).toISOString()],
+    ['Bash', null, new Date(at + 30).toISOString()],
+    ['mcp__github__create_issue', 'github', new Date(at + 40).toISOString()],
+    ['Read', null, new Date(at + 50).toISOString()],
+    ['Read', null, new Date(at + 60).toISOString()],
+  ]);
+  assert.equal(new Set(toolEvents.map(event => event.id)).size, 5);
+  assert.deepEqual(activityEvents.map(event => event.timestamp), [10, 90, 95, 100].map(offset => new Date(at + offset).toISOString()));
+  assert.ok(activityEvents.every(event => event.kind === 'gratitude'));
+  assert.equal(events.length, 1);
+  assert.ok([...events, ...toolEvents, ...activityEvents].every(event => event.agent === 'kimi-cli' && event.sessionId === hash('kimi-cli', 'session_a')));
+  assert.deepEqual([diagnostics.invalidToolRecords, diagnostics.invalidRecords], [1, 0]);
+});
+
+test('Kimi counts a call, a thank-you and a report once across a copied data root and a fork', async t => {
+  const home = await tree(t);
+  const [cli, code] = kimiRoots(home, {});
+  const first = [
+    { type: 'metadata', protocol_version: '1.10' },
+    wire('TurnBegin', { user_input: 'thank you' }, second),
+    call('Shell:0', 'Shell', second + 1),
+    status({ input_other: 100, output: 50 }, { at: second + 2, id: 'msg-1' }),
+    wire('TurnEnd', {}, second + 3),
+  ];
+  // /fork and /undo copy the log, line for line, into a new session and go on from there.
+  const fork = [...first,
+    wire('TurnBegin', { user_input: 'thanks again' }, second + 10),
+    call('Shell:0', 'Shell', second + 11),
+    status({ input_other: 7, output: 3 }, { at: second + 12, id: 'msg-2' }),
+    wire('TurnEnd', {}, second + 13)];
+  // Whichever of the two sessions is read first.
+  for (const name of ['a-fork', 'session-fork']) {
+    await rm(home, { recursive: true, force: true });
+    await put(cli, 'sessions/group/session-a/wire.jsonl', first);
+    await put(cli, `sessions/group/${name}/wire.jsonl`, fork);
+    await put(code, 'sessions/copied/session-a/wire.jsonl', first);
+    const out = await scan(cli);
+    await scan(code, out);
+    assert.deepEqual(mergeToolEvents(out.toolEvents).map(tool), [['Shell', null, iso(1)], ['Shell', null, iso(11)]], name);
+    assert.deepEqual(mergeEvents(out.events).map(event => event.tokens.input), [100, 7], name);
+    // A thank-you is filed under its session, so within a data root the session read first keeps the copied one.
+    const own = (await scan(cli)).activityEvents;
+    assert.deepEqual(own.map(event => event.timestamp), [iso(0), iso(10)], name);
+    assert.equal(new Set(own.map(event => event.sessionId)).size, name === 'a-fork' ? 1 : 2, name);
+    // The copied root gives it under the source session again; only a fork read before its source hides that.
+    assert.equal(mergeActivityEvents(out.activityEvents).length, name === 'a-fork' ? 3 : 2, name);
+  }
+
+  // Kimi Code copies every agent's log into the fork, then marks the end of the copy.
+  const at = 1795098852000;
+  const source = [
+    { type: 'metadata', protocol_version: '1.5', created_at: at },
+    prompt('thanks', at + 10, { id: 'msg_01' }),
+    loop({ type: 'tool.call', uuid: 'c0ffee00-0000-4000-8000-000000000001', stepUuid: 's', toolCallId: 'Bash:0', name: 'Bash' }, at + 20),
+    record({ inputOther: 100, output: 5 }, { at: at + 30 }),
+  ];
+  const root = await tree(t);
+  await put(root, 'sessions/wd_ws/session_a/agents/main/wire.jsonl', source);
+  await put(root, 'sessions/wd_ws/session_b/agents/main/wire.jsonl', [...source,
+    { type: 'forked', agentId: 'main', time: at + 1000 },
+    prompt('thank you', at + 1010, { id: 'msg_02' }),
+    loop({ type: 'tool.call', uuid: 'c0ffee00-0000-4000-8000-000000000002', stepUuid: 's2', toolCallId: 'Bash:0', name: 'Bash' }, at + 1020),
+    record({ inputOther: 200, output: 5 }, { at: at + 1030 }),
+  ]);
+  const out = await scan(root);
+  assert.equal(mergeToolEvents(out.toolEvents).length, 2);
+  assert.deepEqual(mergeEvents(out.events).map(event => event.tokens.input), [100, 200]);
+  assert.deepEqual(out.activityEvents.map(event => event.sessionId), [hash('kimi-cli', 'session_a'), hash('kimi-cli', 'session_b')]);
+});
+
+test('Kimi leaves out what Kimi Code\'s importer rebuilt from a Kimi CLI session', async t => {
+  const home = await tree(t);
+  const [cli, code] = kimiRoots(home, {});
+  const uuid = '6bc111a2-dccf-4142-9f0d-60edb9bce532';
+  await put(cli, `sessions/hash/${uuid}/wire.jsonl`, [
+    { type: 'metadata', protocol_version: '1.10' },
+    wire('TurnBegin', { user_input: 'thanks' }, second),
+    call('Shell:0', 'Shell', second + 1),
+    status({ input_other: 100, output: 50 }, { at: second + 2, id: 'msg-1' }),
+    wire('TurnEnd', {}, second + 3),
+  ]);
+  // The importer writes no usage, one instant for every record, and the calls only inside the messages.
+  const imported = (second + 3) * 1000;
+  await put(code, `sessions/wd_ws/ses_${uuid}/agents/main/wire.jsonl`, [
+    { type: 'metadata', protocol_version: '1.0', created_at: imported },
+    { type: 'turn.prompt', agentId: 'main', input: [{ type: 'text', text: 'thanks' }], origin: { kind: 'user' }, time: imported },
+    { type: 'context.append_message', message: { role: 'user', content: [{ type: 'text', text: 'thanks' }], toolCalls: [] } },
+    { type: 'context.append_message', message: { role: 'assistant', content: [],
+      toolCalls: [{ type: 'function', id: 'Shell:0', function: { name: 'Shell', arguments: JSON.stringify({ command: privateText }) } }] } },
+    { type: 'context.append_message', message: { role: 'tool', content: [{ type: 'text', text: privateText }], toolCalls: [], toolCallId: 'Shell:0' } },
+    { type: 'turn.ended', agentId: 'main', turnId: 0, reason: 'completed', time: imported },
+    // The session goes on in Kimi Code.
+    prompt('thank you', imported + 5000, { id: 'msg_01' }),
+    loop({ type: 'tool.call', uuid: 'c0ffee00-0000-4000-8000-000000000001', stepUuid: 's', toolCallId: 'Bash:0', name: 'Bash' }, imported + 6000),
+  ]);
+  const out = await scan(cli);
+  await scan(code, out);
+  assert.deepEqual(out.toolEvents.map(tool), [['Shell', null, iso(1)], ['Bash', null, iso(9)]]);
+  assert.deepEqual(out.activityEvents.map(event => [event.timestamp, event.sessionId]),
+    [[iso(0), hash('kimi-cli', uuid)], [iso(8), hash('kimi-cli', `ses_${uuid}`)]]);
+  assert.equal(out.events.length, 1);
 });

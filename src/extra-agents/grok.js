@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { count, total } from '../core.js';
-import { isGratitude } from '../activity.js';
+import { manners } from '../activity.js';
 import { allocateUsd } from '../pricing.js';
 import { addActivity, addUsage, children, hasId, records } from './io.js';
 
@@ -36,8 +36,8 @@ function consume(record, context, out) {
 
   if (update.sessionUpdate === 'user_message_chunk') {
     const typed = update.content?.type === 'text' ? update.content.text : null;
-    if (time && isGratitude(typed)) {
-      addActivity(out, { agent: 'grok', session, time, kind: 'gratitude', requestId: eventId ?? context.row });
+    for (const kind of time ? manners(typed) : []) {
+      addActivity(out, { agent: 'grok', session, time, kind, requestId: eventId ?? context.row });
     }
     return;
   }

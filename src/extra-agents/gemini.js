@@ -1,6 +1,6 @@
 import { basename, join } from 'node:path';
 import { count } from '../core.js';
-import { isGratitude } from '../activity.js';
+import { manners } from '../activity.js';
 import { pricingFields } from '../pricing.js';
 import { addActivity, addTool, addUsage, children, files, hasId, records } from './io.js';
 
@@ -16,7 +16,7 @@ function consumeMessage(message, session, out, turns) {
     const content = message.content;
     // Attached files and images are parts without text; only typed words are read.
     const text = Array.isArray(content) ? content.filter(part => typeof part?.text === 'string').map(part => part.text).join(' ') : content;
-    if (isGratitude(text)) addActivity(out, { ...common, kind: 'gratitude', requestId: message.id });
+    for (const kind of manners(text)) addActivity(out, { ...common, kind, requestId: message.id });
     return;
   }
   if (message.type !== 'gemini') return;

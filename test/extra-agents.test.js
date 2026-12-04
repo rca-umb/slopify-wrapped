@@ -39,7 +39,7 @@ test('VS Code reconstructs mutated requests, prefers model totals, and merges ro
   const root = await tree(t);
   const state = { sessionId: 'session', requests: [] };
   const request = { requestId: 'r1', modelId: 'copilot/gpt-5', timestamp: ms,
-    message: { text: 'thanks!' }, modeInfo: { permissionLevel: 'autopilot' },
+    message: { text: 'Please run it. Thanks!' }, modeInfo: { permissionLevel: 'autopilot' },
     response: [{ kind: 'toolInvocationSerialized', toolCallId: 'c1', toolId: 'file_search', invocationMessage: privateText }],
     result: { metadata: { promptTokens: 45, outputTokens: 89, toolCallRounds: [
       { timestamp: ms, toolCalls: [{ id: 'c1', name: 'file_search', arguments: privateText }, { id: 'c2', name: 'mcp__example__list' }] },
@@ -60,7 +60,7 @@ test('VS Code reconstructs mutated requests, prefers model totals, and merges ro
   assert.equal(estimateUsd(events[0]).toFixed(8), ((41 * 1.25 + 13 * 0.125 + 2 * 10) / 1e6).toFixed(8));
   assert.deepEqual(new Set(toolEvents.map(x => x.name)), new Set(['file_search','mcp__example__list']));
   assert.equal(toolEvents.length, 2);
-  assert.equal(activityEvents.filter(x => x.kind === 'gratitude').length, 1);
+  assert.deepEqual(activityEvents.filter(x => x.kind !== 'permission').map(x => x.kind), ['gratitude', 'please']);
   assert.equal(activityEvents.find(x => x.kind === 'permission').mode, 'autopilot');
 });
 
