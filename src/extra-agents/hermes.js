@@ -146,7 +146,9 @@ function messages(db, columns, sessions, out) {
   // Typed words only: rows Hermes wrote into the user role (notices, hidden
   // scaffolding, compaction summaries and restatements, merged model-only
   // turns) and group messages it merely observed are left in SQLite.
-  const typed = db.prepare(`SELECT s.id AS session, ${real('m.timestamp')} AS seconds, m.content AS content,
+  // Structured content opens with a NUL character, where some Node releases cut a
+  // text column short. Read as bytes, the column arrives whole.
+  const typed = db.prepare(`SELECT s.id AS session, ${real('m.timestamp')} AS seconds, CAST(m.content AS BLOB) AS content,
     CASE WHEN json_type(${meta},'$.typed_ask')='text' THEN json_extract(${meta},'$.typed_ask') END AS ask,
     ${has('message_uid') ? text('m.message_uid') : 'NULL'} AS uid,
     ${has('absorbed_message_uids') ? object('m.absorbed_message_uids') : 'NULL'} AS absorbed
@@ -161,7 +163,7 @@ function messages(db, columns, sessions, out) {
     if (copied([JSON.stringify(['message', root(row.session), row.seconds]), ...[row.uid, ...uids].filter(hasId).map(uid => `uid ${uid}`)])) continue;
     // What was typed on a turn with attachments is kept apart from the text
     // Hermes appended to it. Structured content is JSON behind a marker.
-    let words = row.ask ?? row.content;
+    let words = row.ask ?? Buffer.from(row.content).toString('utf8');
     if (words.startsWith('\0json:')) {
       try { words = JSON.parse(words.slice(6)); } catch { continue; }
     }

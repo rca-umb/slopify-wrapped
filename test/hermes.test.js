@@ -275,7 +275,10 @@ async function store(home, sessions, messages, schema = STORE) {
   const insert = (table, row) => {
     const columns = new Set(db.prepare('SELECT name FROM pragma_table_info(?)').all(table).map(column => column.name));
     const names = Object.keys(row).filter(name => columns.has(name));
-    db.prepare(`INSERT INTO ${table} (${names.join(',')}) VALUES (${names.map(() => '?').join(',')})`).run(...names.map(name => row[name]));
+    // Text holding a NUL is stored from its bytes, as not every Node release binds such a string whole.
+    const nul = name => typeof row[name] === 'string' && row[name].includes('\0');
+    db.prepare(`INSERT INTO ${table} (${names.join(',')}) VALUES (${names.map(name => (nul(name) ? 'CAST(? AS TEXT)' : '?')).join(',')})`)
+      .run(...names.map(name => (nul(name) ? Buffer.from(row[name]) : row[name])));
   };
   for (const row of sessions) {
     insert('sessions', { source: 'cli', model: 'gpt-5', started_at: second, input_tokens: 10, output_tokens: 5, title: privateText,

@@ -6,6 +6,8 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      # One failing version should not hide the result of the others.
+      fail-fast: false
       matrix:
         node: [22, 24, 26]
         os: [ubuntu-latest, windows-latest]
