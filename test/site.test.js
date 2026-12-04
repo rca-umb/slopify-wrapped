@@ -6,7 +6,10 @@ import { renderSite } from '../site/build.js';
 test('the published site is current, offers the install line and loads nothing', async () => {
   const page = await renderSite();
   // The page embeds real posters, so a change to the cards means running node site/build.js again.
-  assert.equal((await readFile(new URL('../site/index.html', import.meta.url), 'utf8')).replace(/\r\n/g, '\n'), page);
+  const stored = (await readFile(new URL('../site/index.html', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
+  // Two long pages that differ are unreadable as a diff, so say where they part.
+  const at = Array.from({ length: Math.max(page.length, stored.length) }).findIndex((_, index) => page[index] !== stored[index]);
+  assert.equal(at, -1, `site/index.html is out of date at character ${at}: built ${JSON.stringify(page.slice(Math.max(0, at - 60), at + 60))}, stored ${JSON.stringify(stored.slice(Math.max(0, at - 60), at + 60))}`);
   assert.match(page, /<code id="command">npm install -g slopify-wrapped<\/code>/);
   assert.match(page, /href="https:\/\/github\.com\/rca-umb\/slopify-wrapped"/);
   assert.equal((page.match(/role="img" aria-label="Slopify Wrapped 2026 \/ /g) ?? []).length, 6);

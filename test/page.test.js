@@ -98,7 +98,8 @@ test('the CLI serves the demo page until interrupted, and prints text when asked
   assert.match(page.body, /DEMO · SYNTHETIC DATA/);
   const exited = new Promise(resolve => child.once('exit', resolve));
   child.kill('SIGINT');
-  assert.equal(await exited, 0);
+  // Windows has no signals: there, kill ends the process outright and it reports no exit code.
+  assert.equal(await exited, process.platform === 'win32' ? null : 0);
   await assert.rejects(get(url));
 
   const text = spawn(process.execPath, [cli, 'demo', '--terminal', '--no-animation'], { stdio: ['ignore', 'pipe', 'pipe'] });

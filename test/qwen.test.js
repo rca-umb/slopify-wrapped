@@ -373,7 +373,8 @@ test('Qwen treats a missing or misplaced data folder as no data', async t => {
   // A data folder that is really a file cannot be listed. That is reported, not thrown.
   const out = { machineId: 'local-machine', diagnostics: { ...diagnostics }, events: [], toolEvents: [], activityEvents: [] };
   await scanQwen(join(root, 'a-file'), out);
-  assert.deepEqual([out.events, out.diagnostics.unreadableFiles, out.diagnostics.files], [[], 1, 0]);
+  // Windows reports a path through a file as missing, which is nothing to read and nothing to report.
+  assert.deepEqual([out.events, out.diagnostics.unreadableFiles, out.diagnostics.files], [[], process.platform === 'win32' ? 0 : 1, 0]);
 });
 
 test('Qwen data folders default to ~/.qwen and follow QWEN_DATA_DIR', () => {
