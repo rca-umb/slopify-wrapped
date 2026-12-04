@@ -1,5 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { currency, dailyEstimate, gratitude, percent, number } from './presentation.js';
+import { currency, dailyEstimate, politeness, percent, number } from './presentation.js';
 
 function ranking(rows, field, limit) {
   return rows.slice(0, limit).map(row => `${row.name.padEnd(26)} ${number(row[field])}`);
@@ -31,13 +31,14 @@ function chapters(summary) {
   if (pricing && summary.events) {
     const cost = dailyEstimate(summary);
     const estimates = pricing.pricedEvents ? [`${currency(pricing.knownUsd)} across priced usage records`] : ['Estimate unavailable'];
+    if (cost.recorded) estimates.push(cost.recorded);
     estimates.push(cost.coverage);
     if (cost.day) estimates.push(`${cost.day.date} · ${currency(cost.day.usd)} · highest known daily estimate`);
     add('WHAT THIS WOULD HAVE COST AT API PRICES', ...estimates);
   }
   if (activity) {
-    const thanks = gratitude(summary);
-    add('GRATITUDE TAX', thanks.turns, thanks.estimate);
+    const thanks = politeness(summary);
+    if (thanks.turns) add('HOW POLITE!', thanks.said, `Across ${thanks.sessions}`, ...(thanks.favorite ? [`Most thanked · ${thanks.favorite}`] : []));
     if (activity.permissionModes.length) add('RECORDED PERMISSION MODES', ...activity.permissionModes.map(({ mode, sessions }) =>
       `${mode} · ${number(sessions)} ${sessions === 1 ? 'session' : 'sessions'}`));
   }

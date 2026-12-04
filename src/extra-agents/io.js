@@ -2,6 +2,7 @@ import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readLogLines } from '../log-files.js';
 import { hash, makeEvent, makeToolEvent, timestamp } from '../core.js';
+import { findModel } from '../model-catalog.js';
 
 export async function children(root, diagnostics) {
   try {
@@ -66,4 +67,12 @@ export function addActivity(out, { agent, session, time, requestId, kind, mode =
     out.activityEvents.push({ id, kind, agent, mode, timestamp: at, sessionId: hash(agent, session), machineId: out.machineId });
     return id;
   } catch { out.diagnostics.invalidRecords++; }
+}
+
+// Routers and multi-provider agents prefix a model with its vendor
+// ("anthropic/claude-sonnet-4.5"). Keep the bare name when it is one we know.
+export function bareModel(name) {
+  if (typeof name !== 'string' || findModel(name)) return name;
+  const bare = name.slice(name.lastIndexOf('/') + 1);
+  return findModel(bare) ?? findModel(bare.replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, '')) ? bare : name;
 }

@@ -54,6 +54,23 @@ test('concurrent exports publish exactly one complete file and never clobber the
   assert.deepEqual(await readdir(dir), ['report.json']);
 });
 
+test('line reader keeps the whole lines of a compressed log that was cut off, and reports the file', async t => {
+  const dir = await directory(t);
+  const text = Array.from({ length: 2000 }, (_, index) => JSON.stringify({ index, pad: String(index * 7919).repeat(9) })).join('\n') + '\n';
+  const codecs = { gz: zlib.gzipSync(text), ...(zlib.zstdCompressSync ? { zst: zlib.zstdCompressSync(text) } : {}) };
+  for (const [extension, bytes] of Object.entries(codecs)) {
+    for (const cut of [1, 100, Math.floor(bytes.length / 2)]) {
+      const path = join(dir, `cut.jsonl.${extension}`);
+      await writeFile(path, bytes.subarray(0, bytes.length - cut));
+      const stats = { unreadableFiles: 0, unsupportedCompressedFiles: 0, oversizedLines: 0 };
+      const read = [];
+      for await (const line of readLogLines(path, stats)) read.push(line);
+      assert.equal(stats.unreadableFiles, 1, `${extension} cut ${cut}`);
+      assert.ok(read.length <= 2000 && read.slice(0, -1).every((line, index) => JSON.parse(line).index === index), `${extension} cut ${cut}`);
+    }
+  }
+});
+
 test('line reader handles compressed UTF-8 logs, skips oversized records, and reports corrupt input', async t => {
   const dir = await directory(t);
   const path = join(dir, 'events.jsonl.gz');

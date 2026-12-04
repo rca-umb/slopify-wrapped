@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { summarize } from '../src/core.js';
 import { buildRecap } from '../src/recap.js';
 import { CARD_KINDS, renderShareCard } from '../src/share-card.js';
+import { agentLabel, buildStory, compact, modelLabel } from '../src/story.js';
 import { render, reveal } from '../src/terminal.js';
 
 const demo = JSON.parse(await readFile(new URL('../examples/demo.json', import.meta.url), 'utf8'));
@@ -13,8 +14,15 @@ test('the same exclusions cover every output, including catalog-derived names', 
   const options = { year: 2026, timezone: 'UTC', privacy: { models: false, tools: false, mcp: false } };
   const hidden = buildRecap(demo, options);
   const names = [...demo.events.map(event => event.model), ...demo.toolEvents.map(event => event.name)];
-  const output = [render(hidden), ...CARD_KINDS.map(kind => renderShareCard(hidden, kind))].join('\n');
-  for (const name of names) assert.equal(output.includes(name), false, name);
+  const story = buildStory(hidden).map(slide => renderShareCard(hidden, slide.id));
+  assert.ok(story.length > 8);
+  const output = [render(hidden), ...story].join('\n');
+  // A name is a whole label, on a line or in a text node of its own; "edit" inside "edits" is not one.
+  const labels = new Set([...render(hidden).split(/\n| · |\s{2,}/), ...story.join('').matchAll(/>([^<>]+)</g)].flat().map(label => String(label).trim()));
+  for (const name of names) {
+    assert.equal(labels.has(name) || labels.has(modelLabel(name)), false, name);
+    if (name.length > 6) assert.equal(output.includes(name), false, name);
+  }
   assert.match(output, /a secret model/);
   assert.equal(hidden.totalTokens, stats.totalTokens);
   assert.equal(hidden.toolCalls, stats.toolCalls);
@@ -34,51 +42,85 @@ test('final poster exposes only the first three agents, first five models, year 
   assert.match(image, new RegExp(summary.totalTokens.toLocaleString('en-US')));
 });
 
-test('all image templates keep labels as text and require no network or scripts', () => {
-  const unsafe = '<script>alert(1)</script>';
-  const summary = { ...stats, models: [{ name: unsafe }], weekendModel: { name: unsafe },
-    pricing: { knownUsd: 0.003, pricedEvents: 1, unpricedEvents: 1, mostExpensiveDay: { date: '2026-12-03', usd: 0.003 } },
-    activity: { gratitudeTurns: 2, pricedGratitudeTurns: 1, gratitudeUsd: .003, permissionModes: [] } };
+test('every poster keeps labels as text and needs no network, script or font file', () => {
+  const unsafe = '<script>alert("1")</script>';
+  const summary = { ...stats, models: [{ name: unsafe, tokens: 5 }], weekendModel: { name: unsafe },
+    tools: [{ name: unsafe, calls: 3 }], mcpServers: 1, mcpServersMax: 1,
+    pricing: { knownUsd: 0.003, recordedUsd: 0, pricedEvents: 1, unpricedEvents: 1, mostExpensiveDay: { date: '2026-12-03', usd: 0.003 } },
+    activity: { gratitudeTurns: 2, gratitudeSessions: 1, gratitudeAgents: [{ name: unsafe, turns: 2 }], handsOffSessions: 0,
+      permissionModes: [{ mode: 'default', sessions: 1 }] },
+    history: { earlyAdopter: { model: unsafe, days: 1, date: '2026-04-02' },
+      legacyModel: { model: unsafe, successor: 'next-model', days: 30, date: '2026-05-01' },
+      launchWeek: { model: unsafe, tokens: 15000, priorWeekTokens: 12000 } } };
+  const story = buildStory(summary).map(slide => slide.id);
+  assert.deepEqual([...story].sort(), [...CARD_KINDS].sort());
   for (const kind of CARD_KINDS) {
     const svg = renderShareCard(summary, kind);
-    assert.match(svg, /<svg[^>]+role="img"/);
-    assert.doesNotMatch(svg, /<script|href\s*=|<foreignObject|@import|data:image/i);
+    assert.match(svg, /<svg[^>]+width="1080" height="1920"[^>]+role="img"/);
+    assert.doesNotMatch(svg, /<script|href\s*=|<foreignObject|@import|data:image|url\((?!#)|<image|<style/i);
+    assert.doesNotMatch(svg, /undefined|NaN|null/);
   }
   assert.match(renderShareCard(summary, 'weekend'), /&lt;script&gt;/);
   assert.match(renderShareCard(summary, 'expensive-day'), /&lt;\$0\.01/);
-  assert.match(renderShareCard(summary, 'gratitude'), /1 of 2 recorded turns/);
+  assert.match(renderShareCard(summary, 'expensive-day'), />On December 3 you</);
+  const polite = renderShareCard(summary, 'polite');
+  assert.match(polite, /How polite!/);
+  assert.match(polite, /data-count="2"[^>]*data-final="2">2<\/text>/);
+  assert.match(polite, />times you said</);
+  assert.match(polite, /&lt;script&gt;alert\("1"\)&lt;\/script&gt; · 2/);
+  assert.doesNotMatch(polite, /\$/);
+  assert.match(renderShareCard(summary, 'permissions'), />Never</);
   assert.throws(() => renderShareCard(summary, 'toString'), /Unknown card/);
 });
 
-test('unpriced records and empty activity do not produce misleading cost estimates', () => {
-  const summary = { ...stats, pricing: { knownUsd: 0, pricedEvents: 0, unpricedEvents: stats.events, mostExpensiveDay: null },
-    activity: { gratitudeTurns: 3, pricedGratitudeTurns: 0, gratitudeUsd: 0, permissionModes: [] } };
-  const day = renderShareCard(summary, 'expensive-day');
-  const thanks = renderShareCard(summary, 'gratitude');
-  assert.match(day, /Unavailable/);
-  assert.match(thanks, /Unavailable/);
-  assert.doesNotMatch(day + thanks + render(summary), /\$0\.00/);
+test('a card with nothing to show is refused rather than drawn empty', () => {
+  const summary = { ...stats, pricing: { knownUsd: 0, recordedUsd: 0, pricedEvents: 0, unpricedEvents: stats.events, mostExpensiveDay: null },
+    activity: { gratitudeTurns: 0, gratitudeSessions: 0, gratitudeAgents: [], permissionModes: [] }, history: {} };
+  const kinds = buildStory(summary).map(slide => slide.id);
+  for (const kind of ['cost', 'expensive-day', 'polite', 'early-adopter', 'legacy-model', 'permissions']) {
+    assert.ok(!kinds.includes(kind), kind);
+    assert.throws(() => renderShareCard(summary, kind), /nothing to put on it/);
+  }
+  assert.doesNotMatch(render(summary), /\$0\.00|POLITE/);
+  const thanked = { ...summary, activity: { gratitudeTurns: 1, gratitudeSessions: 1, gratitudeAgents: [{ name: 'codex', turns: 1 }], permissionModes: [] } };
+  assert.match(render(thanked), /HOW POLITE!\n  You said thanks 1 time\n  Across 1 session\n  Most thanked · codex · 1\n/);
+  assert.match(renderShareCard(thanked, 'polite'), />time you said<\/text>/);
+  assert.match(renderShareCard(thanked, 'polite'), />Codex · 1</);
+  const empty = buildStory(buildRecap({ events: [], toolEvents: [], activityEvents: [] }, { year: 2031, timezone: 'UTC', privacy: {} }));
+  assert.deepEqual(empty.map(slide => slide.id), ['intro']);
+  assert.match(empty[0].lines, /No usage found/);
 });
 
-test('model history cards show observed dates and both launch-week totals', () => {
+test('model history posters show observed dates and both launch-week totals', () => {
   const history = {
-    earlyAdopter: { model: 'new-model', days: 1, date: '2026-04-02' },
-    legacyModel: { model: 'previous-model', successor: 'next-model', days: 30, date: '2026-05-01' },
-    launchWeek: { model: 'new-model', tokens: 15000, priorWeekTokens: 12000 },
+    earlyAdopter: { model: 'claude-fable-5-2', days: 1, date: '2026-04-02' },
+    legacyModel: { model: 'gpt-5', successor: 'gpt-5.1-2025-11-13', days: 30, date: '2026-05-01' },
+    launchWeek: { model: 'claude-fable-5-2', tokens: 15000, priorWeekTokens: 12000 },
   };
   const early = renderShareCard({ ...stats, history }, 'early-adopter');
   const legacy = renderShareCard({ ...stats, history }, 'legacy-model');
   assert.match(early, />1 day</);
-  assert.match(early, /new-model \/ 2026-04-02/);
-  assert.match(early, /15,000 \/ 12,000 tokens/);
-  assert.match(legacy, /30 days/);
-  assert.match(legacy, /previous-model \/ 2026-05-01/);
-  assert.match(legacy, />next-model</);
-  for (const kind of ['early-adopter', 'legacy-model']) {
-    const hidden = renderShareCard({ ...stats, history: {} }, kind);
-    assert.match(hidden, /No eligible model history/);
-    assert.doesNotMatch(hidden, /new-model|next-model|undefined|NaN/);
-  }
+  assert.match(early, /Claude Fable 5\.2 launch week/);
+  assert.match(early, />April 2</);
+  assert.match(early, />15\.0K tokens</);
+  assert.match(early, />12\.0K tokens</);
+  assert.match(legacy, />30 days</);
+  assert.match(legacy, /after GPT-5\.1 launched/);
+  assert.match(legacy, />May 1</);
+  const dayOne = renderShareCard({ ...stats, history: { earlyAdopter: { model: 'new-model', days: 0, date: '2026-04-01' } } }, 'early-adopter');
+  assert.match(dayOne, />Day one</);
+  assert.doesNotMatch(dayOne, /launch week/i);
+});
+
+test('names and big numbers are made readable without changing what they refer to', () => {
+  for (const [id, label] of [['claude-opus-5-5', 'Claude Opus 5.5'], ['claude-haiku-4-5-20251001', 'Claude Haiku 4.5'],
+    ['claude-3-5-sonnet', 'Claude 3.5 Sonnet'], ['claude-sonnet-4', 'Claude Sonnet 4'], ['gpt-5.4-2026-03-05', 'GPT-5.4'],
+    ['gpt-5.3-codex', 'GPT-5.3 Codex'], ['gpt-4o-mini', 'GPT-4o Mini'], ['gemini-2.5-pro', 'Gemini 2.5 Pro'],
+    ['a secret model', 'a secret model'], ['internal/model-7', 'internal/model-7'], ['o3', 'o3']]) assert.equal(modelLabel(id), label);
+  assert.equal(agentLabel('copilot-cli'), 'Copilot CLI');
+  assert.equal(agentLabel('in-house'), 'in-house');
+  for (const [value, label] of [[0, '0'], [999, '999'], [1000, '1.00K'], [35_821_906, '35.8M'], [404_000_000, '404M'],
+    [999_999, '1.00M'], [3_045_263_870, '3.05B'], [2.5e12, '2.50T']]) assert.equal(compact(value), label);
 });
 
 test('piped reveal is identical to plain text and never emits terminal control codes', async () => {

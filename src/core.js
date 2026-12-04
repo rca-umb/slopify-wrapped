@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { canonicalModel } from './model-catalog.js';
 
 export const TOKEN_KEYS = ['input', 'cacheRead', 'cacheWrite', 'output'];
 export const SECRET_MODEL = 'a secret model';
@@ -104,10 +105,8 @@ export function mergeEvents(...collections) {
     const complete = [previous, event].filter(row => TOKEN_KEYS.every(key => row.tokens[key] === tokens[key]));
     const preferred = complete[0] ?? previous;
     const details = {};
-    for (const key of ['serviceTier', 'gratitudeId']) {
-      const value = preferred[key] ?? previous[key] ?? event[key];
-      if (value !== undefined) details[key] = value;
-    }
+    const serviceTier = preferred.serviceTier ?? previous.serviceTier ?? event.serviceTier;
+    if (serviceTier !== undefined) details.serviceTier = serviceTier;
     const duration = [preferred, previous, event].find(row => row.cacheWrite1h !== undefined || row.cacheWrite12h !== undefined);
     if (duration?.cacheWrite1h !== undefined) details.cacheWrite1h = duration.cacheWrite1h;
     if (duration?.cacheWrite12h !== undefined) details.cacheWrite12h = duration.cacheWrite12h;
@@ -115,7 +114,10 @@ export function mergeEvents(...collections) {
     if (previous.apiUsd !== undefined || event.apiUsd !== undefined) {
       details.apiUsd = complete.find(row => Number.isFinite(row.apiUsd))?.apiUsd ?? null;
     }
-    const { cacheWrite1h, cacheWrite12h, ...base } = previous;
+    // So does an agent's own recorded cost.
+    const recorded = complete.find(row => Number.isFinite(row.recordedUsd))?.recordedUsd;
+    if (recorded !== undefined) details.recordedUsd = recorded;
+    const { cacheWrite1h, cacheWrite12h, recordedUsd, ...base } = previous;
     unique.set(event.id, {
       ...base, ...details,
       tokens,
@@ -177,14 +179,15 @@ export function summarize(events, { year, timezone = 'UTC', toolEvents = [] } = 
     tokens = add(tokens, event.tokens);
     eventCount++;
     sessions.add(event.sessionId);
+    const model = canonicalModel(event.model);
     agents.set(event.agent, count((agents.get(event.agent) ?? 0) + size));
-    models.set(event.model, count((models.get(event.model) ?? 0) + size));
+    models.set(model, count((models.get(model) ?? 0) + size));
     days.set(date.date, count((days.get(date.date) ?? 0) + size));
     weekdays.set(date.weekday, count((weekdays.get(date.weekday) ?? 0) + size));
     if (size && date.hour === 3) lateDates.add(date.date);
     if (date.weekend) {
       weekendTokens = count(weekendTokens + size);
-      weekendModels.set(event.model, count((weekendModels.get(event.model) ?? 0) + size));
+      weekendModels.set(model, count((weekendModels.get(model) ?? 0) + size));
     }
   }
   const tools = new Map();

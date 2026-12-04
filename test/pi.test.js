@@ -1,0 +1,343 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { ohMyPiRoots, piRoots, scanPi } from '../src/extra-agents/pi.js';
+import { hash, mergeEvents } from '../src/core.js';
+import { estimateUsd } from '../src/pricing.js';
+
+const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
+const project = `--Users-${privateText}-project--`;
+
+async function tree(t) {
+  const root = await mkdtemp(join(tmpdir(), 'slopify-pi-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+async function scan(root, agent) {
+  const diagnostics = { files: 0, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 0,
+    unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 };
+  const out = { machineId: 'local-machine', diagnostics, events: [], toolEvents: [], activityEvents: [] };
+  await (agent ? scanPi(root, out, agent) : scanPi(root, out));
+  assert.doesNotMatch(JSON.stringify(out), new RegExp(privateText));
+  assert.equal(diagnostics.unreadableFiles, 0);
+  return out;
+}
+// One session file. Strings are written as they are, to plant broken lines.
+async function write(root, name, lines) {
+  const path = join(root, name);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, lines.map(line => typeof line === 'string' ? line : JSON.stringify(line)).join('\n'));
+  return path;
+}
+
+const day = (hour, date = '02') => `2026-01-${date}T${String(hour).padStart(2, '0')}:00:00.000Z`;
+const header = (id, time, parent, extra = {}) => ({ type: 'session', version: 3, id, timestamp: time, cwd: `/Users/${privateText}/project`,
+  ...(parent === undefined ? {} : { parentSession: parent }), ...extra });
+// oh-my-pi's line in front of the header.
+const title = { type: 'title', v: 1, title: privateText, updatedAt: day(0), pad: '        ' };
+// An assistant entry as Pi writes it, with the conversation it must never leak.
+function reply(time, usage, { id, parent, model = 'gpt-5', ...rest } = {}) {
+  return { type: 'message', ...(id ? { id, parentId: parent ?? null } : {}), ...(time === null ? {} : { timestamp: time }),
+    message: { role: 'assistant', content: [{ type: 'text', text: privateText }, { type: 'toolCall', id: 'call-1', name: 'bash', arguments: { command: privateText } }],
+      provider: 'openai', ...(model === null ? {} : { model }), usage, stopReason: 'stop' }, ...rest };
+}
+// The four counts, cost optional, with the total Pi declares.
+const counts = (input, output = 10, cacheRead = 20, cacheWrite = 3, cost) => ({ input, output, cacheRead, cacheWrite,
+  totalTokens: input + output + cacheRead + cacheWrite, ...(cost === undefined ? {} : { cost: { input: 0, output: 0, total: cost } }) });
+const said = (id, parent, time, words = privateText) => ({ type: 'message', id, parentId: parent, timestamp: time,
+  message: { role: 'user', content: words } });
+// What each session was left with: [session, input tokens], sorted.
+function kept(events, agent, names) {
+  const sessions = new Map(names.map(name => [hash(agent, name), name]));
+  return mergeEvents(events).map(event => [sessions.get(event.sessionId) ?? '?', event.tokens.input])
+    .sort(([a, x], [b, y]) => a.localeCompare(b) || x - y);
+}
+
+test('Pi reads the four token counts, the model, the time and the recorded cost of each call', async t => {
+  const root = await tree(t);
+  await write(root, `${project}/2026-01-02T10-00-00-000Z_session-one.jsonl`, [
+    header('session-one', day(9)),
+    said('u1', null, day(9)),
+    { type: 'model_change', id: 'm1', parentId: 'u1', timestamp: day(9), provider: 'anthropic', modelId: 'claude-sonnet-4-5' },
+    reply(day(10), { input: 100, output: 50, cacheRead: 400, cacheWrite: 30, totalTokens: 580, cost: { input: 0.1, output: 0.2, total: 0.0125 } },
+      { id: 'a1', parent: 'm1', model: 'anthropic/claude-sonnet-4.5' }),
+    // A time zone offset is converted; a zero cost means Pi had no price for the model.
+    reply('2026-01-02T13:30:00+02:00', { input: 7, output: 1, cost: { total: 0 } }, { id: 'a2', parent: 'a1', model: 'some-local-model' }),
+    // A total above the four counts is not usage of any kind.
+    reply(day(12), { input: 5, output: 0, totalTokens: 900 }, { id: 'a3', parent: 'a2', model: null }),
+    // Counts that are not whole numbers read as zero, and so does everything this adapter does not know.
+    reply(day(13), { input: -4, output: 9, cacheRead: 1.5, cacheWrite: '8', reasoning: 77, cost: { total: -1.25 } }, { id: 'a4', parent: 'a3' }),
+    reply(day(14), { input: 2, output: 2, cost: 0 }, { id: 'a5', parent: 'a4' }),
+    reply(day(15), { input: 3, output: 3, cost: { total: '0.5' } }, { id: 'a6', parent: 'a5' }),
+  ]);
+  const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
+  assert.deepEqual(events.map(event => [event.model, event.timestamp, event.tokens, event.recordedUsd]), [
+    ['claude-sonnet-4.5', day(10), { input: 100, cacheRead: 400, cacheWrite: 30, output: 50 }, 0.0125],
+    ['some-local-model', '2026-01-02T11:30:00.000Z', { input: 7, cacheRead: 0, cacheWrite: 0, output: 1 }, undefined],
+    ['unknown', day(12), { input: 5, cacheRead: 0, cacheWrite: 0, output: 0 }, undefined],
+    ['gpt-5', day(13), { input: 0, cacheRead: 0, cacheWrite: 0, output: 9 }, undefined],
+    ['gpt-5', day(14), { input: 2, cacheRead: 0, cacheWrite: 0, output: 2 }, undefined],
+    ['gpt-5', day(15), { input: 3, cacheRead: 0, cacheWrite: 0, output: 3 }, undefined],
+  ]);
+  assert.ok(events.every(event => event.agent === 'pi' && event.sessionId === hash('pi', 'session-one') && event.machineId === 'local-machine'));
+  assert.equal(new Set(events.map(event => event.id)).size, 6);
+  // The recorded cost wins over the list price; without one the list price applies.
+  assert.equal(estimateUsd(events[0]), 0.0125);
+  assert.equal(estimateUsd(events[1]), null);
+  assert.ok(estimateUsd(events[3]) > 0);
+  assert.deepEqual([toolEvents, activityEvents], [[], []]);
+  assert.deepEqual(diagnostics, { files: 1, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 0,
+    unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 });
+});
+
+test('Pi skips what is not a priced model call and counts what it cannot use', async t => {
+  const root = await tree(t);
+  await write(root, `${project}/2026-01-02T10-00-00-000Z_session-one.jsonl`, [
+    header('session-one', day(9)),
+    'not json',
+    reply(day(10), counts(100)),
+    // The same line twice is one call.
+    reply(day(10), counts(100)),
+    // Unusable: no time, a time without a zone, counts too large to add, usage that is not an object.
+    reply(null, counts(1)),
+    reply('2026-01-02T10:00:00', counts(2)),
+    reply(privateText, counts(3)),
+    reply(day(11), { input: 18446744073709551615, output: 1 }),
+    reply(day(11), privateText),
+    // Not usage at all: nothing counted, only a total, no usage, another role, another kind of entry.
+    reply(null, { input: 0, output: 0 }),
+    reply(day(11), { totalTokens: 333 }),
+    reply(day(11), null),
+    { type: 'message', timestamp: day(11), message: { role: 'user', content: privateText, usage: counts(4) } },
+    { type: 'message', timestamp: day(11), message: { role: 'toolResult', toolName: 'bash', content: privateText, usage: counts(5) } },
+    { type: 'custom_message', timestamp: day(11), message: { role: 'assistant', usage: counts(6) } },
+    { type: 'compaction', timestamp: day(11), summary: privateText },
+    5, null, [reply(day(11), counts(7))],
+    // An entry with no type at all is still read.
+    { timestamp: day(12), message: { role: 'assistant', model: 'gpt-5-mini', usage: counts(8) } },
+  ]);
+  // Files that are not sessions, and one that is not Pi's at all.
+  await write(root, `${project}/notes.txt`, [privateText]);
+  await write(root, `${project}/other.jsonl`, [{ event: 'something else', text: privateText }]);
+  await write(root, `${project}/empty.jsonl`, []);
+  const { events, diagnostics } = await scan(root);
+  assert.deepEqual(mergeEvents(events).map(event => [event.model, event.timestamp, event.tokens.input]),
+    [['gpt-5', day(10), 100], ['gpt-5-mini', day(12), 8]]);
+  assert.equal(diagnostics.invalidRecords, 5);
+  assert.equal(diagnostics.malformedLines, 1);
+  assert.equal(diagnostics.unsupportedLogFiles, 1);
+  assert.equal(diagnostics.files, 3);
+
+  // A missing root is normal and silent.
+  const missing = await scan(join(root, 'nowhere'));
+  assert.deepEqual([missing.events, missing.diagnostics.files, missing.diagnostics.unreadableFiles], [[], 0, 0]);
+});
+
+test('Pi names sessions by their header, falling back to the file name, and keeps separate sessions apart', async t => {
+  const root = await tree(t);
+  // Without a header the id is what follows the first underscore of the file name.
+  await write(root, 'project-a/2026-01-02T10-00-00-000Z_old_session.jsonl', [reply(day(10), counts(10))]);
+  await write(root, 'loose.jsonl', [reply(day(10), counts(11))]);
+  // Two projects can hold a session of the same id. Different calls stay different,
+  await write(root, 'project-a/agent_same.jsonl', [header('same', day(9)), reply(day(10), counts(20)), reply(day(11), counts(30), { id: 'a1' })]);
+  // and a call that is in both files is one call.
+  await write(root, 'project-b/agent_same.jsonl', [header('same', day(9)), reply(day(10), counts(21)), reply(day(11), counts(30), { id: 'a1' })]);
+  // Two calls at the same instant in one file differ by their counts.
+  await write(root, 'project-b/agent_tied.jsonl', [header('tied', day(9)), reply(day(10), counts(40)), reply(day(10), counts(41))]);
+  const { events } = await scan(root);
+  assert.deepEqual(kept(events, 'pi', ['old_session', 'loose', 'same', 'tied']),
+    [['loose', 11], ['old_session', 10], ['same', 20], ['same', 21], ['same', 30], ['tied', 40], ['tied', 41]]);
+});
+
+test('Pi counts the calls a fork copied from its parent once', async t => {
+  const root = await tree(t);
+  const rootFile = await write(root, 'project-a/root.jsonl', [header('root', day(0, '01')),
+    reply(day(10), counts(100)), reply(day(0, '03'), counts(200)), reply(day(0, '04'), counts(50))]);
+  // The parent is named by path. Its calls up to the moment of the fork are the copies;
+  // the third one is later than that and so is the fork's own.
+  await write(root, 'project-a/child-a.jsonl', [header('child-a', day(0, '03'), rootFile),
+    reply(day(10), counts(100)), reply(day(0, '03'), counts(200)), reply(day(0, '04'), counts(50))]);
+  // The first difference ends the copy: that call and all later ones are the fork's.
+  await write(root, 'project-a/child-b.jsonl', [header('child-b', day(0, '03'), rootFile),
+    reply(day(10), counts(100)), reply(day(0, '03'), counts(200, 20, 30, 999)), reply(day(1, '03'), counts(70))]);
+  // A fork of a fork is compared with its own parent's whole file, and a relative path is relative to the fork.
+  await write(root, 'project-a/grandchild.jsonl', [header('grandchild', day(0, '05'), 'child-a.jsonl'),
+    reply(day(10), counts(100)), reply(day(0, '03'), counts(200)), reply(day(0, '04'), counts(50)), reply(day(1, '05'), counts(400))]);
+  const { events } = await scan(root);
+  assert.deepEqual(kept(events, 'pi', ['root', 'child-a', 'child-b', 'grandchild']), [
+    ['child-a', 50], ['child-b', 70], ['child-b', 200], ['grandchild', 400], ['root', 50], ['root', 100], ['root', 200]]);
+});
+
+test('Pi compares every count, the model, the declared total and the cost before calling something a copy', async t => {
+  const root = await tree(t);
+  const usage = (input, output, cacheRead, cacheWrite, totalTokens, cost) => ({ input, output, cacheRead, cacheWrite, totalTokens,
+    ...(cost === undefined ? {} : { cost: { total: cost } }) });
+  const parent = await write(root, 'p/root.jsonl', [header('root', day(0, '01')), reply(day(10), usage(10, 20, 30, 40, 100))]);
+  const priced = await write(root, 'p/priced.jsonl', [header('priced', day(0, '01')), reply(day(10), usage(10, 20, 30, 40, 100, 1))]);
+  const variants = { input: [parent, 'gpt-5', usage(11, 20, 30, 40, 101)], output: [parent, 'gpt-5', usage(10, 21, 30, 40, 101)],
+    read: [parent, 'gpt-5', usage(10, 20, 31, 40, 101)], write: [parent, 'gpt-5', usage(10, 20, 30, 41, 101)],
+    model: [parent, 'gpt-5-mini', usage(10, 20, 30, 40, 100)], total: [parent, 'gpt-5', usage(10, 20, 30, 40, 110)],
+    cost: [priced, 'gpt-5', usage(10, 20, 30, 40, 100, 2)],
+    // Copies all the same: a total that under-reports, a cost of zero where the parent wrote none, the same cost.
+    'under-reported': [parent, 'gpt-5', usage(10, 20, 30, 40, 99)], 'zero-cost': [parent, 'gpt-5', usage(10, 20, 30, 40, 100, -0)],
+    'same-cost': [priced, 'gpt-5', usage(10, 20, 30, 40, 100, 1)] };
+  for (const [name, [from, model, row]] of Object.entries(variants)) {
+    await write(root, `p/${name}.jsonl`, [header(name, day(0, '03'), from), reply(day(10), row, { model }), reply(day(1, '03'), counts(1))]);
+  }
+  const { events } = await scan(root);
+  const sessions = new Map(Object.keys(variants).map(name => [hash('pi', name), name]));
+  const calls = {};
+  for (const event of events) if (sessions.has(event.sessionId)) calls[sessions.get(event.sessionId)] = (calls[sessions.get(event.sessionId)] ?? 0) + 1;
+  assert.deepEqual(calls, { input: 2, output: 2, read: 2, write: 2, model: 2, total: 2, cost: 2, 'under-reported': 1, 'zero-cost': 1, 'same-cost': 1 });
+});
+
+test('Pi follows the active branch of a tree session and the whole file of an oh-my-pi fork', async t => {
+  const root = await tree(t);
+  // Pi: an abandoned branch (x) and a stray root stay in the parent; the fork copied a -> y -> z under new ids.
+  const parent = await write(root, 'pi/root.jsonl', [header('root', day(0, '01')),
+    reply(day(8), counts(50), { id: 'stray' }), reply(day(10), counts(100), { id: 'a' }), reply(day(11), counts(200), { id: 'x', parent: 'a' }),
+    reply(day(12), counts(300), { id: 'y', parent: 'a' }), reply(day(13), counts(400), { id: 'z', parent: 'y' })]);
+  await write(root, 'pi/child.jsonl', [header('child', day(0, '03'), parent),
+    reply(day(10), counts(100), { id: 'copy-a' }), reply(day(12), counts(300), { id: 'copy-y', parent: 'copy-a' }),
+    reply(day(13), counts(400), { id: 'copy-z', parent: 'copy-y' }), reply(day(1, '03'), counts(500), { id: 'own', parent: 'copy-z' })]);
+  // oh-my-pi: a title line first, the parent named by session id, and the whole file copied, abandoned branch included.
+  const branched = cost => [said('u1', null, day(10)), reply(day(10), counts(1000, 10, 20, 3, cost(0.5)), { id: 'a1', parent: 'u1' }),
+    said('u2', 'a1', day(11)), reply(day(11), counts(2000, 10, 20, 3, cost(0.2)), { id: 'a2', parent: 'u2' }),
+    said('u3', 'a1', day(12)), reply(day(12), counts(3000, 10, 20, 3, cost(0.3)), { id: 'a3', parent: 'u3' })];
+  await write(root, '--work--/2026-01-02T09-00-00-000Z_parent.jsonl', [title, header('parent', day(9)), ...branched(paid => paid)]);
+  await write(root, '--other--/2026-01-02T14-00-00-000Z_fork.jsonl', [title, header('fork', day(14), 'parent'), ...branched(paid => paid),
+    said('u4', 'a3', day(15)), reply(day(15), counts(400, 10, 20, 3, 0.25), { id: 'b1', parent: 'u4' })]);
+  // A fork of the fork, with the header on the first line.
+  await write(root, '--other--/2026-01-02T16-00-00-000Z_chain.jsonl', [header('chain', day(16), 'fork'), ...branched(paid => paid),
+    said('u4', 'a3', day(15)), reply(day(15), counts(400, 10, 20, 3, 0.25), { id: 'b1', parent: 'u4' }),
+    said('u5', 'b1', day(17)), reply(day(17), counts(600, 10, 20, 3, 0.25), { id: 'c1', parent: 'u5' })]);
+  for (const agent of ['pi', 'oh-my-pi']) {
+    const { events } = await scan(root, agent);
+    assert.ok(events.every(event => event.agent === agent));
+    assert.deepEqual(kept(events, agent, ['root', 'child', 'parent', 'fork', 'chain']), [['chain', 600], ['child', 500], ['fork', 400],
+      ['parent', 1000], ['parent', 2000], ['parent', 3000], ['root', 50], ['root', 100], ['root', 200], ['root', 300], ['root', 400]]);
+  }
+});
+
+test('Pi drops what a /tan clone inherited at no cost, and never calls that zero a price', async t => {
+  const root = await tree(t);
+  const paid = [said('u1', null, day(10)), reply(day(10), counts(1000, 10, 20, 3, 0.5), { id: 'a1', parent: 'u1' })];
+  const clone = (id, through, parent, own) => [title, header(id, day(11), parent, through ? { inheritedThroughEntryId: through } : {}),
+    said('u1', null, day(10)), reply(day(10), counts(1000, 10, 20, 3, 0), { id: 'a1', parent: 'u1' }),
+    { type: 'custom', customType: 'tan-fork-boundary', id: 't1', parentId: 'a1', timestamp: day(11) },
+    said('u2', 't1', day(12)), reply(day(12), counts(own, 10, 20, 3, 0.25), { id: 'b1', parent: 'u2' })];
+  await write(root, '--work--/2026-01-02T09-00-00-000Z_parent.jsonl', [title, header('parent', day(9)), ...paid]);
+  // The header says where the inherited entries end; older clones only have the boundary entry.
+  await write(root, '--work--/2026-01-02T09-00-00-000Z_parent/marked.jsonl', clone('marked', 'a1', 'parent', 200));
+  await write(root, '--work--/2026-01-02T09-00-00-000Z_parent/legacy.jsonl', clone('legacy', null, 'parent', 300));
+  // A header mark that names no entry marks nothing, and without a mark a zero cost is a different call.
+  await write(root, '--work--/2026-01-02T09-00-00-000Z_parent/dangling.jsonl', clone('dangling', 'missing', 'parent', 400));
+  await write(root, '--work--/2026-01-02T11-00-00-000Z_plain.jsonl', [title, header('plain', day(11), 'parent'),
+    said('u1', null, day(10)), reply(day(10), counts(1000, 10, 20, 3, 0), { id: 'a1', parent: 'u1' }),
+    said('u2', 'a1', day(12)), reply(day(12), counts(500, 10, 20, 3, 0.25), { id: 'b1', parent: 'u2' })]);
+  // The parent of this clone is not in the store, so its inherited call is the only record of it.
+  await write(root, '--work--/gone/orphan.jsonl', clone('orphan', 'a1', 'gone', 600));
+  const { events } = await scan(root, 'oh-my-pi');
+  const names = ['parent', 'marked', 'legacy', 'dangling', 'plain', 'orphan'];
+  const sessions = new Map(names.map(name => [hash('oh-my-pi', name), name]));
+  assert.deepEqual(events.map(event => [sessions.get(event.sessionId), event.tokens.input, event.recordedUsd])
+    .sort(([a, x], [b, y]) => a.localeCompare(b) || x - y), [
+    ['dangling', 400, 0.25], ['dangling', 1000, undefined], ['legacy', 300, 0.25], ['marked', 200, 0.25],
+    // Kept, but a zero is never a price: it is left to the estimate.
+    ['orphan', 600, 0.25], ['orphan', 1000, undefined],
+    ['parent', 1000, 0.5], ['plain', 500, 0.25], ['plain', 1000, undefined]]);
+  assert.ok(estimateUsd(events.find(event => event.sessionId === hash('oh-my-pi', 'orphan') && event.tokens.input === 1000)) > 0);
+});
+
+test('Pi drops nothing when a fork\'s family tree is unclear', async t => {
+  const root = await tree(t);
+  const copy = reply(day(10), counts(100));
+  const outside = await write(root, 'outside/root.jsonl', [header('outside', day(0, '01')), copy]);
+  const store = join(root, 'sessions');
+  const file = name => join(store, 'p', `${name}.jsonl`);
+  const fork = (name, parent, ...rest) => write(store, `p/${name}.jsonl`, [header(name, day(0, '03'), parent), copy, ...rest]);
+  await fork('missing-child', file('missing'));
+  await fork('outside-child', outside);
+  // A parent without a usable header, and so also the forks further down.
+  await write(store, 'p/broken.jsonl', ['not json', header('broken', day(0, '01')), copy]);
+  await fork('broken-child', file('broken'));
+  await fork('broken-grandchild', file('broken-child'));
+  await write(store, 'p/undated.jsonl', [header('undated', privateText), copy]);
+  await fork('undated-child', file('undated'));
+  // A fork that names itself, two that name each other, a parent reference that is not a name.
+  await fork('self', file('self'));
+  await fork('cycle-a', file('cycle-b'));
+  await fork('cycle-b', file('cycle-a'));
+  await fork('unnamed', 5);
+  await fork('blank', '  ');
+  // Two sessions that claim the id a fork names.
+  await write(store, 'p/first.jsonl', [header('shared', day(0, '01')), reply(day(10), counts(100), { id: 'a1' })]);
+  await write(store, 'q/second.jsonl', [header('shared', day(0, '01')), reply(day(10), counts(100), { id: 'a1' })]);
+  await write(store, 'q/shared-child.jsonl', [header('shared-child', day(0, '03'), 'shared'), reply(day(10), counts(100), { id: 'a1' })]);
+  // Entries whose links are broken: an entry without an id among linked ones, a parent that does not exist,
+  // the same id twice, a loop. A fork from such a file, or such a fork, is left whole.
+  const real = await write(store, 'p/real.jsonl', [header('real', day(0, '01')), reply(day(10), counts(100), { id: 'a' })]);
+  await fork('half-linked', real, reply(day(1, '03'), counts(1), { id: 'b' }));
+  await write(store, 'p/dangling-link.jsonl', [header('dangling-link', day(0, '03'), real), reply(day(10), counts(100), { id: 'a', parent: 'nowhere' })]);
+  await write(store, 'p/twice.jsonl', [header('twice', day(0, '03'), real), reply(day(10), counts(100), { id: 'a' }), said('a', null, day(11))]);
+  await write(store, 'p/loop.jsonl', [header('loop', day(0, '03'), real), reply(day(10), counts(100), { id: 'a' }),
+    said('b', 'c', day(11)), said('c', 'b', day(11))]);
+  const names = ['missing-child', 'outside-child', 'broken', 'broken-child', 'broken-grandchild', 'undated', 'undated-child', 'self',
+    'cycle-a', 'cycle-b', 'unnamed', 'blank', 'shared', 'shared-child', 'real', 'half-linked', 'dangling-link', 'twice', 'loop'];
+  const { events, diagnostics } = await scan(store);
+  assert.deepEqual(kept(events, 'pi', names).filter(([, input]) => input === 100).map(([name]) => name), names.toSorted());
+  assert.equal(diagnostics.malformedLines, 1);
+  assert.equal(diagnostics.invalidRecords, 0);
+});
+
+test('Pi skips debug transcripts of subagents and keeps their own sessions', async t => {
+  const root = await tree(t);
+  await write(root, 'p/root.jsonl', [header('root', day(9)), reply(day(10), counts(100))]);
+  await write(root, 'p/root/subagent-artifacts/run1_agent_0_transcript.jsonl', [reply(day(10), counts(100)), reply(day(11), counts(999))]);
+  await write(root, 'p/subagent-artifacts/other_transcript.jsonl', [reply(day(10), counts(999))]);
+  await write(root, 'p/root/run-abc/run-0/session.jsonl', [header('run-zero', day(11)), said('u1', null, day(11), 'thank you for the help'),
+    reply(day(12), counts(50), { id: 'a1', parent: 'u1' })]);
+  const { events, activityEvents, diagnostics } = await scan(root);
+  assert.deepEqual(kept(events, 'pi', ['root', 'run-zero']), [['root', 100], ['run-zero', 50]]);
+  // A subagent's "user" is the model that started it.
+  assert.deepEqual(activityEvents, []);
+  assert.equal(diagnostics.files, 2);
+});
+
+test('Pi counts a typed thank-you once, in the session it was typed in', async t => {
+  const root = await tree(t);
+  const shared = [said('u1', null, day(10), 'thanks, that worked'), reply(day(10), counts(100), { id: 'a1', parent: 'u1' })];
+  await write(root, '--work--/2026-01-02T09-00-00-000Z_parent.jsonl', [header('parent', day(9)), ...shared,
+    said('u2', 'a1', day(11)), reply(day(11), counts(200), { id: 'a2', parent: 'u2' }),
+    // Typed words can be a list of parts; a tool result and a wrapped message are not typed.
+    { type: 'message', id: 'u3', parentId: 'a2', timestamp: day(12), message: { role: 'user', content: [{ type: 'text', text: 'Thank you!' }, { type: 'image', data: privateText }] } },
+    { type: 'message', id: 'r1', parentId: 'u3', timestamp: day(12), message: { role: 'toolResult', toolName: 'bash', content: [{ type: 'text', text: 'thanks' }] } },
+    said('u4', 'r1', day(12), '<system-reminder>thanks</system-reminder>'),
+    { type: 'custom_message', id: 'c1', parentId: 'u4', timestamp: day(12), message: { role: 'user', content: 'thanks' } }]);
+  // Without an id of its own a message cannot be told from its copies.
+  await write(root, '--work--/2026-01-01T09-00-00-000Z_old.jsonl', [header('old', day(9, '01')),
+    { type: 'message', timestamp: day(12, '01'), message: { role: 'user', content: 'thanks again' } }, reply(day(12, '01'), counts(700))]);
+  // The fork carries the first thank-you along and adds one of its own.
+  await write(root, '--work--/2026-01-02T13-00-00-000Z_fork.jsonl', [header('fork', day(13), 'parent'), ...shared,
+    said('u5', 'a1', day(14), 'ty'), reply(day(14), counts(300), { id: 'b1', parent: 'u5' })]);
+  const { events, activityEvents, toolEvents } = await scan(root);
+  assert.deepEqual(kept(events, 'pi', ['parent', 'fork', 'old']), [['fork', 300], ['old', 700], ['parent', 100], ['parent', 200]]);
+  assert.deepEqual(activityEvents.map(event => [event.kind, event.agent, event.sessionId, event.timestamp, event.machineId]).sort(), [
+    ['gratitude', 'pi', hash('pi', 'fork'), day(14), 'local-machine'],
+    ['gratitude', 'pi', hash('pi', 'parent'), day(10), 'local-machine'],
+    ['gratitude', 'pi', hash('pi', 'parent'), day(12), 'local-machine']].sort());
+  assert.deepEqual(toolEvents, []);
+});
+
+test('Pi and oh-my-pi roots', () => {
+  const home = join('/home', 'someone');
+  assert.deepEqual(piRoots(home, {}), [join(home, '.pi', 'agent', 'sessions')]);
+  assert.deepEqual(piRoots(home), [join(home, '.pi', 'agent', 'sessions')]);
+  // The variable names sessions folders, not agent folders, and a blank list is no list.
+  assert.deepEqual(piRoots(home, { PI_AGENT_DIR: ' /data/pi/sessions , ~/archive/sessions,, /data/pi/sessions, ~ ' }),
+    ['/data/pi/sessions', join(home, 'archive', 'sessions'), home]);
+  assert.deepEqual(piRoots(home, { PI_AGENT_DIR: ' , ,' }), [join(home, '.pi', 'agent', 'sessions')]);
+  assert.deepEqual(ohMyPiRoots(home, { PI_AGENT_DIR: '/data/pi/sessions' }), [join(home, '.omp', 'agent', 'sessions')]);
+});
