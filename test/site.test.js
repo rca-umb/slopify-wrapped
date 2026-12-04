@@ -1,0 +1,17 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { renderSite } from '../site/build.js';
+
+test('the published site is current, offers the install line and loads nothing', async () => {
+  const page = await renderSite();
+  // The page embeds real posters, so a change to the cards means running node site/build.js again.
+  assert.equal((await readFile(new URL('../site/index.html', import.meta.url), 'utf8')).replace(/\r\n/g, '\n'), page);
+  assert.match(page, /<code id="command">npm install -g slopify-wrapped<\/code>/);
+  assert.match(page, /href="https:\/\/github\.com\/rca-umb\/slopify-wrapped"/);
+  assert.equal((page.match(/role="img" aria-label="Slopify Wrapped 2026 \/ /g) ?? []).length, 6);
+  assert.match(page, /demo · synthetic data, not real usage/);
+  assert.doesNotMatch(page, /<img|<iframe|<object|<embed|\ssrc=|@import|url\((?!#)|fetch\(|import\(|XMLHttpRequest|WebSocket|sendBeacon/i);
+  assert.deepEqual([...page.matchAll(/<link[^>]+>/g)].map(match => /href="([a-z]+):/.exec(match[0])[1]), ['data']);
+  assert.equal((page.match(/<script>/g) ?? []).length, 1);
+});

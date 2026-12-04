@@ -110,4 +110,6 @@ npm run demo
 npm pack --dry-run
 ```
 
+The page for slopifywrapped.dev is the single file `site/index.html`. It embeds posters from the demo, so run `node site/build.js` after changing the cards; a test fails while the two are out of step.
+
 The tests use synthetic fixtures. The CI matrix covers Node 22 and 24 on Linux and Windows. The release workflow tests, packs, and installs a candidate offline. The development package remains private pending public-release approval. [Implementation roadmap](docs/roadmap.md) · [Release guide](docs/release.md) · [Original brief](docs/project-brief.md)

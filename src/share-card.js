@@ -12,7 +12,7 @@ const MID = W / 2;
 const FLOOR = 1700;
 const sans = "system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif";
 
-const ground = '#1f1f1f';
+export const ground = '#1f1f1f';
 const white = '#ffffff';
 // Display type is a heavy system face pulled wide, standing in for an extended grotesque.
 const DISPLAY = 1.2;
@@ -26,7 +26,7 @@ const RAMPS = {
   purple: [ground, '#211f2d', '#2c2850', '#40348e', '#5745c4', '#7f9cf2', '#8ab8f6', '#5f8426', '#7fa650', '#b4dccf', '#d7f6f4', '#f6c96f'],
 };
 // One accent carries all the type on a poster; ramp and scene pick its heat.
-const THEMES = {
+export const THEMES = {
   lime: { accent: '#cdec74', ramp: 'green', scene: 'corner' },
   teal: { accent: '#4dc4c9', ramp: 'green', scene: 'swirl' },
   coral: { accent: '#f8918a', ramp: 'red', scene: 'sweep' },
@@ -105,7 +105,7 @@ const rise = (index, body) => `<g class="rise" style="--i:${index}">${body}</g>`
 const rule = (y, color, opacity = 0.5) => `<path d="M${EDGE} ${y}h${WIDE}" stroke="${color}" stroke-width="2" opacity="${opacity}"/>`;
 
 // Brightness in, colour out: the blur merges the blobs, the table bands them like contour lines.
-function defs(id, ramp) {
+export function artDefs(id, ramp) {
   const table = channel => RAMPS[ramp].map(hex => (parseInt(hex.slice(1 + channel * 2, 3 + channel * 2), 16) / 255).toFixed(3)).join(' ');
   const stops = values => values.map(([offset, opacity]) => `<stop offset="${offset}" stop-color="#fff" stop-opacity="${opacity}"/>`).join('');
   return `<defs>
@@ -125,18 +125,19 @@ function defs(id, ramp) {
 }
 
 // The blobs drift on the page; a saved poster holds them where they are drawn here.
-function heat(id, scenes, inside = '') {
-  const blobs = scenes.flatMap(scene => SCENES[scene]).map(([falloff, cx, cy, rx, ry, turn, strength], i) => {
+export function heatField(id, blobs, inside = '') {
+  const drawn = blobs.map(([falloff, cx, cy, rx, ry, turn, strength], i) => {
     const [dx, dy, grow, seconds] = DRIFT[i % DRIFT.length];
     return `<g transform="rotate(${turn} ${cx} ${cy})"><ellipse class="blob" style="--dx:${dx}px;--dy:${dy}px;--grow:${grow};--time:${seconds}s" cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="url(#${falloff}-${id})" opacity="${strength}"/></g>`;
   }).join('');
-  return `<g filter="url(#heat-${id})">${blobs}${inside}</g>`;
+  return `<g filter="url(#heat-${id})">${drawn}${inside}</g>`;
 }
+const heat = (id, scenes, inside) => heatField(id, scenes.flatMap(scene => SCENES[scene]), inside);
 
 function frame(slide, theme, year, note, art) {
   const cy = H - 100;
   const bars = [[0, 13, 18], [13, 3, 28], [26, 8, 23], [39, 0, 31]].map(([x, y, height]) => `<rect x="${x}" y="${y}" width="9" height="${height}"/>`).join('');
-  return `${defs(slide.id, theme.ramp)}
+  return `${artDefs(slide.id, theme.ramp)}
   <rect width="${W}" height="${H}" fill="${ground}"/>
   ${art}
   <rect width="${W}" height="${H}" filter="url(#grain-${slide.id})"/>
@@ -216,8 +217,8 @@ function rankPoster(slide, theme) {
 }
 
 // The year as the campaign sets it: dark, heavy and leaning, with the contours hugging its letters.
-function stamp(value, y, size) {
-  const shape = extra => display(MID, y, value, { size, fill: extra ? white : ground, anchor: 'middle', lean: 12, spacing: -size * 0.03, extra });
+export function stamp(value, y, size, x = MID) {
+  const shape = extra => display(x, y, value, { size, fill: extra ? white : ground, anchor: 'middle', lean: 12, spacing: -size * 0.03, extra });
   return { glow: shape(` stroke="${white}" stroke-width="${Math.round(size * 0.2)}" stroke-linejoin="round"`), mark: shape('') };
 }
 
@@ -257,7 +258,7 @@ function summaryPoster(slide, theme, year) {
 
 const layouts = { title: titlePoster, hero: heroPoster, rank: rankPoster, summary: summaryPoster };
 
-export function renderSlide(slide, { year, note = 'made offline from local logs' } = {}) {
+export function renderSlide(slide, { year, note = 'slopifywrapped.dev' } = {}) {
   const theme = THEMES[slide.theme] ?? THEMES.lime;
   const { art, body } = layouts[slide.layout](slide, theme, year);
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Slopify Wrapped ${escapeAttribute(year)} / ${escapeAttribute(slide.id)}">
