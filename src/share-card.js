@@ -134,15 +134,21 @@ export function heatField(id, blobs, inside = '') {
 }
 const heat = (id, scenes, inside) => heatField(id, scenes.flatMap(scene => SCENES[scene]), inside);
 
+// The mark: a winking robot on a disc of the accent, drawn on a 76-unit square.
+export function badge(accent) {
+  return `<circle cx="38" cy="38" r="38" fill="${accent}"/>`
+    + `<path d="M36 17h4v10h-4z" fill="${ground}"/><circle cx="38" cy="17" r="4" fill="${ground}"/><rect x="18" y="26" width="40" height="34" rx="11" fill="${ground}"/>`
+    + `<circle cx="30" cy="40" r="5" fill="${accent}"/><rect x="40" y="38" width="11" height="4" rx="2" fill="${accent}"/>`
+    + `<path d="M29 49q9 8 18 0" fill="none" stroke="${accent}" stroke-width="3.6" stroke-linecap="round"/>`;
+}
+
 function frame(slide, theme, year, note, art) {
   const cy = H - 100;
-  const bars = [[0, 13, 18], [13, 3, 28], [26, 8, 23], [39, 0, 31]].map(([x, y, height]) => `<rect x="${x}" y="${y}" width="9" height="${height}"/>`).join('');
   return `${artDefs(slide.id, theme.ramp)}
   <rect width="${W}" height="${H}" fill="${ground}"/>
   ${art}
   <rect width="${W}" height="${H}" filter="url(#grain-${slide.id})"/>
-  <circle cx="${EDGE + 38}" cy="${cy}" r="38" fill="${theme.accent}"/>
-  <g fill="${ground}" transform="translate(${EDGE + 19} ${cy - 16}) skewX(-14) scale(1.02)">${bars}</g>
+  <g transform="translate(${EDGE} ${cy - 38})">${badge(theme.accent)}</g>
   ${label(W - EDGE, cy - 2, `SLOPIFY WRAPPED ${year}`, { size: 31, fill: theme.accent, anchor: 'end', spacing: 1 })}
   ${text(W - EDGE, cy + 36, note, { size: 25, weight: 500, fill: theme.accent, anchor: 'end', opacity: 0.7 })}`;
 }
