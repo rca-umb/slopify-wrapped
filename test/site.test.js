@@ -17,4 +17,7 @@ test('the published site is current, offers the install line and loads nothing',
   assert.doesNotMatch(page, /<img|<iframe|<object|<embed|\ssrc=|@import|url\((?!#)|fetch\(|import\(|XMLHttpRequest|WebSocket|sendBeacon/i);
   assert.deepEqual([...page.matchAll(/<link[^>]+>/g)].map(match => /href="([a-z]+):/.exec(match[0])[1]), ['data']);
   assert.equal((page.match(/<script>/g) ?? []).length, 1);
+  // Without the script the hero's heat is worked out over all its blobs can reach, which takes in the whole hero.
+  const [x, y, width, height] = /<filter id="heat-site" filterUnits="userSpaceOnUse" x="(-?\d+)" y="(-?\d+)" width="(\d+)" height="(\d+)"/.exec(page).slice(1).map(Number);
+  assert.ok(x < -88 && y < -88 && x + width > 1288 && y + height > 708, 'the hero heat region misses part of the hero');
 });

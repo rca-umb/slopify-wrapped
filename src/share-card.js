@@ -104,18 +104,11 @@ function counted(count, final) {
 const rise = (index, body) => `<g class="rise" style="--i:${index}">${body}</g>`;
 const rule = (y, color, opacity = 0.5) => `<path d="M${EDGE} ${y}h${WIDE}" stroke="${color}" stroke-width="2" opacity="${opacity}"/>`;
 
-// Brightness in, colour out: the blur merges the blobs, the table bands them like contour lines.
-export function artDefs(id, ramp) {
-  const table = channel => RAMPS[ramp].map(hex => (parseInt(hex.slice(1 + channel * 2, 3 + channel * 2), 16) / 255).toFixed(3)).join(' ');
+export function artDefs(id) {
   const stops = values => values.map(([offset, opacity]) => `<stop offset="${offset}" stop-color="#fff" stop-opacity="${opacity}"/>`).join('');
   return `<defs>
     <radialGradient id="soft-${id}">${stops([[0, 1], [0.4, 0.7], [0.72, 0.3], [1, 0]])}</radialGradient>
     <radialGradient id="ripple-${id}">${stops([[0, 0.5], [0.16, 1], [0.32, 0.45], [0.5, 0.92], [0.68, 0.34], [0.84, 0.5], [1, 0]])}</radialGradient>
-    <filter id="heat-${id}" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="22"/>
-      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
-      <feComponentTransfer><feFuncR type="table" tableValues="${table(0)}"/><feFuncG type="table" tableValues="${table(1)}"/><feFuncB type="table" tableValues="${table(2)}"/></feComponentTransfer>
-    </filter>
     <filter id="grain-${id}" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
       <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="26"/>
       <feColorMatrix values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  1 0 0 0 0"/>
@@ -124,15 +117,53 @@ export function artDefs(id, ramp) {
   </defs>`;
 }
 
+// The box a field's blobs can cover, at rest and at the far end of their drift, as [left, top, right, bottom].
+// A blob moves and grows in its own turned frame, so it sweeps between its two end boxes.
+export function reach(blobs) {
+  const box = [Infinity, Infinity, -Infinity, -Infinity];
+  blobs.forEach(([, cx, cy, rx, ry, turn], i) => {
+    const [dx, dy, grow] = DRIFT[i % DRIFT.length];
+    const cos = Math.cos(turn * Math.PI / 180);
+    const sin = Math.sin(turn * Math.PI / 180);
+    for (const [x, y, size] of [[cx, cy, 1], [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos, grow]]) {
+      const across = Math.hypot(rx * size * cos, ry * size * sin);
+      const down = Math.hypot(rx * size * sin, ry * size * cos);
+      box[0] = Math.min(box[0], x - across);
+      box[1] = Math.min(box[1], y - down);
+      box[2] = Math.max(box[2], x + across);
+      box[3] = Math.max(box[3], y + down);
+    }
+  });
+  return box;
+}
+
+// Brightness in, colour out: the blur merges the blobs, the table bands them like contour lines.
+// The filter is the costliest thing a page draws, and it is redrawn on every frame the blobs move,
+// so it is worked out only over the blobs' reach and the box they are seen in, never the default
+// tenth beyond. Four deviations of slack keep the blur's fade at the edge out of sight.
 // The blobs drift on the page; a saved poster holds them where they are drawn here.
-export function heatField(id, blobs, inside = '') {
+const BLUR = 22;
+const SLACK = 4 * BLUR;
+export function heatField(id, ramp, blobs, { inside = '', within = [-Infinity, -Infinity, Infinity, Infinity] } = {}) {
+  const table = channel => RAMPS[ramp].map(hex => (parseInt(hex.slice(1 + channel * 2, 3 + channel * 2), 16) / 255).toFixed(3)).join(' ');
+  const box = reach(blobs);
+  const left = Math.floor(Math.max(box[0], within[0]) - SLACK);
+  const top = Math.floor(Math.max(box[1], within[1]) - SLACK);
+  const right = Math.ceil(Math.min(box[2], within[2]) + SLACK);
+  const bottom = Math.ceil(Math.min(box[3], within[3]) + SLACK);
   const drawn = blobs.map(([falloff, cx, cy, rx, ry, turn, strength], i) => {
     const [dx, dy, grow, seconds] = DRIFT[i % DRIFT.length];
     return `<g transform="rotate(${turn} ${cx} ${cy})"><ellipse class="blob" style="--dx:${dx}px;--dy:${dy}px;--grow:${grow};--time:${seconds}s" cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="url(#${falloff}-${id})" opacity="${strength}"/></g>`;
   }).join('');
-  return `<g filter="url(#heat-${id})">${drawn}${inside}</g>`;
+  return `<filter id="heat-${id}" filterUnits="userSpaceOnUse" x="${left}" y="${top}" width="${right - left}" height="${bottom - top}" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="${BLUR}"/>
+      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
+      <feComponentTransfer><feFuncR type="table" tableValues="${table(0)}"/><feFuncG type="table" tableValues="${table(1)}"/><feFuncB type="table" tableValues="${table(2)}"/></feComponentTransfer>
+    </filter>
+  <g filter="url(#heat-${id})">${drawn}${inside}</g>`;
 }
-const heat = (id, scenes, inside) => heatField(id, scenes.flatMap(scene => SCENES[scene]), inside);
+// A poster's heat shows only on the poster, and any glow drawn inside it stays within the blobs' reach.
+const heat = (id, theme, scenes, inside) => heatField(id, theme.ramp, scenes.flatMap(scene => SCENES[scene]), { inside, within: [0, 0, W, H] });
 
 // The mark: a winking robot on a disc of the accent, drawn on a 76-unit square.
 export function badge(accent) {
@@ -144,7 +175,7 @@ export function badge(accent) {
 
 function frame(slide, theme, year, note, art) {
   const cy = H - 100;
-  return `${artDefs(slide.id, theme.ramp)}
+  return `${artDefs(slide.id)}
   <rect width="${W}" height="${H}" fill="${ground}"/>
   ${art}
   <rect width="${W}" height="${H}" filter="url(#grain-${slide.id})"/>
@@ -185,7 +216,7 @@ function heroPoster(slide, theme) {
   const baseline = top + 120 + size * 0.74;
   const eyebrow = short(slide.eyebrow, 40);
   return {
-    art: heat(slide.id, [theme.scene, ...(rows.length < 2 ? ['echo'] : [])]),
+    art: heat(slide.id, theme, [theme.scene, ...(rows.length < 2 ? ['echo'] : [])]),
     body: rise(0, label(MID, top + 40, eyebrow, { size: fit(eyebrow, WIDE, 46, LABEL), weight: 700, fill: theme.accent, anchor: 'middle' }))
       + rise(1, display(MID, baseline, value, { size, fill: theme.accent, anchor: 'middle', spacing: -size * 0.015, extra: counted(slide.hero.count, value) }))
       + rise(2, paragraph(slide.lines, theme, baseline + 96).svg) + facts(rows, theme, 3),
@@ -215,7 +246,7 @@ function rankPoster(slide, theme) {
   const body = paragraph(slide.lines, theme, baseline + 80, 40);
   const eyebrow = short(slide.eyebrow, 40);
   return {
-    art: heat(slide.id, [theme.scene]),
+    art: heat(slide.id, theme, [theme.scene]),
     body: rise(0, label(MID, 540, eyebrow, { size: fit(eyebrow, WIDE, 46, LABEL), weight: 700, fill: theme.accent, anchor: 'middle' }))
       + rise(1, display(MID, baseline, headline, { size, fill: theme.accent, anchor: 'middle', spacing: -size * 0.015, extra: counted(slide.count, headline) }))
       + rise(2, body.svg) + ranks(slide.ranks ?? [], theme, Math.max(980, Math.round(baseline + 80 + body.height + 30)), 3),
@@ -234,7 +265,7 @@ function titlePoster(slide, theme) {
   const rows = (slide.facts ?? []).slice(0, 3);
   const column = WIDE / Math.max(1, rows.length);
   return {
-    art: heat(slide.id, ['band'], year.glow),
+    art: heat(slide.id, theme, ['band'], year.glow),
     body: rise(0, year.mark)
       + rise(1, display(MID, 1010, slide.eyebrow, { size: fit(slide.eyebrow, WIDE, 78, DISPLAY), fill: theme.accent, anchor: 'middle' }))
       + rise(2, body.svg)
@@ -253,7 +284,7 @@ function summaryPoster(slide, theme, year) {
     }).join('') : label(x, 1036, 'No recorded usage', { size: 30, fill: theme.accent })));
   const total = slide.hero.text;
   return {
-    art: heat(slide.id, ['band'], stamped.glow),
+    art: heat(slide.id, theme, ['band'], stamped.glow),
     body: rise(0, stamped.mark)
       + column(EDGE, 420, slide.columns[0], 1) + column(EDGE + 456, 456, slide.columns[1], 2)
       + rise(3, rule(1430, theme.accent)

@@ -20,8 +20,8 @@ function hero() {
   const field = [['ripple', 600, 310, 1500, 400, -7, 0.8], ['soft', -260, 120, 860, 360, 16, 0.55],
     ['soft', 1460, 470, 860, 300, -18, 0.5], ['soft', 640, 20, 760, 210, 4, 0.5]];
   return `<svg viewBox="0 0 1200 620" role="img" aria-label="Slopify Wrapped">
-  ${artDefs('site', 'green')}
-  ${heatField('site', field, lines.map(line => line.glow).join(''))}
+  ${artDefs('site')}
+  ${heatField('site', 'green', field, { inside: lines.map(line => line.glow).join('') })}
   ${lines.map(line => line.mark).join('')}
 </svg>`;
 }
@@ -74,6 +74,24 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
 `;
 
 function client() {
+  // The heat is redrawn on every frame its blobs move, so it is worked out only where this window
+  // can show it, with four deviations of slack for the blur. Without the script it covers all
+  // the blobs can reach, which on most windows is several times the screen.
+  const field = document.querySelector('.hero svg');
+  const heat = document.getElementById('heat-site');
+  const slack = 4 * heat.querySelector('feGaussianBlur').getAttribute('stdDeviation');
+  const [left, top, width, height] = ['x', 'y', 'width', 'height'].map(name => Number(heat.getAttribute(name)));
+  new ResizeObserver(() => {
+    const { a: scale, e: x, f: y } = field.getScreenCTM();
+    const from = Math.max(left, Math.floor(-x / scale - slack));
+    const to = Math.min(left + width, Math.ceil((document.documentElement.clientWidth - x) / scale + slack));
+    const high = Math.max(top, Math.floor((-scrollY - y) / scale - slack));
+    heat.setAttribute('x', from);
+    heat.setAttribute('width', Math.max(0, to - from));
+    heat.setAttribute('y', high);
+    heat.setAttribute('height', Math.max(0, top + height - high));
+  }).observe(field);
+
   const button = document.getElementById('copy');
   const command = document.getElementById('command');
   button.addEventListener('click', async () => {
