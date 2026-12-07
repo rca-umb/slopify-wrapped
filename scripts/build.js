@@ -41,6 +41,7 @@ a.chip:hover{transform:scale(1.05)}
 .hero svg{display:block;width:100%;height:clamp(230px,52vw,600px);overflow:visible}
 .blob{transform-box:fill-box;transform-origin:center}
 .hero .blob{animation:morph var(--time) ease-in-out infinite}
+.hero.away .blob{animation-play-state:paused}
 @keyframes morph{50%{transform:translate(var(--dx),var(--dy)) scale(var(--grow))}}
 .grain{position:fixed;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;opacity:.6}
 main,footer{position:relative;z-index:2}
@@ -91,6 +92,9 @@ function client() {
     heat.setAttribute('y', high);
     heat.setAttribute('height', Math.max(0, top + height - high));
   }).observe(field);
+  // Moving blobs cost a layout and paint every frame even when scrolled out of sight, so they rest there.
+  new IntersectionObserver(([entry]) => field.parentNode.classList.toggle('away', !entry.isIntersecting))
+    .observe(heat.nextElementSibling);
 
   const button = document.getElementById('copy');
   const command = document.getElementById('command');
