@@ -1,4 +1,5 @@
 import { stat } from 'node:fs/promises';
+import { setImmediate as breathe } from 'node:timers/promises';
 import { copilotDatabaseEvent, canonicalizeCopilot } from './adapters/copilot.js';
 
 export async function readCopilotDatabase(path, { machineId, diagnostics, excludedSessions }) {
@@ -20,7 +21,11 @@ export async function readCopilotDatabase(path, { machineId, diagnostics, exclud
       session_id, turn_index, model, input_tokens, output_tokens,
       cache_read_tokens, cache_write_tokens, reasoning_tokens, created_at
       FROM assistant_usage_events ORDER BY session_id, created_at, turn_index, rowid`);
+    let rows = 0;
     for (const row of statement.iterate()) {
+      // Reading rows never waits on I/O. Pause now and then so timers, such as
+      // the scan animation, still run during a large index.
+      if (++rows % 1000 === 0) await breathe();
       try {
         const event = copilotDatabaseEvent(row);
         if (!excludedSessions.has(event.sessionId)) events.push({ ...event, machineId });
