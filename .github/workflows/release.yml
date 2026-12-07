@@ -47,6 +47,18 @@ jobs:
             assert.ok(pkg.license && existsSync('LICENSE'), 'Record the owner-selected license and include LICENSE');
           }
           JS
+      - name: Take this version's release notes from the changelog
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/notes"
+          node scripts/release-notes.js "$RELEASE_VERSION" > "$RUNNER_TEMP/notes/release-notes.md"
+          {
+            echo "Release notes for v$RELEASE_VERSION:"
+            echo
+            cat "$RUNNER_TEMP/notes/release-notes.md"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
       - run: npm test
       - name: Build and install the release tarball
         id: pack
@@ -74,6 +86,11 @@ jobs:
           name: tested-npm-package
           path: ${{ runner.temp }}/release/slopify-wrapped.tgz
           if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes/release-notes.md
+          if-no-files-found: error
   publish:
     needs: prepare
     if: ${{ inputs.publish && github.ref == 'refs/heads/main' }}
@@ -96,3 +113,24 @@ jobs:
         run: |
           echo "$EXPECTED_SHA256  slopify-wrapped.tgz" | sha256sum --check
           npm publish ./slopify-wrapped.tgz --ignore-scripts --access public --tag "$DIST_TAG" --registry https://registry.npmjs.org/
+  # Runs only after a successful publish: tags the published commit and posts
+  # the changelog entry taken in the prepare job as the release notes.
+  github-release:
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-notes
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          DIST_TAG: ${{ needs.prepare.outputs.dist_tag }}
+        run: |
+          flags=()
+          if [ "$DIST_TAG" = next ]; then flags+=(--prerelease); fi
+          gh release create "v$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "v$RELEASE_VERSION" --notes-file release-notes.md "${flags[@]}"
