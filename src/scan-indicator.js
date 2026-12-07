@@ -16,109 +16,73 @@ export const FRAME_MS = 100;
 // Back to the first column of a frame of this many lines.
 export const back = height => height > 1 ? `\x1b[${height - 1}A\r` : '\r';
 
-// The logo badge (share-card.js): a lime disc on a 76-unit square holding a dark
-// robot head with an antenna, a round left eye, a right eye that is round or
-// winking (a bar), and a smile. Each point is classified as off the disc, lime or dark.
-const LIME = [0xcd, 0xec, 0x74], DARK = [0x1f, 0x1f, 0x1f];
-const inCircle = (x, y, cx, cy, r) => (x - cx) ** 2 + (y - cy) ** 2 <= r * r;
-function inRoundRect(x, y, left, top, width, height, r) {
-  if (x < left || x > left + width || y < top || y > top + height) return false;
-  const dx = Math.max(left + r - x, 0, x - (left + width - r)), dy = Math.max(top + r - y, 0, y - (top + height - r));
-  return dx * dx + dy * dy <= r * r;
-}
-// The smile is the quadratic M29 49 q9 8 18 0, stroked 3.6 wide with round caps.
-const SMILE = Array.from({ length: 33 }, (_, i) => {
-  const t = i / 32;
-  return [(1 - t) ** 2 * 29 + 2 * t * (1 - t) * 38 + t * t * 47, (1 - t) ** 2 * 49 + 2 * t * (1 - t) * 57 + t * t * 49];
-});
-function nearSmile(x, y) {
-  for (let i = 1; i < SMILE.length; i++) {
-    const [ax, ay] = SMILE[i - 1], [bx, by] = SMILE[i];
-    const t = Math.max(0, Math.min(1, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / ((bx - ax) ** 2 + (by - ay) ** 2)));
-    if ((x - ax - t * (bx - ax)) ** 2 + (y - ay - t * (by - ay)) ** 2 <= 1.8 * 1.8) return true;
-  }
-  return false;
-}
-function shade(x, y, winking) {
-  if (!inCircle(x, y, 38, 38, 38)) return null;
-  const eye = inCircle(x, y, 30, 40, 5) || (winking ? inRoundRect(x, y, 40, 38, 11, 4, 2) : inCircle(x, y, 46, 40, 5));
-  if (eye || nearSmile(x, y)) return LIME;
-  const head = inRoundRect(x, y, 18, 26, 40, 34, 11) || inRoundRect(x, y, 36, 17, 4, 10, 0) || inCircle(x, y, 38, 17, 4);
-  return head ? DARK : LIME;
-}
+// The logo badge (share-card.js) as pixel art, two pixels to a character cell:
+// a lime disc holding a dark robot head with an antenna, two eyes and a smile.
+// '#' is lime, 'o' is dark and '.' is off the disc.
+const OPEN = [
+  '.........#######.........',
+  '......#############......',
+  '.....###############.....',
+  '....#######ooo#######....',
+  '...########ooo########...',
+  '..#########ooo#########..',
+  '.###########o###########.',
+  '.###########o###########.',
+  '.#######ooooooooo#######.',
+  '#######ooooooooooo#######',
+  '######ooooooooooooo######',
+  '######oo###ooo###oo######',
+  '######oo###ooo###oo######',
+  '######oo###ooo###oo######',
+  '######ooooooooooooo######',
+  '.#####ooooooooooooo#####.',
+  '.#####ooo#ooooo#ooo#####.',
+  '.#####oooo#####oooo#####.',
+  '..#####ooooooooooo#####..',
+  '...#####ooooooooo#####...',
+  '....#################....',
+  '.....###############.....',
+  '......#############......',
+  '.........#######.........',
+];
+// The right eye winks by closing to a bar.
+const WINK = OPEN.map((row, y) => y === 11 || y === 13 ? row.slice(0, 14) + 'ooo' + row.slice(17) : row);
+export const BADGE_COLUMNS = OPEN[0].length, BADGE_ROWS = OPEN.length / 2;
+export const badgePixels = winking => winking ? WINK : OPEN;
+const INK = { truecolor: { '#': '2;205;236;116', o: '2;31;31;31' }, 256: { '#': '5;192', o: '5;234' } };
 
-// The badge as a size×size grid of pixels, each null (off the disc) or { rgb, lit }.
-// Edges inside the disc are anti-aliased by supersampling; the disc's own edge is
-// kept sharp, since the terminal's background colour is unknown. lit says whether
-// the pixel is mostly lime, which is what a terminal without colour shows.
-export function badgePixels(size, winking) {
-  const samples = 6, step = 76 / size / samples;
-  return Array.from({ length: size }, (_, row) => Array.from({ length: size }, (_, column) => {
-    let lime = 0, dark = 0;
-    for (let sy = 0; sy < samples; sy++) {
-      for (let sx = 0; sx < samples; sx++) {
-        const colour = shade((column * samples + sx + 0.5) * step, (row * samples + sy + 0.5) * step, winking);
-        if (colour === LIME) lime++; else if (colour === DARK) dark++;
-      }
-    }
-    if (lime + dark < samples * samples / 2) return null;
-    const mix = lime / (lime + dark);
-    return { rgb: LIME.map((value, i) => Math.round(value * mix + DARK[i] * (1 - mix))), lit: lime >= dark };
-  }));
-}
-
-// The nearest colour in the xterm 256-colour cube or grey ramp.
-const LEVELS = [0, 95, 135, 175, 215, 255];
-export function xterm256([r, g, b]) {
-  const near = value => LEVELS.reduce((best, level, i) => Math.abs(level - value) < Math.abs(LEVELS[best] - value) ? i : best, 0);
-  const [cr, cg, cb] = [r, g, b].map(near);
-  const grey = Math.max(0, Math.min(23, Math.round(((r + g + b) / 3 - 8) / 10)));
-  const distance = ([x, y, z]) => (x - r) ** 2 + (y - g) ** 2 + (z - b) ** 2;
-  const cube = distance([LEVELS[cr], LEVELS[cg], LEVELS[cb]]), ramp = distance(Array(3).fill(8 + grey * 10));
-  return cube <= ramp ? 16 + 36 * cr + 6 * cg + cb : 232 + grey;
-}
-
-// Two pixels per character cell with half blocks. colors is 'truecolor', '256'
-// or null; without colour, lit pixels are drawn in the default foreground.
-function badgeLines(size, winking, colors) {
-  const pixels = badgePixels(size, winking);
-  const code = (layer, pixel) => colors === 'truecolor' ? `${layer === 'fg' ? 38 : 48};2;${pixel.rgb.join(';')}`
-    : `${layer === 'fg' ? 38 : 48};5;${xterm256(pixel.rgb)}`;
-  const lines = [];
-  for (let row = 0; row < size; row += 2) {
-    let line = '', style = '';
-    for (let column = 0; column < size; column++) {
-      let top = pixels[row][column], bottom = pixels[row + 1][column];
+// One line per two rows of pixels. colors is 'truecolor', '256' or null.
+// Some terminals leave a gap above each line of text that block characters do
+// not reach but the background colour fills. So a cell of one colour is a
+// space on that background, and a cell of two is a lower half block with the
+// upper pixel as its background; reverse video stands in where the lower
+// pixel is the terminal's own background, which has no colour code.
+// Without colour, lime pixels are block characters in the default foreground.
+function badgeLines(winking, colors) {
+  const pixels = badgePixels(winking), ink = INK[colors], lines = [];
+  for (let row = 0; row < OPEN.length; row += 2) {
+    let line = '', style = '0';
+    for (let column = 0; column < BADGE_COLUMNS; column++) {
+      const top = pixels[row][column], bottom = pixels[row + 1][column];
       if (!colors) {
-        top = top?.lit; bottom = bottom?.lit;
-        line += top && bottom ? '█' : top ? '▀' : bottom ? '▄' : ' ';
+        line += top === '#' ? bottom === '#' ? '█' : '▀' : bottom === '#' ? '▄' : ' ';
         continue;
       }
-      let glyph = ' ', want = '0';
-      if (top && bottom) {
-        const same = top.rgb.join() === bottom.rgb.join();
-        glyph = same ? '█' : '▀';
-        want = same ? `0;${code('fg', top)}` : `0;${code('fg', top)};${code('bg', bottom)}`;
-      } else if (top || bottom) {
-        glyph = top ? '▀' : '▄';
-        want = `0;${code('fg', top ?? bottom)}`;
-      }
-      if (want !== style && !(glyph === ' ' && style === '')) {
-        line += `\x1b[${want}m`;
-        style = want === '0' ? '' : want;
-      }
-      line += glyph;
+      const want = top === bottom ? top === '.' ? '0' : `0;48;${ink[top]}`
+        : top === '.' ? `0;38;${ink[bottom]}`
+        : bottom === '.' ? `0;7;38;${ink[top]}` : `0;48;${ink[top]};38;${ink[bottom]}`;
+      if (want !== style) line += `\x1b[${style = want}m`;
+      line += top === bottom ? ' ' : '▄';
     }
-    lines.push(line + (style ? '\x1b[0m' : ''));
+    lines.push(line + (style === '0' ? '' : '\x1b[0m'));
   }
   return lines;
 }
 
-export const BADGE = 24;
 const cache = new Map();
-export function badge(winking, colors, size = BADGE) {
-  const key = `${size} ${winking} ${colors}`;
-  if (!cache.has(key)) cache.set(key, badgeLines(size, winking, colors));
+export function badge(winking, colors) {
+  const key = `${winking} ${colors}`;
+  if (!cache.has(key)) cache.set(key, badgeLines(winking, colors));
   return cache.get(key);
 }
 
@@ -136,14 +100,14 @@ export function scanFrame({ tick = 0, step, count = 0, columns = 80, rows = 24, 
   const paint = (code, text) => colors && text ? `\x1b[${code}m${text}\x1b[0m` : text;
   const doing = `${SPINNER[tick % SPINNER.length]} ${step ? `Checking ${step}` : step === null ? 'Adding it all up' : 'Looking for agent logs'}`;
   const width = columns - 1;
-  if (width < BADGE + 3 + 24 || rows < BADGE / 2 + 2) {
+  if (width < BADGE_COLUMNS + 3 + 24 || rows < BADGE_ROWS + 2) {
     const face = `[●‿${winking ? '━' : '●'}]`;
-    return [paint(colors === 'truecolor' ? `38;2;${LIME.join(';')}` : `38;5;${xterm256(LIME)}`, fit(face, width))
+    return [paint(`38;${INK[colors]?.['#']}`, fit(face, width))
       + fit(` ${doing} · ${files(count)}`, width - face.length)];
   }
-  const middle = Math.floor(BADGE / 4);
-  const text = { [middle - 1]: paint('1', fit('Reading your coding-agent logs', width - BADGE - 3)),
-    [middle]: fit(doing, width - BADGE - 3), [middle + 1]: paint('2', fit(files(count), width - BADGE - 3)) };
+  const middle = Math.floor(BADGE_ROWS / 2);
+  const text = { [middle - 1]: paint('1', fit('Reading your coding-agent logs', width - BADGE_COLUMNS - 3)),
+    [middle]: fit(doing, width - BADGE_COLUMNS - 3), [middle + 1]: paint('2', fit(files(count), width - BADGE_COLUMNS - 3)) };
   return badge(winking, colors).map((line, i) => text[i] === undefined ? line : `${line}   ${text[i]}`);
 }
 

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { scan } from '../src/scan.js';
 import { agentLabel } from '../src/story.js';
-import { BADGE, badge, badgePixels, scanFrame, xterm256 } from '../src/scan-indicator.js';
+import { BADGE_COLUMNS, BADGE_ROWS, badge, badgePixels, scanFrame } from '../src/scan-indicator.js';
 import { withScanProgress } from '../src/terminal.js';
 import { claude } from './helpers.js';
 
@@ -51,37 +51,56 @@ test('scan without extra agents or a progress callback still works', async () =>
 });
 
 test('the badge is a round disc with a dark head, lime eyes and smile, and winks its right eye', () => {
-  const open = badgePixels(BADGE, false), wink = badgePixels(BADGE, true);
-  const at = (pixels, x, y) => pixels[Math.floor(y / 76 * BADGE)][Math.floor(x / 76 * BADGE)];
-  // Round: each row is symmetric, the corners are off the disc, the middle rows are full.
-  for (const row of open) assert.deepEqual(row.map(Boolean), row.map(Boolean).reverse());
-  for (const [x, y] of [[0, 0], [75, 0], [0, 75], [75, 75]]) assert.equal(at(open, x, y), null);
-  assert.ok(open[BADGE / 2].every(Boolean));
-  assert.deepEqual(open.map(row => row.filter(Boolean).length), open.map(row => row.filter(Boolean).length).reverse());
-  assert.deepEqual(at(open, 10, 38).rgb, [205, 236, 116], 'the disc is the lime accent');
-  assert.deepEqual(at(open, 38, 31).rgb, [31, 31, 31], 'the head is the card ground');
-  assert.equal(at(open, 30, 40).lit, true, 'left eye');
-  assert.equal(at(open, 38, 53).lit, true, 'smile');
-  assert.equal(at(open, 38, 46).lit, false, 'between the eyes and the smile');
-  assert.equal(at(open, 46, 37).lit, true, 'the open right eye is round');
-  assert.equal(at(wink, 46, 37).lit, false, 'the winking eye is a bar, with nothing above it');
-  assert.equal(at(wink, 46, 40).lit, true);
-  assert.deepEqual(open.map(row => row.map(Boolean)), wink.map(row => row.map(Boolean)), 'only the eye changes');
+  const open = badgePixels(false), wink = badgePixels(true);
+  assert.equal(open.length, BADGE_ROWS * 2);
+  // Round: every row is one unbroken span centred on the badge, the disc is the
+  // same below the middle as above, and only the middle rows reach the sides.
+  for (const row of open) {
+    assert.equal(row.length, BADGE_COLUMNS);
+    assert.match(row, /^(\.*)[#o]+\1$/);
+  }
+  const widths = open.map(row => row.replaceAll('.', '').length);
+  assert.deepEqual(widths, widths.toReversed());
+  assert.deepEqual(widths.slice(0, BADGE_ROWS), widths.slice(0, BADGE_ROWS).toSorted((a, b) => a - b));
+  assert.ok(widths[0] < BADGE_COLUMNS / 2);
+  assert.equal(widths[BADGE_ROWS], BADGE_COLUMNS);
+  assert.equal(open[12][3], '#', 'the disc is lime');
+  assert.equal(open[4][12], 'o', 'antenna');
+  assert.equal(open[9][12], 'o', 'head');
+  assert.equal(open[12][9], '#', 'left eye');
+  assert.equal(open[11][15], '#', 'the open right eye matches the left');
+  assert.equal(open[17][12], '#', 'smile');
+  assert.equal(open[14][12], 'o', 'between the eyes and the smile');
+  assert.equal(wink[12][15], '#', 'the winking eye is a bar');
+  const changed = open.flatMap((row, y) => [...row].flatMap((pixel, x) => pixel === wink[y][x] ? [] : [`${x},${y}:${wink[y][x]}`]));
+  assert.deepEqual(changed, ['14,11:o', '15,11:o', '16,11:o', '14,13:o', '15,13:o', '16,13:o'], 'only the eye changes');
 });
 
-test('the badge is drawn in half blocks in truecolor, 256 colours, or none', () => {
-  assert.equal(xterm256([205, 236, 116]), 192);
-  assert.equal(xterm256([31, 31, 31]), 234);
+test('the badge is drawn two pixels to a cell, in truecolor, 256 colours, or none', () => {
   for (const colors of ['truecolor', '256', null]) {
-    const lines = badge(false, colors);
-    assert.equal(lines.length, BADGE / 2);
-    for (const line of lines) assert.equal([...visible(line)].length, BADGE);
+    for (const winking of [false, true]) {
+      const lines = badge(winking, colors);
+      assert.equal(lines.length, BADGE_ROWS);
+      for (const line of lines) {
+        assert.equal([...visible(line)].length, BADGE_COLUMNS);
+        assert.equal((line.match(/\x1b\[[0-9;]*m/g) ?? ['\x1b[0m']).at(-1), '\x1b[0m', 'no colour leaks past the badge');
+      }
+    }
   }
-  assert.match(badge(false, 'truecolor').join(''), /\x1b\[0;38;2;205;236;116m█/);
-  assert.match(badge(false, '256').join(''), /\x1b\[0;38;5;192m█/);
+  // In colour, a cell of one colour is a space on that background, so a
+  // terminal that leaves a gap above its block characters shows no stripes.
+  const lime = '2;205;236;116', dark = '2;31;31;31', truecolor = badge(false, 'truecolor');
+  assert.ok(!/[█▀]/.test(truecolor.join('')));
+  assert.ok(truecolor[5].startsWith(`\x1b[0;48;${lime}m      \x1b[0;48;${dark}m  \x1b[0;48;${dark};38;${lime}m▄▄▄`));
+  // The disc's top edge sits on the terminal's own background; its bottom edge
+  // needs that background below lime, which reverse video gives.
+  assert.ok(truecolor[0].startsWith(`      \x1b[0;38;${lime}m▄▄▄\x1b[0;48;${lime}m       `));
+  assert.ok(truecolor.at(-1).startsWith(`      \x1b[0;7;38;${lime}m▄▄▄\x1b[0;48;${lime}m       `));
+  assert.ok(badge(false, '256')[5].startsWith('\x1b[0;48;5;192m      \x1b[0;48;5;234m  \x1b[0;48;5;234;38;5;192m▄▄▄'));
   assert.ok(!badge(false, null).join('').includes('\x1b'));
-  assert.equal(badge(false, null)[0], '      ▄▄▄██████▄▄▄      ');
-  assert.notDeepEqual(badge(true, null), badge(false, null));
+  assert.equal(badge(false, null)[0], '      ▄▄▄███████▄▄▄      ');
+  assert.equal(badge(false, null)[6], '██████  ███   ███  ██████');
+  assert.equal(badge(true, null)[6], '██████  ███   ▀▀▀  ██████');
 });
 
 test('frames carry the status beside the badge, wink on schedule, and never reach the last column', () => {
@@ -90,17 +109,17 @@ test('frames carry the status beside the badge, wink on schedule, and never reac
   assert.match(text, /Reading your coding-agent logs/);
   assert.match(text, /Checking Codex/);
   assert.match(text, /1,234 files read/);
-  const badgeOf = lines => lines.map(line => visible(line).slice(0, BADGE));
+  const badgeOf = lines => lines.map(line => visible(line).slice(0, BADGE_COLUMNS));
   assert.deepEqual([0, 19, 20, 24, 25].map(tick => badgeOf(frame(tick)).join() === badgeOf(frame(0)).join() ? 'open' : 'wink'),
     ['open', 'open', 'wink', 'wink', 'open']);
   assert.match(scanFrame({ step: null }).join(''), /Adding it all up/);
   assert.match(scanFrame({}).join(''), /Looking for agent logs/);
   assert.match(scanFrame({ count: 1 }).join(''), /1 file read/);
-  for (const columns of [10, 30, 51, 52, 60, 200]) {
+  for (const columns of [10, 30, 52, 53, 60, 200]) {
     for (const rows of [5, 13, 14, 40]) {
       for (const colors of ['truecolor', '256', null]) {
         const lines = scanFrame({ tick: 22, step: 'DeepSeek Harness', count: 1234567, columns, rows, colors });
-        assert.equal(lines.length, columns > BADGE + 27 && rows >= BADGE / 2 + 2 ? BADGE / 2 : 1, `${columns}x${rows}`);
+        assert.equal(lines.length, columns > BADGE_COLUMNS + 27 && rows >= BADGE_ROWS + 2 ? BADGE_ROWS : 1, `${columns}x${rows}`);
         for (const line of lines) assert.ok([...visible(line)].length < columns, `${columns}x${rows}: ${visible(line)}`);
       }
     }
@@ -144,7 +163,7 @@ test('the worker keeps drawing while the scan holds the main thread, then the te
   assert.match(text, /Checking Claude Code/);
   assert.match(text, /Adding it all up/);
   assert.ok(new Set(text.match(/[\d,]+ files read/g)).size >= 3, 'the file count moves');
-  assert.ok(text.endsWith(`\x1b[${BADGE / 2 - 1}A\r\x1b[J\x1b[?25h`), 'the indicator is erased and the cursor shown');
+  assert.ok(text.endsWith(`\x1b[${BADGE_ROWS - 1}A\r\x1b[J\x1b[?25h`), 'the indicator is erased and the cursor shown');
   assert.deepEqual(listeners(), before);
   assert.deepEqual(Object.getOwnPropertyDescriptor(diagnostics, 'files'),
     { value: diagnostics.files, writable: true, enumerable: true, configurable: true });
