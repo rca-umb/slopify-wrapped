@@ -11,7 +11,7 @@ import { identifyLocalServers } from './mcp-servers.js';
 import { CARD_KINDS, renderShareCard } from './share-card.js';
 import { scan } from './scan.js';
 import { encodeExport, machineIdentity, readCollection, writePrivate } from './storage.js';
-import { reveal } from './terminal.js';
+import { reveal, withScanProgress } from './terminal.js';
 import { renderPage } from './page.js';
 import { openBrowser, serve } from './web.js';
 
@@ -208,10 +208,12 @@ async function main() {
   const codexDirs = values['codex-dir'] ?? [join(codexHome, 'sessions'), join(codexHome, 'archived_sessions')];
   const copilotDirs = values['copilot-dir'] ?? [join(home, '.copilot', 'session-state')];
   const copilotDbs = values['copilot-db'] ?? [join(home, '.copilot', 'session-store.db')];
-  const local = await scan({ claudeDirs, codexDirs, copilotDirs, copilotDbs, machineId: await machineIdentity(dataDir),
+  const machineId = await machineIdentity(dataDir);
+  // Scanning years of logs takes a while; the robot on stderr shows it is working.
+  const local = await withScanProgress(onProgress => scan({ claudeDirs, codexDirs, copilotDirs, copilotDbs, machineId, onProgress,
     extraAgents: { vscodeDirs: values['vscode-dir'], geminiDirs: values['gemini-dir'], opencodeDirs: values['opencode-dir'],
       antigravityDirs: values['antigravity-dir'], grokDirs: values['grok-dir'],
-      ...Object.fromEntries(MORE_AGENTS.map(([flag, option]) => [option, values[flag]])) } });
+      ...Object.fromEntries(MORE_AGENTS.map(([flag, option]) => [option, values[flag]])) } }));
   warnings(local.diagnostics);
   if (local.toolEvents.some(event => event.mcpServer)) {
     local.toolEvents = identifyLocalServers(local.toolEvents, await mcpSecret(dataDir));

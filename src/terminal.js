@@ -1,5 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import { currency, dailyEstimate, politeness, percent, number, rudeness } from './presentation.js';
+import { agentLabel } from './story.js';
 
 function ranking(rows, field, limit) {
   return rows.slice(0, limit).map(row => `${row.name.padEnd(26)} ${number(row[field])}`);
@@ -88,4 +89,74 @@ export async function reveal(summary, { animate = true, output = process.stdout 
     if (index > 0 && animate && interactive) await wait(300);
     output.write(formatPage(page, color));
   }
+}
+
+// The winking robot of the share-card badge: an antenna, a rounded head, a round
+// left eye, a right eye that closes to a bar, and a smile.
+export function robot(winking) {
+  return ['     ●', '╭────┴────╮', `│  ●   ${winking ? '━' : '●'}  │`, '│   ╰─╯   │', '╰─────────╯'];
+}
+
+const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+const FRAME_MS = 100;
+// The robot winks for the last 5 of every 25 frames: 2 s open, then 0.5 s shut.
+const BLINK = 25, SHUT = 5;
+const fit = (text, width) => text.length > width ? text.slice(0, Math.max(0, width - 1)) + (width > 0 ? '…' : '') : text;
+
+// One frame of the scan indicator, as lines that never reach the last column.
+// Narrow or short terminals get a one-line version instead of the robot.
+export function scanFrame({ tick = 0, agent, files = 0, columns = 80, rows = 24, color = false }) {
+  const winking = tick % BLINK >= BLINK - SHUT;
+  const paint = (code, text) => color && code && text ? `\x1b[${code}m${text}\x1b[0m` : text;
+  const step = agent ? `Checking ${agentLabel(agent)}` : agent === null ? 'Adding it all up' : 'Looking for agent logs';
+  const doing = `${SPINNER[tick % SPINNER.length]} ${step}`;
+  const count = `${number(files)} ${files === 1 ? 'file' : 'files'} read`;
+  const width = columns - 1;
+  if (width < 40 || rows < 6) {
+    return [paint('38;5;191', fit(`[●‿${winking ? '━' : '●'}]`, width)) + fit(` ${doing} · ${count}`, width - 5)];
+  }
+  const text = ['', 'Reading your coding-agent logs', doing, count, ''];
+  const styles = [null, '1', null, '2', null];
+  return robot(winking).map((line, i) => text[i]
+    ? paint('38;5;191', line.padEnd(11)) + '   ' + paint(styles[i], fit(text[i], width - 14)) : paint('38;5;191', line));
+}
+
+// Animates scanFrame on a terminal while task(onProgress) runs, and always
+// leaves the terminal as it found it. Anything that is not an interactive
+// terminal (a pipe, a file, CI, TERM=dumb) gets nothing at all.
+export async function withScanProgress(task, { output = process.stderr, env = process.env } = {}) {
+  if (!output.isTTY || env.TERM === 'dumb' || env.CI) return task(() => {});
+  const color = env.NO_COLOR === undefined;
+  let agent, diagnostics, tick = 0, height = 0;
+  const erase = () => height > 1 ? `\x1b[${height - 1}A\r\x1b[J` : '\r\x1b[J';
+  const draw = () => {
+    const lines = scanFrame({ tick: tick++, agent, files: diagnostics?.files ?? 0,
+      columns: output.columns || 80, rows: output.rows || 24, color });
+    output.write((height ? erase() : '\x1b[?25l') + lines.join('\n'));
+    height = lines.length;
+  };
+  const restore = () => {
+    if (height) output.write(erase() + '\x1b[?25h');
+    height = 0;
+  };
+  // Clean up, then let the signal do what it would have done without us.
+  const interrupt = signal => { stop(); process.kill(process.pid, signal); };
+  const timer = setInterval(draw, FRAME_MS);
+  timer.unref();
+  const stop = () => {
+    clearInterval(timer);
+    for (const signal of ['SIGINT', 'SIGTERM']) process.off(signal, interrupt);
+    process.off('exit', restore);
+    restore();
+  };
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, interrupt);
+  process.on('exit', restore);
+  try {
+    return await task(update => {
+      const changed = update.agent !== agent;
+      ({ agent, diagnostics } = update);
+      // Show a new step at once: the work after it may not let the timer run for a while.
+      if (changed && height) draw();
+    });
+  } finally { stop(); }
 }
