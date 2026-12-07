@@ -75,7 +75,11 @@ async function scanFile(agent, path, session, state) {
   if (parsed && !recognized) diagnostics.unsupportedLogFiles++;
 }
 
-export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], copilotDbs = [], machineId, extraAgents }) {
+// onProgress({ agent, diagnostics }) is called as each agent's logs are started,
+// and with agent null once every agent is read and the results are combined.
+// diagnostics is the live counter object, so diagnostics.files can be read at any
+// time for a running count without a callback per file.
+export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], copilotDbs = [], machineId, extraAgents, onProgress = () => {} }) {
   const diagnostics = { files: 0, malformedLines: 0, invalidRecords: 0,
     unreadableFiles: 0, counterResets: 0, forkedSessions: 0, unresolvedForks: 0,
     copilotDatabaseErrors: 0, copilotDatabaseSessions: 0, invalidToolRecords: 0, invalidActivityRecords: 0,
@@ -83,6 +87,7 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
   const state = { machineId, diagnostics, events: [], toolEvents: [], activityEvents: [], copilotEvents: [], claudeCosts: new Map(), claudeLines: new Map(), codexLineage: createCodexLineage() };
   const seen = new Set();
   for (const [agent, roots] of [['claude-code', claudeDirs], ['codex', codexDirs], ['copilot-cli', copilotDirs]]) {
+    onProgress({ agent, diagnostics });
     for (const root of roots) {
       for await (const path of logFiles(root, diagnostics)) {
         const filename = basename(path).replace(/\.jsonl(?:\.[^.]+)?$/, '');
@@ -119,8 +124,9 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
   if (extraAgents) {
     const { scanExtraAgents } = await import('./extra-agents/index.js');
     const nativeClaudeSessions = new Set(events.filter(event => event.agent === 'claude-code').map(event => event.sessionId));
-    extra = await scanExtraAgents({ ...extraAgents, diagnostics, machineId, nativeClaudeSessions });
+    extra = await scanExtraAgents({ ...extraAgents, diagnostics, machineId, nativeClaudeSessions, onProgress });
   }
+  onProgress({ agent: null, diagnostics });
   // An empty response (for example a client-side placeholder) is not usage.
   const usage = mergeEvents(events, extra.events ?? []).filter(event => total(event.tokens) > 0);
   applyClaudeTallies(usage, state.claudeCosts, machineId);

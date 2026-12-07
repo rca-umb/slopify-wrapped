@@ -17,17 +17,17 @@ import { kimiRoots, scanKimi } from './kimi.js';
 import { openClawRoots, scanOpenClaw } from './openclaw.js';
 import { deepSeekRoots, scanDeepSeek } from './deepseek.js';
 
-// [scan option, reader, default roots] for agents that keep everything under one kind of folder.
+// [agent, scan option, reader, default roots] for agents that keep everything under one kind of folder.
 const READERS = [
-  ['piDirs', scanPi, piRoots],
-  ['ohMyPiDirs', (root, out) => scanPi(root, out, 'oh-my-pi'), ohMyPiRoots],
-  ['hermesDirs', scanHermes, hermesRoots],
-  ['ampDirs', scanAmp, ampRoots],
-  ['clineDirs', scanCline, clineRoots],
-  ['qwenDirs', scanQwen, qwenRoots],
-  ['kimiDirs', scanKimi, kimiRoots],
-  ['openClawDirs', scanOpenClaw, openClawRoots],
-  ['deepSeekDirs', scanDeepSeek, deepSeekRoots],
+  ['pi', 'piDirs', scanPi, piRoots],
+  ['oh-my-pi', 'ohMyPiDirs', (root, out) => scanPi(root, out, 'oh-my-pi'), ohMyPiRoots],
+  ['hermes', 'hermesDirs', scanHermes, hermesRoots],
+  ['amp', 'ampDirs', scanAmp, ampRoots],
+  ['cline', 'clineDirs', scanCline, clineRoots],
+  ['qwen-code', 'qwenDirs', scanQwen, qwenRoots],
+  ['kimi-cli', 'kimiDirs', scanKimi, kimiRoots],
+  ['openclaw', 'openClawDirs', scanOpenClaw, openClawRoots],
+  ['deepseek-harness', 'deepSeekDirs', scanDeepSeek, deepSeekRoots],
 ];
 
 function vscodeRoot(home, env) {
@@ -47,20 +47,23 @@ async function antigravityRoots(home, env, diagnostics) {
 }
 
 // `home` and `env` say where the default folders are looked for; every `...Dirs` option replaces one agent's defaults.
-export async function scanExtraAgents({ machineId, diagnostics, nativeClaudeSessions, home = homedir(), env = process.env, ...dirs }) {
+// onProgress({ agent, diagnostics }) is called as each agent is started, as in scan().
+export async function scanExtraAgents({ machineId, diagnostics, nativeClaudeSessions, home = homedir(), env = process.env, onProgress = () => {}, ...dirs }) {
   const { vscodeDirs, geminiDirs, opencodeDirs, antigravityDirs, grokDirs } = dirs;
   const sources = [
-    [scanVsCode, vscodeDirs ?? [join(vscodeRoot(home, env), 'Code', 'User', 'workspaceStorage')]],
-    [scanGemini, geminiDirs ?? [join(home, '.gemini', 'tmp')]],
-    [scanOpenCode, opencodeDirs ?? [env.OPENCODE_DATA_DIR ?? join(env.XDG_DATA_HOME ?? join(home, '.local', 'share'), 'opencode')]],
-    [scanGrok, grokDirs ?? [env.GROK_HOME || join(home, '.grok')]],
-    ...READERS.map(([option, reader, roots]) => [reader, dirs[option] ?? roots(home, env)]),
+    ['vscode-copilot', scanVsCode, vscodeDirs ?? [join(vscodeRoot(home, env), 'Code', 'User', 'workspaceStorage')]],
+    ['gemini-cli', scanGemini, geminiDirs ?? [join(home, '.gemini', 'tmp')]],
+    ['opencode', scanOpenCode, opencodeDirs ?? [env.OPENCODE_DATA_DIR ?? join(env.XDG_DATA_HOME ?? join(home, '.local', 'share'), 'opencode')]],
+    ['grok', scanGrok, grokDirs ?? [env.GROK_HOME || join(home, '.grok')]],
+    ...READERS.map(([agent, option, reader, roots]) => [agent, reader, dirs[option] ?? roots(home, env)]),
   ];
   const out = { machineId, diagnostics, nativeClaudeSessions, events: [], toolEvents: [], activityEvents: [] };
-  for (const [scanSource, roots] of sources) {
+  for (const [agent, scanSource, roots] of sources) {
+    onProgress({ agent, diagnostics });
     for (const root of new Set(roots)) await scanSource(root, out);
   }
   // Copies of one conversation are matched across every Antigravity folder at once.
+  onProgress({ agent: 'antigravity', diagnostics });
   await scanAntigravity([...new Set(antigravityDirs ?? await antigravityRoots(home, env, diagnostics))], out);
   return { events: mergeEvents(out.events), toolEvents: mergeToolEvents(out.toolEvents),
     activityEvents: mergeActivityEvents(out.activityEvents) };
