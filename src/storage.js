@@ -8,7 +8,7 @@ import { modelName, toolName, SECRET_MODEL, TOKEN_KEYS, count, total, timestamp,
 const ID = /^[a-f0-9]{64}$/;
 const EVENT_KEYS = ['id', 'sessionId', 'agent', 'model', 'timestamp', 'tokens', 'machineId'];
 const TOOL_KEYS = ['id', 'sessionId', 'agent', 'name', 'mcpServer', 'timestamp', 'machineId'];
-const AGENTS = ['claude-code', 'codex', 'copilot-cli', 'gemini-cli', 'vscode-copilot', 'opencode', 'antigravity', 'grok',
+export const AGENTS = ['claude-code', 'codex', 'copilot-cli', 'gemini-cli', 'vscode-copilot', 'opencode', 'antigravity', 'grok',
   'pi', 'oh-my-pi', 'hermes', 'amp', 'cline', 'qwen-code', 'kimi-cli', 'openclaw', 'deepseek-harness'];
 const USAGE_DETAILS = ['serviceTier', 'cacheWrite1h', 'cacheWrite12h', 'apiUsd', 'recordedUsd'];
 const ACTIVITY_KEYS = ['id', 'sessionId', 'agent', 'kind', 'mode', 'timestamp', 'machineId'];
