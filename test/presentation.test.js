@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { summarize } from '../src/core.js';
 import { buildRecap } from '../src/recap.js';
-import { CARD_KINDS, renderShareCard } from '../src/share-card.js';
+import { CARD_KINDS, heatField, reach, renderShareCard } from '../src/share-card.js';
 import { agentLabel, buildStory, compact, modelLabel } from '../src/story.js';
 import { render, reveal } from '../src/terminal.js';
 
@@ -179,4 +179,24 @@ test('piped reveal is identical to plain text and never emits terminal control c
   await reveal(stats, { output: { isTTY: false, write(value) { contents += value; } } });
   assert.equal(contents, render(stats));
   assert.doesNotMatch(contents, /\x1b/);
+});
+
+// The heat filter runs on every frame its blobs drift, so its region is the part that can be seen:
+// all the blobs can reach, on the poster, with room for the blur and nothing beyond.
+test('every heat filter is worked out over the blobs\' reach on the poster, not the default margin', () => {
+  // Turned a quarter, a wide blob stands tall; it drifts from its centre and grows.
+  const turned = reach([['soft', 500, 500, 300, 100, 90, 1]]);
+  assert.deepEqual(turned.map(Math.round), [342, 200, 600, 912]);
+  const field = heatField('x', 'green', [['soft', 500, 500, 300, 100, 0, 1]], { within: [0, 0, 700, 2000] });
+  assert.match(field, /<filter id="heat-x" filterUnits="userSpaceOnUse" x="112" y="312" width="676" height="434"/);
+  // Heat in one corner is not worked out down the rest of the poster.
+  assert.match(renderShareCard(stats, 'tokens'), /<filter id="heat-tokens" filterUnits="userSpaceOnUse" x="-88" y="-88" width="\d+" height="\d{3}"/);
+  const summary = { ...stats, models: [{ name: 'gpt-5', tokens: 9 }], tools: [{ name: 'read', calls: 3 }] };
+  for (const card of buildStory(summary).map(slide => slide.id)) {
+    const poster = renderShareCard(summary, card);
+    const regions = [...poster.matchAll(/<filter id="heat-[^"]+" filterUnits="userSpaceOnUse" x="(-?\d+)" y="(-?\d+)" width="(\d+)" height="(\d+)"/g)];
+    assert.equal(regions.length, 1, card);
+    const [x, y, width, height] = regions[0].slice(1).map(Number);
+    assert.ok(x >= -88 && y >= -88 && x + width <= 1168 && y + height <= 2008, `${card}: ${regions[0][0]}`);
+  }
 });

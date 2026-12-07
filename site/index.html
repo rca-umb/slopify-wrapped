@@ -26,6 +26,7 @@ a.chip:hover{transform:scale(1.05)}
 .hero svg{display:block;width:100%;height:clamp(230px,52vw,600px);overflow:visible}
 .blob{transform-box:fill-box;transform-origin:center}
 .hero .blob{animation:morph var(--time) ease-in-out infinite}
+.hero.away .blob{animation-play-state:paused}
 @keyframes morph{50%{transform:translate(var(--dx),var(--dy)) scale(var(--grow))}}
 .grain{position:fixed;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;opacity:.6}
 main,footer{position:relative;z-index:2}
@@ -67,17 +68,17 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
   <defs>
     <radialGradient id="soft-site"><stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset="0.4" stop-color="#fff" stop-opacity="0.7"/><stop offset="0.72" stop-color="#fff" stop-opacity="0.3"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
     <radialGradient id="ripple-site"><stop offset="0" stop-color="#fff" stop-opacity="0.5"/><stop offset="0.16" stop-color="#fff" stop-opacity="1"/><stop offset="0.32" stop-color="#fff" stop-opacity="0.45"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.92"/><stop offset="0.68" stop-color="#fff" stop-opacity="0.34"/><stop offset="0.84" stop-color="#fff" stop-opacity="0.5"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    <filter id="heat-site" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="22"/>
-      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
-      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.137 0.184 0.310 0.471 0.851 0.898 0.647 0.639 0.788 0.498 0.278"/><feFuncG type="table" tableValues="0.122 0.149 0.227 0.373 0.451 0.439 0.478 0.525 0.694 0.925 0.859 0.761"/><feFuncB type="table" tableValues="0.122 0.114 0.125 0.157 0.192 0.361 0.573 0.941 1.000 1.000 0.890 0.776"/></feComponentTransfer>
-    </filter>
     <filter id="grain-site" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
       <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="26"/>
       <feColorMatrix values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  1 0 0 0 0"/>
       <feComponentTransfer><feFuncR type="discrete" tableValues="0 1"/><feFuncG type="discrete" tableValues="0 1"/><feFuncB type="discrete" tableValues="0 1"/><feFuncA type="table" tableValues="0.26 0 0.26"/></feComponentTransfer>
     </filter>
   </defs>
+  <filter id="heat-site" filterUnits="userSpaceOnUse" x="-1419" y="-428" width="3903" height="1376" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="22"/>
+      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
+      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.137 0.184 0.310 0.471 0.851 0.898 0.647 0.639 0.788 0.498 0.278"/><feFuncG type="table" tableValues="0.122 0.149 0.227 0.373 0.451 0.439 0.478 0.525 0.694 0.925 0.859 0.761"/><feFuncB type="table" tableValues="0.122 0.114 0.125 0.157 0.192 0.361 0.573 0.941 1.000 1.000 0.890 0.776"/></feComponentTransfer>
+    </filter>
   <g filter="url(#heat-site)"><g transform="rotate(-7 600 310)"><ellipse class="blob" style="--dx:70px;--dy:44px;--grow:1.14;--time:17s" cx="600" cy="310" rx="1500" ry="400" fill="url(#ripple-site)" opacity="0.8"/></g><g transform="rotate(16 -260 120)"><ellipse class="blob" style="--dx:-56px;--dy:62px;--grow:1.2;--time:23s" cx="-260" cy="120" rx="860" ry="360" fill="url(#soft-site)" opacity="0.55"/></g><g transform="rotate(-18 1460 470)"><ellipse class="blob" style="--dx:48px;--dy:-52px;--grow:1.1;--time:19s" cx="1460" cy="470" rx="860" ry="300" fill="url(#soft-site)" opacity="0.5"/></g><g transform="rotate(4 640 20)"><ellipse class="blob" style="--dx:-64px;--dy:-34px;--grow:1.16;--time:29s" cx="640" cy="20" rx="760" ry="210" fill="url(#soft-site)" opacity="0.5"/></g><text transform="translate(600 292) skewX(-12) scale(1.2 1)" text-anchor="middle" fill="#ffffff" stroke="#ffffff" stroke-width="4.9" stroke-linejoin="round" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-weight="900" font-size="164" letter-spacing="-4.9">SLOPIFY</text><text transform="translate(600 462) skewX(-12) scale(1.2 1)" text-anchor="middle" fill="#ffffff" stroke="#ffffff" stroke-width="4.9" stroke-linejoin="round" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-weight="900" font-size="164" letter-spacing="-4.9">WRAPPED</text></g>
   <text transform="translate(600 292) skewX(-12) scale(1.2 1)" text-anchor="middle" fill="#1f1f1f" stroke="#1f1f1f" stroke-width="4.9" stroke-linejoin="round" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-weight="900" font-size="164" letter-spacing="-4.9">SLOPIFY</text><text transform="translate(600 462) skewX(-12) scale(1.2 1)" text-anchor="middle" fill="#1f1f1f" stroke="#1f1f1f" stroke-width="4.9" stroke-linejoin="round" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-weight="900" font-size="164" letter-spacing="-4.9">WRAPPED</text>
 </svg></h1>
@@ -98,11 +99,6 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
   <defs>
     <radialGradient id="soft-intro"><stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset="0.4" stop-color="#fff" stop-opacity="0.7"/><stop offset="0.72" stop-color="#fff" stop-opacity="0.3"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
     <radialGradient id="ripple-intro"><stop offset="0" stop-color="#fff" stop-opacity="0.5"/><stop offset="0.16" stop-color="#fff" stop-opacity="1"/><stop offset="0.32" stop-color="#fff" stop-opacity="0.45"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.92"/><stop offset="0.68" stop-color="#fff" stop-opacity="0.34"/><stop offset="0.84" stop-color="#fff" stop-opacity="0.5"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    <filter id="heat-intro" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="22"/>
-      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
-      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.137 0.184 0.310 0.471 0.851 0.898 0.647 0.639 0.788 0.498 0.278"/><feFuncG type="table" tableValues="0.122 0.149 0.227 0.373 0.451 0.439 0.478 0.525 0.694 0.925 0.859 0.761"/><feFuncB type="table" tableValues="0.122 0.114 0.125 0.157 0.192 0.361 0.573 0.941 1.000 1.000 0.890 0.776"/></feComponentTransfer>
-    </filter>
     <filter id="grain-intro" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
       <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="26"/>
       <feColorMatrix values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  1 0 0 0 0"/>
@@ -110,6 +106,11 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
     </filter>
   </defs>
   <rect width="1080" height="1920" fill="#1f1f1f"/>
+  <filter id="heat-intro" filterUnits="userSpaceOnUse" x="-88" y="-88" width="1256" height="1141" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="22"/>
+      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
+      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.137 0.184 0.310 0.471 0.851 0.898 0.647 0.639 0.788 0.498 0.278"/><feFuncG type="table" tableValues="0.122 0.149 0.227 0.373 0.451 0.439 0.478 0.525 0.694 0.925 0.859 0.761"/><feFuncB type="table" tableValues="0.122 0.114 0.125 0.157 0.192 0.361 0.573 0.941 1.000 1.000 0.890 0.776"/></feComponentTransfer>
+    </filter>
   <g filter="url(#heat-intro)"><g transform="rotate(-10 540 300)"><ellipse class="blob" style="--dx:70px;--dy:44px;--grow:1.14;--time:17s" cx="540" cy="300" rx="920" ry="540" fill="url(#ripple-intro)" opacity="0.78"/></g><g transform="rotate(18 170 110)"><ellipse class="blob" style="--dx:-56px;--dy:62px;--grow:1.2;--time:23s" cx="170" cy="110" rx="540" ry="330" fill="url(#soft-intro)" opacity="0.5"/></g><g transform="rotate(-24 930 560)"><ellipse class="blob" style="--dx:48px;--dy:-52px;--grow:1.1;--time:19s" cx="930" cy="560" rx="520" ry="290" fill="url(#soft-intro)" opacity="0.45"/></g><text transform="translate(540 550) skewX(-12) scale(1.2 1)" text-anchor="middle" fill="#ffffff" stroke="#ffffff" stroke-width="8.7" stroke-linejoin="round" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-weight="900" font-size="290" letter-spacing="-8.7">2026</text></g>
   <rect width="1080" height="1920" filter="url(#grain-intro)"/>
   <g transform="translate(84 1782)"><circle cx="38" cy="38" r="38" fill="#cdec74"/><path d="M36 17h4v10h-4z" fill="#1f1f1f"/><circle cx="38" cy="17" r="4" fill="#1f1f1f"/><rect x="18" y="26" width="40" height="34" rx="11" fill="#1f1f1f"/><circle cx="30" cy="40" r="5" fill="#cdec74"/><rect x="40" y="38" width="11" height="4" rx="2" fill="#cdec74"/><path d="M29 49q9 8 18 0" fill="none" stroke="#cdec74" stroke-width="3.6" stroke-linecap="round"/></g>
@@ -121,11 +122,6 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
   <defs>
     <radialGradient id="soft-tokens"><stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset="0.4" stop-color="#fff" stop-opacity="0.7"/><stop offset="0.72" stop-color="#fff" stop-opacity="0.3"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
     <radialGradient id="ripple-tokens"><stop offset="0" stop-color="#fff" stop-opacity="0.5"/><stop offset="0.16" stop-color="#fff" stop-opacity="1"/><stop offset="0.32" stop-color="#fff" stop-opacity="0.45"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.92"/><stop offset="0.68" stop-color="#fff" stop-opacity="0.34"/><stop offset="0.84" stop-color="#fff" stop-opacity="0.5"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    <filter id="heat-tokens" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="22"/>
-      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
-      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.149 0.239 0.431 0.659 0.784 0.141 0.227 0.310 0.455 0.725 0.737"/><feFuncG type="table" tableValues="0.122 0.118 0.157 0.231 0.298 0.376 0.769 0.663 0.541 0.686 0.957 0.776"/><feFuncB type="table" tableValues="0.122 0.118 0.153 0.227 0.290 0.310 0.537 0.788 0.957 0.984 1.000 1.000"/></feComponentTransfer>
-    </filter>
     <filter id="grain-tokens" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
       <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="26"/>
       <feColorMatrix values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  1 0 0 0 0"/>
@@ -133,6 +129,11 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
     </filter>
   </defs>
   <rect width="1080" height="1920" fill="#1f1f1f"/>
+  <filter id="heat-tokens" filterUnits="userSpaceOnUse" x="-88" y="-88" width="1008" height="724" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="22"/>
+      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
+      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.149 0.239 0.431 0.659 0.784 0.141 0.227 0.310 0.455 0.725 0.737"/><feFuncG type="table" tableValues="0.122 0.118 0.157 0.231 0.298 0.376 0.769 0.663 0.541 0.686 0.957 0.776"/><feFuncB type="table" tableValues="0.122 0.118 0.153 0.227 0.290 0.310 0.537 0.788 0.957 0.984 1.000 1.000"/></feComponentTransfer>
+    </filter>
   <g filter="url(#heat-tokens)"><g transform="rotate(22 40 30)"><ellipse class="blob" style="--dx:70px;--dy:44px;--grow:1.14;--time:17s" cx="40" cy="30" rx="600" ry="350" fill="url(#soft-tokens)" opacity="1"/></g><g transform="rotate(-14 470 -30)"><ellipse class="blob" style="--dx:-56px;--dy:62px;--grow:1.2;--time:23s" cx="470" cy="-30" rx="340" ry="220" fill="url(#soft-tokens)" opacity="0.85"/></g><g transform="rotate(38 130 330)"><ellipse class="blob" style="--dx:48px;--dy:-52px;--grow:1.1;--time:19s" cx="130" cy="330" rx="250" ry="130" fill="url(#soft-tokens)" opacity="0.7"/></g></g>
   <rect width="1080" height="1920" filter="url(#grain-tokens)"/>
   <g transform="translate(84 1782)"><circle cx="38" cy="38" r="38" fill="#aef2f5"/><path d="M36 17h4v10h-4z" fill="#1f1f1f"/><circle cx="38" cy="17" r="4" fill="#1f1f1f"/><rect x="18" y="26" width="40" height="34" rx="11" fill="#1f1f1f"/><circle cx="30" cy="40" r="5" fill="#aef2f5"/><rect x="40" y="38" width="11" height="4" rx="2" fill="#aef2f5"/><path d="M29 49q9 8 18 0" fill="none" stroke="#aef2f5" stroke-width="3.6" stroke-linecap="round"/></g>
@@ -144,11 +145,6 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
   <defs>
     <radialGradient id="soft-agents"><stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset="0.4" stop-color="#fff" stop-opacity="0.7"/><stop offset="0.72" stop-color="#fff" stop-opacity="0.3"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
     <radialGradient id="ripple-agents"><stop offset="0" stop-color="#fff" stop-opacity="0.5"/><stop offset="0.16" stop-color="#fff" stop-opacity="1"/><stop offset="0.32" stop-color="#fff" stop-opacity="0.45"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.92"/><stop offset="0.68" stop-color="#fff" stop-opacity="0.34"/><stop offset="0.84" stop-color="#fff" stop-opacity="0.5"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    <filter id="heat-agents" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="22"/>
-      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
-      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.149 0.239 0.431 0.659 0.784 0.141 0.227 0.310 0.455 0.725 0.737"/><feFuncG type="table" tableValues="0.122 0.118 0.157 0.231 0.298 0.376 0.769 0.663 0.541 0.686 0.957 0.776"/><feFuncB type="table" tableValues="0.122 0.118 0.153 0.227 0.290 0.310 0.537 0.788 0.957 0.984 1.000 1.000"/></feComponentTransfer>
-    </filter>
     <filter id="grain-agents" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
       <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="26"/>
       <feColorMatrix values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  1 0 0 0 0"/>
@@ -156,6 +152,11 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
     </filter>
   </defs>
   <rect width="1080" height="1920" fill="#1f1f1f"/>
+  <filter id="heat-agents" filterUnits="userSpaceOnUse" x="-88" y="-88" width="1256" height="788" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="22"/>
+      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
+      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.149 0.239 0.431 0.659 0.784 0.141 0.227 0.310 0.455 0.725 0.737"/><feFuncG type="table" tableValues="0.122 0.118 0.157 0.231 0.298 0.376 0.769 0.663 0.541 0.686 0.957 0.776"/><feFuncB type="table" tableValues="0.122 0.118 0.153 0.227 0.290 0.310 0.537 0.788 0.957 0.984 1.000 1.000"/></feComponentTransfer>
+    </filter>
   <g filter="url(#heat-agents)"><g transform="rotate(-17 560 40)"><ellipse class="blob" style="--dx:70px;--dy:44px;--grow:1.14;--time:17s" cx="560" cy="40" rx="980" ry="190" fill="url(#soft-agents)" opacity="1"/></g><g transform="rotate(-17 860 300)"><ellipse class="blob" style="--dx:-56px;--dy:62px;--grow:1.2;--time:23s" cx="860" cy="300" rx="620" ry="80" fill="url(#soft-agents)" opacity="0.8"/></g><g transform="rotate(-17 150 -20)"><ellipse class="blob" style="--dx:48px;--dy:-52px;--grow:1.1;--time:19s" cx="150" cy="-20" rx="520" ry="140" fill="url(#soft-agents)" opacity="0.85"/></g></g>
   <rect width="1080" height="1920" filter="url(#grain-agents)"/>
   <g transform="translate(84 1782)"><circle cx="38" cy="38" r="38" fill="#f8918a"/><path d="M36 17h4v10h-4z" fill="#1f1f1f"/><circle cx="38" cy="17" r="4" fill="#1f1f1f"/><rect x="18" y="26" width="40" height="34" rx="11" fill="#1f1f1f"/><circle cx="30" cy="40" r="5" fill="#f8918a"/><rect x="40" y="38" width="11" height="4" rx="2" fill="#f8918a"/><path d="M29 49q9 8 18 0" fill="none" stroke="#f8918a" stroke-width="3.6" stroke-linecap="round"/></g>
@@ -167,11 +168,6 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
   <defs>
     <radialGradient id="soft-cost"><stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset="0.4" stop-color="#fff" stop-opacity="0.7"/><stop offset="0.72" stop-color="#fff" stop-opacity="0.3"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
     <radialGradient id="ripple-cost"><stop offset="0" stop-color="#fff" stop-opacity="0.5"/><stop offset="0.16" stop-color="#fff" stop-opacity="1"/><stop offset="0.32" stop-color="#fff" stop-opacity="0.45"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.92"/><stop offset="0.68" stop-color="#fff" stop-opacity="0.34"/><stop offset="0.84" stop-color="#fff" stop-opacity="0.5"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    <filter id="heat-cost" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="22"/>
-      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
-      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.129 0.173 0.251 0.341 0.498 0.541 0.373 0.498 0.706 0.843 0.965"/><feFuncG type="table" tableValues="0.122 0.122 0.157 0.204 0.271 0.612 0.722 0.518 0.651 0.863 0.965 0.788"/><feFuncB type="table" tableValues="0.122 0.176 0.314 0.557 0.769 0.949 0.965 0.149 0.314 0.812 0.957 0.435"/></feComponentTransfer>
-    </filter>
     <filter id="grain-cost" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
       <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="26"/>
       <feColorMatrix values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  1 0 0 0 0"/>
@@ -179,6 +175,11 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
     </filter>
   </defs>
   <rect width="1080" height="1920" fill="#1f1f1f"/>
+  <filter id="heat-cost" filterUnits="userSpaceOnUse" x="-88" y="-88" width="1256" height="788" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="22"/>
+      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
+      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.129 0.173 0.251 0.341 0.498 0.541 0.373 0.498 0.706 0.843 0.965"/><feFuncG type="table" tableValues="0.122 0.122 0.157 0.204 0.271 0.612 0.722 0.518 0.651 0.863 0.965 0.788"/><feFuncB type="table" tableValues="0.122 0.176 0.314 0.557 0.769 0.949 0.965 0.149 0.314 0.812 0.957 0.435"/></feComponentTransfer>
+    </filter>
   <g filter="url(#heat-cost)"><g transform="rotate(-17 560 40)"><ellipse class="blob" style="--dx:70px;--dy:44px;--grow:1.14;--time:17s" cx="560" cy="40" rx="980" ry="190" fill="url(#soft-cost)" opacity="1"/></g><g transform="rotate(-17 860 300)"><ellipse class="blob" style="--dx:-56px;--dy:62px;--grow:1.2;--time:23s" cx="860" cy="300" rx="620" ry="80" fill="url(#soft-cost)" opacity="0.8"/></g><g transform="rotate(-17 150 -20)"><ellipse class="blob" style="--dx:48px;--dy:-52px;--grow:1.1;--time:19s" cx="150" cy="-20" rx="520" ry="140" fill="url(#soft-cost)" opacity="0.85"/></g></g>
   <rect width="1080" height="1920" filter="url(#grain-cost)"/>
   <g transform="translate(84 1782)"><circle cx="38" cy="38" r="38" fill="#fcc569"/><path d="M36 17h4v10h-4z" fill="#1f1f1f"/><circle cx="38" cy="17" r="4" fill="#1f1f1f"/><rect x="18" y="26" width="40" height="34" rx="11" fill="#1f1f1f"/><circle cx="30" cy="40" r="5" fill="#fcc569"/><rect x="40" y="38" width="11" height="4" rx="2" fill="#fcc569"/><path d="M29 49q9 8 18 0" fill="none" stroke="#fcc569" stroke-width="3.6" stroke-linecap="round"/></g>
@@ -190,11 +191,6 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
   <defs>
     <radialGradient id="soft-weekend"><stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset="0.4" stop-color="#fff" stop-opacity="0.7"/><stop offset="0.72" stop-color="#fff" stop-opacity="0.3"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
     <radialGradient id="ripple-weekend"><stop offset="0" stop-color="#fff" stop-opacity="0.5"/><stop offset="0.16" stop-color="#fff" stop-opacity="1"/><stop offset="0.32" stop-color="#fff" stop-opacity="0.45"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.92"/><stop offset="0.68" stop-color="#fff" stop-opacity="0.34"/><stop offset="0.84" stop-color="#fff" stop-opacity="0.5"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    <filter id="heat-weekend" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="22"/>
-      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
-      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.137 0.184 0.310 0.471 0.851 0.898 0.647 0.639 0.788 0.498 0.278"/><feFuncG type="table" tableValues="0.122 0.149 0.227 0.373 0.451 0.439 0.478 0.525 0.694 0.925 0.859 0.761"/><feFuncB type="table" tableValues="0.122 0.114 0.125 0.157 0.192 0.361 0.573 0.941 1.000 1.000 0.890 0.776"/></feComponentTransfer>
-    </filter>
     <filter id="grain-weekend" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
       <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="26"/>
       <feColorMatrix values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  1 0 0 0 0"/>
@@ -202,6 +198,11 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
     </filter>
   </defs>
   <rect width="1080" height="1920" fill="#1f1f1f"/>
+  <filter id="heat-weekend" filterUnits="userSpaceOnUse" x="113" y="-88" width="1055" height="799" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="22"/>
+      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
+      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.137 0.184 0.310 0.471 0.851 0.898 0.647 0.639 0.788 0.498 0.278"/><feFuncG type="table" tableValues="0.122 0.149 0.227 0.373 0.451 0.439 0.478 0.525 0.694 0.925 0.859 0.761"/><feFuncB type="table" tableValues="0.122 0.114 0.125 0.157 0.192 0.361 0.573 0.941 1.000 1.000 0.890 0.776"/></feComponentTransfer>
+    </filter>
   <g filter="url(#heat-weekend)"><g transform="rotate(-20 800 150)"><ellipse class="blob" style="--dx:70px;--dy:44px;--grow:1.14;--time:17s" cx="800" cy="150" rx="620" ry="360" fill="url(#ripple-weekend)" opacity="1"/></g><g transform="rotate(-20 770 170)"><ellipse class="blob" style="--dx:-56px;--dy:62px;--grow:1.2;--time:23s" cx="770" cy="170" rx="190" ry="100" fill="url(#soft-weekend)" opacity="0.7"/></g></g>
   <rect width="1080" height="1920" filter="url(#grain-weekend)"/>
   <g transform="translate(84 1782)"><circle cx="38" cy="38" r="38" fill="#4dc4c9"/><path d="M36 17h4v10h-4z" fill="#1f1f1f"/><circle cx="38" cy="17" r="4" fill="#1f1f1f"/><rect x="18" y="26" width="40" height="34" rx="11" fill="#1f1f1f"/><circle cx="30" cy="40" r="5" fill="#4dc4c9"/><rect x="40" y="38" width="11" height="4" rx="2" fill="#4dc4c9"/><path d="M29 49q9 8 18 0" fill="none" stroke="#4dc4c9" stroke-width="3.6" stroke-linecap="round"/></g>
@@ -213,11 +214,6 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
   <defs>
     <radialGradient id="soft-summary"><stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset="0.4" stop-color="#fff" stop-opacity="0.7"/><stop offset="0.72" stop-color="#fff" stop-opacity="0.3"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
     <radialGradient id="ripple-summary"><stop offset="0" stop-color="#fff" stop-opacity="0.5"/><stop offset="0.16" stop-color="#fff" stop-opacity="1"/><stop offset="0.32" stop-color="#fff" stop-opacity="0.45"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.92"/><stop offset="0.68" stop-color="#fff" stop-opacity="0.34"/><stop offset="0.84" stop-color="#fff" stop-opacity="0.5"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    <filter id="heat-summary" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="22"/>
-      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
-      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.129 0.173 0.251 0.341 0.498 0.541 0.373 0.498 0.706 0.843 0.965"/><feFuncG type="table" tableValues="0.122 0.122 0.157 0.204 0.271 0.612 0.722 0.518 0.651 0.863 0.965 0.788"/><feFuncB type="table" tableValues="0.122 0.176 0.314 0.557 0.769 0.949 0.965 0.149 0.314 0.812 0.957 0.435"/></feComponentTransfer>
-    </filter>
     <filter id="grain-summary" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
       <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="26"/>
       <feColorMatrix values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  1 0 0 0 0"/>
@@ -225,6 +221,11 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
     </filter>
   </defs>
   <rect width="1080" height="1920" fill="#1f1f1f"/>
+  <filter id="heat-summary" filterUnits="userSpaceOnUse" x="-88" y="-88" width="1256" height="1141" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="22"/>
+      <feColorMatrix values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>
+      <feComponentTransfer><feFuncR type="table" tableValues="0.122 0.129 0.173 0.251 0.341 0.498 0.541 0.373 0.498 0.706 0.843 0.965"/><feFuncG type="table" tableValues="0.122 0.122 0.157 0.204 0.271 0.612 0.722 0.518 0.651 0.863 0.965 0.788"/><feFuncB type="table" tableValues="0.122 0.176 0.314 0.557 0.769 0.949 0.965 0.149 0.314 0.812 0.957 0.435"/></feComponentTransfer>
+    </filter>
   <g filter="url(#heat-summary)"><g transform="rotate(-10 540 300)"><ellipse class="blob" style="--dx:70px;--dy:44px;--grow:1.14;--time:17s" cx="540" cy="300" rx="920" ry="540" fill="url(#ripple-summary)" opacity="0.78"/></g><g transform="rotate(18 170 110)"><ellipse class="blob" style="--dx:-56px;--dy:62px;--grow:1.2;--time:23s" cx="170" cy="110" rx="540" ry="330" fill="url(#soft-summary)" opacity="0.5"/></g><g transform="rotate(-24 930 560)"><ellipse class="blob" style="--dx:48px;--dy:-52px;--grow:1.1;--time:19s" cx="930" cy="560" rx="520" ry="290" fill="url(#soft-summary)" opacity="0.45"/></g><text transform="translate(540 490) skewX(-12) scale(1.2 1)" text-anchor="middle" fill="#ffffff" stroke="#ffffff" stroke-width="8.7" stroke-linejoin="round" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-weight="900" font-size="290" letter-spacing="-8.7">2026</text></g>
   <rect width="1080" height="1920" filter="url(#grain-summary)"/>
   <g transform="translate(84 1782)"><circle cx="38" cy="38" r="38" fill="#a1a0f6"/><path d="M36 17h4v10h-4z" fill="#1f1f1f"/><circle cx="38" cy="17" r="4" fill="#1f1f1f"/><rect x="18" y="26" width="40" height="34" rx="11" fill="#1f1f1f"/><circle cx="30" cy="40" r="5" fill="#a1a0f6"/><rect x="40" y="38" width="11" height="4" rx="2" fill="#a1a0f6"/><path d="M29 49q9 8 18 0" fill="none" stroke="#a1a0f6" stroke-width="3.6" stroke-linecap="round"/></g>
@@ -241,6 +242,27 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
 <small>Demo cards show synthetic data. An independent project, not affiliated with Spotify.</small>
 </footer>
 <script>(function client() {
+  // The heat is redrawn on every frame its blobs move, so it is worked out only where this window
+  // can show it, with four deviations of slack for the blur. Without the script it covers all
+  // the blobs can reach, which on most windows is several times the screen.
+  const field = document.querySelector('.hero svg');
+  const heat = document.getElementById('heat-site');
+  const slack = 4 * heat.querySelector('feGaussianBlur').getAttribute('stdDeviation');
+  const [left, top, width, height] = ['x', 'y', 'width', 'height'].map(name => Number(heat.getAttribute(name)));
+  new ResizeObserver(() => {
+    const { a: scale, e: x, f: y } = field.getScreenCTM();
+    const from = Math.max(left, Math.floor(-x / scale - slack));
+    const to = Math.min(left + width, Math.ceil((document.documentElement.clientWidth - x) / scale + slack));
+    const high = Math.max(top, Math.floor((-scrollY - y) / scale - slack));
+    heat.setAttribute('x', from);
+    heat.setAttribute('width', Math.max(0, to - from));
+    heat.setAttribute('y', high);
+    heat.setAttribute('height', Math.max(0, top + height - high));
+  }).observe(field);
+  // Moving blobs cost a layout and paint every frame even when scrolled out of sight, so they rest there.
+  new IntersectionObserver(([entry]) => field.parentNode.classList.toggle('away', !entry.isIntersecting))
+    .observe(heat.nextElementSibling);
+
   const button = document.getElementById('copy');
   const command = document.getElementById('command');
   button.addEventListener('click', async () => {
