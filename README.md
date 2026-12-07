@@ -54,7 +54,7 @@ Run `slopify-wrapped --help` for every option.
 | OpenClaw | `~/.openclaw` |
 | DeepSeek Harness | `~/.dsh` |
 
-Agents you don't use are skipped. If your logs live somewhere else, point at them with the matching flag, such as `--claude-dir` or `--codex-dir`. Cursor is not supported, because it keeps no token counts on disk.
+Agents you don't use are skipped. If your logs live somewhere else, point at them with the matching flag, such as `--claude-dir` or `--codex-dir`.
 
 ## More than one machine
 
@@ -89,6 +89,21 @@ To make that permanent, put it in `~/.slopifyrc`:
   "tools": false
 }
 ```
+
+## Known limitations
+
+Slopify can only count what your agents left on this machine, so its totals are a floor. Your real usage is *at least* this much.
+
+- **Usage that is not on the machine is missing.** Cloud sessions and anything that was deleted can not be counted.
+  - For example, **Claude Code deletes transcripts after 30 days by default.** Claude's transcripts are its best source of usage data. To counter this, Slopify falls back on the totals in Claude Code's own stats cache (`~/.claude/stats-cache.json`). That cache overcounts your token usage (see below), so Slopify divides its figures by the ratio it measures in your surviving transcripts, model by model (or by 2 when none survive). Those days have a model and a total only: the split between input, output and cache tokens follows your surviving usage, each day counts as one session, and they have no time of day. Therefore, usage which comes from this stats cache cannot be used to track MCP/tool calls, permission mode data, or polite/rude word counts.
+- **Usage will likely not match the numbers shown on the Stats tab of Claude Code's `/usage`.** There are multiple things that could contribute to this, but the most significant is [a known bug](https://github.com/anthropics/claude-code/issues/91775) which causes the count to show 2-3 times higher than it really is.
+- **Some Claude Code requests never reach the transcript**, such as permission checks, titles and compaction. Slopify recovers them from the running totals Claude Code saves in a session, and spreads them evenly over that session's days. Sessions with no saved total can't be recovered this way.
+- **Costs are estimates** at public API prices.
+- **Cursor (RIP) is not supported** as it doesn't keep any token counts on disk.
+
+## Acknowledgements
+
+I would like to thank [ccusage](https://github.com/ryoppippi/ccusage), which provided a really useful starting point for adding usage parsing support, particularly for the tools I haven't used myself.
 
 ## License
 

@@ -1,6 +1,7 @@
 import { readdir, realpath } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
-import { applyClaudeCosts, createClaudeParser, observeClaudeCost } from './adapters/claude.js';
+import { basename, dirname, join, sep } from 'node:path';
+import { applyClaudeTallies, createClaudeParser, observeClaudeCost } from './adapters/claude.js';
+import { claudeStatsRows, observeClaudeLine, readClaudeStats } from './adapters/claude-stats.js';
 import { createCodexParser, createCodexLineage } from './adapters/codex.js';
 import { createCopilotParser, canonicalizeCopilot } from './adapters/copilot.js';
 import { createToolParser } from './adapters/tools.js';
@@ -55,6 +56,8 @@ async function scanFile(agent, path, session, state) {
       if (typeof record?.timestamp === 'string') lastTime = record.timestamp;
       try { observeClaudeCost(state.claudeCosts, record, lastTime, ids); }
       catch { diagnostics.invalidRecords++; }
+      // The usage parser below already reports a line it cannot read.
+      try { observeClaudeLine(state.claudeLines, record, path.includes(`${sep}subagents${sep}`)); } catch {}
     }
     let usage = [];
     try { usage = [parse(record)].flat().filter(Boolean); }
@@ -77,7 +80,7 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
     unreadableFiles: 0, counterResets: 0, forkedSessions: 0, unresolvedForks: 0,
     copilotDatabaseErrors: 0, copilotDatabaseSessions: 0, invalidToolRecords: 0, invalidActivityRecords: 0,
     unsupportedCompressedFiles: 0, unsupportedLogFiles: 0, oversizedLines: 0 };
-  const state = { machineId, diagnostics, events: [], toolEvents: [], activityEvents: [], copilotEvents: [], claudeCosts: new Map(), codexLineage: createCodexLineage() };
+  const state = { machineId, diagnostics, events: [], toolEvents: [], activityEvents: [], copilotEvents: [], claudeCosts: new Map(), claudeLines: new Map(), codexLineage: createCodexLineage() };
   const seen = new Set();
   for (const [agent, roots] of [['claude-code', claudeDirs], ['codex', codexDirs], ['copilot-cli', copilotDirs]]) {
     for (const root of roots) {
@@ -120,7 +123,19 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
   }
   // An empty response (for example a client-side placeholder) is not usage.
   const usage = mergeEvents(events, extra.events ?? []).filter(event => total(event.tokens) > 0);
-  applyClaudeCosts(usage, state.claudeCosts);
-  return { events: usage, toolEvents: mergeToolEvents(state.toolEvents.filter(original), extra.toolEvents ?? []),
+  applyClaudeTallies(usage, state.claudeCosts, machineId);
+  // Claude Code keeps its stats cache beside the transcripts directory.
+  const caches = [], seenCaches = new Set();
+  for (const root of claudeDirs) {
+    const path = join(dirname(root), 'stats-cache.json');
+    let canonical;
+    try { canonical = await realpath(path); } catch { continue; }
+    if (seenCaches.has(canonical)) continue;
+    seenCaches.add(canonical);
+    const stats = await readClaudeStats(canonical);
+    if (stats) caches.push(stats);
+  }
+  const recorded = mergeEvents(state.events.filter(event => event.agent === 'claude-code'));
+  return { events: mergeEvents(usage, claudeStatsRows(caches, state.claudeLines, recorded, machineId)), toolEvents: mergeToolEvents(state.toolEvents.filter(original), extra.toolEvents ?? []),
     activityEvents: mergeActivityEvents(state.activityEvents.filter(original), extra.activityEvents ?? []), diagnostics };
 }

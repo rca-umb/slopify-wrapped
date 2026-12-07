@@ -10,7 +10,7 @@ const EVENT_KEYS = ['id', 'sessionId', 'agent', 'model', 'timestamp', 'tokens', 
 const TOOL_KEYS = ['id', 'sessionId', 'agent', 'name', 'mcpServer', 'timestamp', 'machineId'];
 const AGENTS = ['claude-code', 'codex', 'copilot-cli', 'gemini-cli', 'vscode-copilot', 'opencode', 'antigravity', 'grok',
   'pi', 'oh-my-pi', 'hermes', 'amp', 'cline', 'qwen-code', 'kimi-cli', 'openclaw', 'deepseek-harness'];
-const USAGE_DETAILS = ['serviceTier', 'cacheWrite1h', 'cacheWrite12h', 'apiUsd', 'recordedUsd'];
+const USAGE_DETAILS = ['serviceTier', 'cacheWrite1h', 'cacheWrite12h', 'apiUsd', 'recordedUsd', 'aggregate'];
 const ACTIVITY_KEYS = ['id', 'sessionId', 'agent', 'kind', 'mode', 'timestamp', 'machineId'];
 const SERVICE_TIERS = ['standard', 'priority', 'flex', 'batch', 'fast', 'ultrafast', 'unknown'];
 const emptyCollection = () => ({ events: [], toolEvents: [], activityEvents: [] });
@@ -21,6 +21,7 @@ function usageDetails(event, tokens) {
   if (count(event.cacheWrite1h) + count(event.cacheWrite12h) > tokens.cacheWrite) throw new Error('Invalid cache duration breakdown.');
   if (event.apiUsd !== undefined && event.apiUsd !== null && (!Number.isFinite(event.apiUsd) || event.apiUsd < 0 || event.apiUsd > Number.MAX_SAFE_INTEGER)) throw new Error('Invalid price estimate.');
   if (event.recordedUsd !== undefined && (!Number.isFinite(event.recordedUsd) || event.recordedUsd < 0 || event.recordedUsd > Number.MAX_SAFE_INTEGER)) throw new Error('Invalid recorded cost.');
+  if (event.aggregate !== undefined && event.aggregate !== true) throw new Error('Invalid aggregate flag.');
   for (const key of USAGE_DETAILS) if (event[key] !== undefined) details[key] = event[key];
   return details;
 }

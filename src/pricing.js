@@ -73,7 +73,8 @@ export function listPriceUsd(event) {
   if (oneHour + twelveHours > cacheWrite || (oneHour && model.provider !== 'anthropic')
       || (twelveHours && !model.meteredWrites)) return null;
 
-  const inputLength = input + cacheRead + cacheWrite;
+  // A row that sums many requests has no single prompt length to price by.
+  const inputLength = event.aggregate ? 0 : input + cacheRead + cacheWrite;
   // A banded model bills a whole request at the rates of the band its prompt length falls in.
   const [inputRate, readRate, outputRate] = model.bands?.findLast(band => inputLength > band.above)?.rates ?? model.rates;
   let writes = cacheWrite * inputRate;

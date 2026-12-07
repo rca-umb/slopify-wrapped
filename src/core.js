@@ -184,7 +184,8 @@ export function summarize(events, { year, timezone = 'UTC', toolEvents = [] } = 
     models.set(model, count((models.get(model) ?? 0) + size));
     days.set(date.date, count((days.get(date.date) ?? 0) + size));
     weekdays.set(date.weekday, count((weekdays.get(date.weekday) ?? 0) + size));
-    if (size && date.hour === 3) lateDates.add(date.date);
+    // A row that sums many requests has no time of day of its own.
+    if (size && date.hour === 3 && !event.aggregate) lateDates.add(date.date);
     if (date.weekend) {
       weekendTokens = count(weekendTokens + size);
       weekendModels.set(model, count((weekendModels.get(model) ?? 0) + size));
