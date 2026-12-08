@@ -65,7 +65,7 @@ test('Pi reads the four token counts, the model, the time and the recorded cost 
       { id: 'a1', parent: 'm1', model: 'anthropic/claude-sonnet-4.5' }),
     // A time zone offset is converted; a zero cost means Pi had no price for the model.
     reply('2026-01-02T13:30:00+02:00', { input: 7, output: 1, cost: { total: 0 } }, { id: 'a2', parent: 'a1', model: 'some-local-model' }),
-    // A total above the four counts is not usage of any kind.
+    // Pi's total is the four counts added up, so what a total adds beyond them is output the provider left out.
     reply(day(12), { input: 5, output: 0, totalTokens: 900 }, { id: 'a3', parent: 'a2', model: null }),
     // Counts that are not whole numbers read as zero, and so does everything this adapter does not know.
     reply(day(13), { input: -4, output: 9, cacheRead: 1.5, cacheWrite: '8', reasoning: 77, cost: { total: -1.25 } }, { id: 'a4', parent: 'a3' }),
@@ -76,7 +76,7 @@ test('Pi reads the four token counts, the model, the time and the recorded cost 
   assert.deepEqual(events.map(event => [event.model, event.timestamp, event.tokens, event.recordedUsd]), [
     ['claude-sonnet-4.5', day(10), { input: 100, cacheRead: 400, cacheWrite: 30, output: 50 }, 0.0125],
     ['some-local-model', '2026-01-02T11:30:00.000Z', { input: 7, cacheRead: 0, cacheWrite: 0, output: 1 }, undefined],
-    ['unknown', day(12), { input: 5, cacheRead: 0, cacheWrite: 0, output: 0 }, undefined],
+    ['unknown', day(12), { input: 5, cacheRead: 0, cacheWrite: 0, output: 895 }, undefined],
     ['gpt-5', day(13), { input: 0, cacheRead: 0, cacheWrite: 0, output: 9 }, undefined],
     ['gpt-5', day(14), { input: 2, cacheRead: 0, cacheWrite: 0, output: 2 }, undefined],
     ['gpt-5', day(15), { input: 3, cacheRead: 0, cacheWrite: 0, output: 3 }, undefined],
@@ -95,7 +95,7 @@ test('Pi reads the four token counts, the model, the time and the recorded cost 
     unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 });
 });
 
-test('Pi skips what is not a priced model call and counts what it cannot use', async t => {
+test('Pi counts every call it can size, dating one without a usable time by its neighbours, and skips what is not a call', async t => {
   const root = await tree(t);
   await write(root, `${project}/2026-01-02T10-00-00-000Z_session-one.jsonl`, [
     header('session-one', day(9)),
@@ -103,18 +103,19 @@ test('Pi skips what is not a priced model call and counts what it cannot use', a
     reply(day(10), counts(100)),
     // The same line twice is one call.
     reply(day(10), counts(100)),
-    // Unusable: no time, a time without a zone, counts too large to add, usage that is not an object.
+    // No time, a time without a zone, a time that is not one: the nearest earlier time in the file stands in.
     reply(null, counts(1)),
     reply('2026-01-02T10:00:00', counts(2)),
     reply(privateText, counts(3)),
+    // Unusable: counts too large to add, usage that is not an object.
     reply(day(11), { input: 18446744073709551615, output: 1 }),
     reply(day(11), privateText),
-    // Not usage at all: nothing counted, only a total, no usage, another role, another kind of entry.
-    reply(null, { input: 0, output: 0 }),
+    // A total alone takes the mix of the session's other calls.
     reply(day(11), { totalTokens: 333 }),
+    // Not usage at all: nothing counted, no usage, a user's message, an entry Pi never gives usage.
+    reply(null, { input: 0, output: 0 }),
     reply(day(11), null),
     { type: 'message', timestamp: day(11), message: { role: 'user', content: privateText, usage: counts(4) } },
-    { type: 'message', timestamp: day(11), message: { role: 'toolResult', toolName: 'bash', content: privateText, usage: counts(5) } },
     { type: 'custom_message', timestamp: day(11), message: { role: 'assistant', usage: counts(6) } },
     { type: 'compaction', timestamp: day(11), summary: privateText },
     5, null, [reply(day(11), counts(7))],
@@ -126,9 +127,12 @@ test('Pi skips what is not a priced model call and counts what it cannot use', a
   await write(root, `${project}/other.jsonl`, [{ event: 'something else', text: privateText }]);
   await write(root, `${project}/empty.jsonl`, []);
   const { events, diagnostics } = await scan(root);
-  assert.deepEqual(mergeEvents(events).map(event => [event.model, event.timestamp, event.tokens.input]),
-    [['gpt-5', day(10), 100], ['gpt-5-mini', day(12), 8]]);
-  assert.equal(diagnostics.invalidRecords, 5);
+  const merged = mergeEvents(events);
+  assert.deepEqual(merged.map(event => [event.model, event.timestamp, event.tokens.input]).sort(), [['gpt-5', day(10), 100],
+    ['gpt-5', day(10), 1], ['gpt-5', day(10), 2], ['gpt-5', day(10), 3], ['gpt-5', day(11), 175], ['gpt-5-mini', day(12), 8]].sort());
+  // 333 split as the session's 214 input, 60 output, 120 cache reads and 18 cache writes.
+  assert.deepEqual(merged.find(event => event.tokens.input === 175).tokens, { input: 175, cacheRead: 96, cacheWrite: 14, output: 48 });
+  assert.equal(diagnostics.invalidRecords, 2);
   assert.equal(diagnostics.malformedLines, 1);
   assert.equal(diagnostics.unsupportedLogFiles, 1);
   assert.equal(diagnostics.files, 3);
@@ -295,18 +299,78 @@ test('Pi drops nothing when a fork\'s family tree is unclear', async t => {
   assert.equal(diagnostics.invalidRecords, 0);
 });
 
-test('Pi skips debug transcripts of subagents and keeps their own sessions', async t => {
+test('Pi counts the model calls it keeps beside the conversation', async t => {
   const root = await tree(t);
+  const paid = (input, cost) => ({ ...counts(input), cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost } });
+  await write(root, `${project}/2026-01-02T09-00-00-000Z_side.jsonl`, [header('side', day(9)),
+    { type: 'model_change', id: 'm1', parentId: null, timestamp: day(9), provider: 'anthropic', modelId: 'claude-sonnet-4-5' },
+    // Pi's cache warm-up and oh-my-pi's side channels name their model.
+    { type: 'usage', id: 'w1', parentId: 'm1', timestamp: day(10), kind: 'cache_warm', provider: 'anthropic', model: 'claude-haiku-4-5', usage: paid(10, 0.01) },
+    { type: 'model_usage', id: 'w2', parentId: 'w1', timestamp: day(11), purpose: 'title', provider: 'openai', model: 'gpt-5-mini', usage: counts(20),
+      completion: { prompt: privateText, reply: privateText } },
+    // A summary names none, and is billed to the model the session was using; a compaction may be several calls.
+    { type: 'compaction', id: 'c1', parentId: 'w2', timestamp: day(12), summary: privateText, firstKeptEntryId: 'm1', tokensBefore: 9, usage: counts(30) },
+    reply(day(13), counts(40), { id: 'a1', parent: 'c1', model: 'gpt-5' }),
+    { type: 'branch_summary', id: 'b1', parentId: 'a1', timestamp: day(14), fromId: 'a1', summary: privateText, usage: counts(50) },
+    // Summaries without usage are no calls.
+    { type: 'branch_summary', id: 'b2', parentId: 'b1', timestamp: day(15), fromId: 'a1', summary: privateText }]);
+  const { events, diagnostics } = await scan(root);
+  assert.deepEqual(events.map(event => [event.tokens.input, event.model, event.timestamp, event.aggregate, event.recordedUsd]), [
+    [10, 'claude-haiku-4-5', day(10), undefined, 0.01], [20, 'gpt-5-mini', day(11), undefined, undefined],
+    [30, 'claude-sonnet-4-5', day(12), true, undefined], [40, 'gpt-5', day(13), undefined, undefined], [50, 'gpt-5', day(14), undefined, undefined]]);
+  assert.equal(new Set(events.map(event => event.id)).size, 5);
+  assert.equal(diagnostics.invalidRecords, 0);
+});
+
+test('Pi dates a call by its message stamp, and splits a total alone by the model\'s other calls, else as input', async t => {
+  const root = await tree(t);
+  const at = Date.parse(day(10)) + 1234;
+  // The entry's own time is unusable; the message's stamp in milliseconds is the call's time.
+  await write(root, 'p/one.jsonl', [header('one', day(9)), stamped(reply(privateText, counts(1), { id: 'a1' }), at)]);
+  // A call with only a total and no other call in its session takes the mix of its model's calls elsewhere.
+  await write(root, 'p/two.jsonl', [header('two', day(9)), reply(day(11), { totalTokens: 70 }, { model: 'gpt-5-mini' })]);
+  await write(root, 'p/other.jsonl', [header('other', day(9)), reply(day(12), { input: 30, output: 10, cacheRead: 30, cacheWrite: 0 }, { model: 'gpt-5-mini' })]);
+  // No other call anywhere for this model, and a file whose only time is its header.
+  await write(root, 'p/three.jsonl', [header('three', day(9)), reply(null, { totalTokens: 9 }, { model: 'gpt-5-nano' })]);
+  const { events, diagnostics } = await scan(root);
+  const of = name => events.find(event => event.sessionId === hash('pi', name));
+  assert.equal(of('one').timestamp, new Date(at).toISOString());
+  assert.deepEqual(of('two').tokens, { input: 30, cacheRead: 30, cacheWrite: 0, output: 10 });
+  assert.deepEqual([of('three').tokens, of('three').timestamp], [{ input: 9, cacheRead: 0, cacheWrite: 0, output: 0 }, day(9)]);
+  assert.equal(diagnostics.invalidRecords, 0);
+});
+
+// A record of a pi-subagents transcript, as its writer lays one out around the message Pi produced.
+const transcribed = (time, message) => ({ version: 1, recordType: 'message', source: 'async', runId: 'run1', agent: 'worker', childIndex: 0,
+  cwd: `/Users/${privateText}`, ts: Date.parse(time), timestamp: time, sourceEventType: 'message_end', role: message.role, text: privateText,
+  ...(message.model ? { model: message.model } : {}), ...(message.usage ? { usage: { ...message.usage, cost: 0 } } : {}), message });
+const stamped = (entry, stamp) => ({ ...entry, message: { ...entry.message, timestamp: stamp } });
+
+test('Pi counts the calls of a subagent transcript that no session file holds', async t => {
+  const root = await tree(t);
+  const stamp = Date.parse(day(12)) - 40;
+  // A run that keeps a session file: its transcript repeats the same message, stamped the same.
+  const child = stamped(reply(day(12), counts(50), { id: 'a1', parent: 'u1' }), stamp);
   await write(root, 'p/root.jsonl', [header('root', day(9)), reply(day(10), counts(100))]);
-  await write(root, 'p/root/subagent-artifacts/run1_agent_0_transcript.jsonl', [reply(day(10), counts(100)), reply(day(11), counts(999))]);
-  await write(root, 'p/subagent-artifacts/other_transcript.jsonl', [reply(day(10), counts(999))]);
-  await write(root, 'p/root/run-abc/run-0/session.jsonl', [header('run-zero', day(11)), said('u1', null, day(11), 'thank you for the help'),
-    reply(day(12), counts(50), { id: 'a1', parent: 'u1' })]);
-  const { events, activityEvents, diagnostics } = await scan(root);
-  assert.deepEqual(kept(events, 'pi', ['root', 'run-zero']), [['root', 100], ['run-zero', 50]]);
-  // A subagent's "user" is the model that started it.
+  await write(root, 'p/root/run-abc/run-0/session.jsonl', [header('run-zero', day(11)), said('u1', null, day(11), 'thank you for the help'), child]);
+  await write(root, 'p/root/subagent-artifacts/run1_worker_0_transcript.jsonl', [
+    { ...transcribed(day(11), { role: 'user', content: [{ type: 'text', text: 'thank you' }] }), sourceEventType: 'initial_prompt' },
+    { version: 1, recordType: 'tool_start', ts: 0, timestamp: day(12), toolCallId: 'call-1', toolName: 'bash', argsPreview: privateText },
+    transcribed('2026-01-02T12:00:00.020Z', child.message)]);
+  // A run kept in memory has only its transcript. The same counts at another moment are another call.
+  await write(root, 'p/root/subagent-artifacts/run2_scout_0_transcript.jsonl', [
+    transcribed(day(13), { ...child.message, usage: counts(999), timestamp: Date.parse(day(13)) - 9 }),
+    transcribed(day(14), { ...child.message, timestamp: Date.parse(day(14)) - 9 }),
+    transcribed(day(14), { role: 'toolResult', toolCallId: 'call-1', toolName: 'bash', isError: false, content: [{ type: 'text', text: privateText }] })]);
+  // A message with no stamp of its own matches a session file call of the same model and counts.
+  await write(root, 'p/subagent-artifacts/other_transcript.jsonl', [transcribed(day(15), { ...reply(day(10), counts(100)).message })]);
+  const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
+  assert.deepEqual(kept(events, 'pi', ['root', 'run-zero', 'subagent-artifacts/run2_scout_0_transcript']),
+    [['root', 100], ['run-zero', 50], ['subagent-artifacts/run2_scout_0_transcript', 50], ['subagent-artifacts/run2_scout_0_transcript', 999]]);
+  // A transcript's tool calls and messages are left to the session files; a subagent's "user" is the model that started it.
+  assert.deepEqual(toolEvents.map(event => event.sessionId).sort(), [hash('pi', 'root'), hash('pi', 'run-zero')].sort());
   assert.deepEqual(activityEvents, []);
-  assert.equal(diagnostics.files, 2);
+  assert.equal(diagnostics.files, 5);
 });
 
 test('Pi counts a typed thank-you once, in the session it was typed in', async t => {
@@ -390,8 +454,11 @@ test('Pi counts each tool call a model made once, and the calls a tool made for 
   assert.equal(new Set(toolEvents.map(event => event.id)).size, 14);
   assert.ok(toolEvents.every(event => event.agent === 'pi' && event.sessionId === hash('pi', 'tools') && event.machineId === 'local-machine'));
   assert.equal(diagnostics.invalidToolRecords, 1);
-  // Tool calls change nothing about the tokens: the tool's own usage on a result is still not read.
-  assert.deepEqual(events.map(event => event.tokens.input), [100, 100, 100, 100]);
+  // The script's own model calls are on its result, kept out of the replies' usage, and counted as many calls of no named model.
+  assert.deepEqual(events.map(event => [event.tokens.input, event.model, event.aggregate]),
+    [[100, 'claude-sonnet-4-5', undefined], [100, 'claude-sonnet-4-5', undefined], [900, 'unknown', true],
+      [100, 'claude-sonnet-4-5', undefined], [100, 'claude-sonnet-4-5', undefined]]);
+  assert.equal(events[2].timestamp, '2026-01-02T11:00:05.000Z');
 
   // The same file in a second place, under another project and with another reply added, is the same calls plus one.
   const second = await tree(t);

@@ -1,4 +1,6 @@
-import { add, codexTokens, hash, makeEvent, TOKEN_KEYS, total, zero } from '../core.js';
+import { readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { add, codexTokens, hash, makeEvent, modelName, TOKEN_KEYS, total, zero } from '../core.js';
 import { pricingFields } from '../pricing.js';
 
 function sameTokens(a, b) {
@@ -9,8 +11,19 @@ function sameTokens(a, b) {
 // history. Work with a per-file sequence of numeric fingerprints only.
 export function createCodexLineage() {
   const files = [];
+  const owns = (file, id) => file.id === id || file.name.endsWith(id);
   return {
     register(file) { files.push(file); },
+    // Usage a file holds for a thread whose own rollout is not in the scan.
+    orphans() {
+      return files.flatMap(file => file.foreign).filter(({ owner }) => !files.some(file => owns(file, owner))).map(({ event }) => event);
+    },
+    // How much usage the scan's rollouts of a thread hold: their running
+    // counter, or the sum of their calls (copies of a parent included).
+    held(id) {
+      const mine = files.filter(file => owns(file, id));
+      return mine.length ? Math.max(...mine.map(file => Math.max(file.counter, file.produced))) : undefined;
+    },
     inheritedIds(diagnostics) {
       const byId = new Map();
       for (const file of files) {
@@ -72,18 +85,28 @@ export function createCodexLineage() {
   };
 }
 
-function normalized(usage) {
+const valid = value => Number.isSafeInteger(value) && value >= 0;
+
+// A running counter with a malformed count is no baseline for the next one:
+// with `strict` it reads as absent. A single call's counts read leniently.
+function normalized(usage, strict = false) {
   // Aliases present in earlier API and headless result envelopes.
-  return codexTokens({
+  const counts = {
     input_tokens: usage.input_tokens ?? usage.prompt_tokens ?? usage.input,
     cached_input_tokens: usage.cached_input_tokens ?? usage.cached_tokens ?? usage.input_tokens_details?.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens,
     cache_write_input_tokens: usage.cache_write_input_tokens ?? usage.cache_creation_input_tokens ?? usage.input_tokens_details?.cache_write_tokens,
     output_tokens: usage.output_tokens ?? usage.completion_tokens ?? usage.output,
-  });
+  };
+  const present = Object.values(counts).filter(value => value !== undefined);
+  if (strict && (!present.length || !present.every(valid))) return null;
+  return codexTokens(counts);
 }
 
+const delta = (cumulative, previous) => Object.fromEntries(TOKEN_KEYS.map(key => [key, Math.max(0, cumulative[key] - previous[key])]));
+
 export function createCodexParser(fallbackSession, diagnostics, lineage) {
-  const file = { id: fallbackSession, rows: [], auxiliary: new Map(), ownStart: Infinity };
+  const file = { id: fallbackSession, name: fallbackSession, rows: [], auxiliary: new Map(), ownStart: Infinity,
+    foreign: [], counter: 0, produced: 0 };
   lineage?.register(file);
   let model;
   let tier;
@@ -130,21 +153,33 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
     const rawTotal = modern ? info.thread_token_usage : info.total_token_usage;
     const rawLast = modern || headless ? info.usage : info.last_token_usage;
     const last = rawLast && normalized(rawLast);
-    const cumulative = rawTotal && normalized(rawTotal);
+    const cumulative = rawTotal && normalized(rawTotal, true);
+    if (cumulative) file.counter = total(cumulative);
+    const responseId = (modern && info.response_id) || (headless && info.id);
+    const recordedTime = record.timestamp ?? record.created_at ?? info.created_at;
+    const time = typeof recordedTime === 'number' && Number.isSafeInteger(recordedTime)
+      ? new Date(recordedTime < 1e12 ? recordedTime * 1000 : recordedTime).toISOString() : recordedTime;
     // A foreign call may be followed by an unmarked token_count mirror. Read
     // its counters for the next delta without charging them to the child.
     if (foreign || (legacy && foreignMirror && (
       (last && foreignMirror.last && sameTokens(last, foreignMirror.last))
       || (cumulative && foreignMirror.cumulative && sameTokens(cumulative, foreignMirror.cumulative))))) {
+      // The call belongs to the thread that made it. Should that thread's own
+      // rollout be missing from the scan, this copy is the only record of it.
+      const tokens = foreign ? last ?? (cumulative && delta(cumulative, previous)) : null;
+      if (tokens && total(tokens)) {
+        file.produced += total(tokens);
+        try {
+          file.foreign.push({ owner, event: { ...makeEvent({ agent: 'codex', session: owner, model: info.model ?? model, time, tokens,
+            identity: responseId ? [owner, 'response', responseId] : [owner, 'copied', time, rawLast ?? rawTotal] }),
+          ...pricingFields('codex', last ? rawLast : {}, { service_tier: info.service_tier ?? tier }) } });
+        } catch { diagnostics.invalidRecords = (diagnostics.invalidRecords ?? 0) + 1; }
+      }
       if (cumulative) previous = cumulative;
       foreignMirror = foreign ? { last, cumulative } : null;
       return null;
     }
     foreignMirror = null;
-    const responseId = (modern && info.response_id) || (headless && info.id);
-    const recordedTime = record.timestamp ?? record.created_at ?? info.created_at;
-    const time = typeof recordedTime === 'number' && Number.isSafeInteger(recordedTime)
-      ? new Date(recordedTime < 1e12 ? recordedTime * 1000 : recordedTime).toISOString() : recordedTime;
     if (responseId && seenResponses.has(responseId)) return null;
 
     let tokens;
@@ -157,9 +192,10 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
       }
       const reset = total(cumulative) < total(previous);
       if (reset) { epoch++; diagnostics.counterResets++; }
+      // After a reset with no per-call figure, the new counter is the usage since the reset.
       if (modern && last) tokens = last;
-      else if (reset) tokens = last;
-      else tokens = Object.fromEntries(TOKEN_KEYS.map(key => [key, Math.max(0, cumulative[key] - previous[key])]));
+      else if (reset) tokens = last && total(last) ? last : cumulative;
+      else tokens = delta(cumulative, previous);
       previous = cumulative;
       identity = [file.id, 'cumulative', epoch, cumulative];
     } else if (last) {
@@ -180,6 +216,7 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
     mirror = { modern, tokens };
     const event = makeEvent({ agent: 'codex', session: file.id, identity,
       model: info.model ?? model, time, tokens });
+    file.produced += total(tokens);
     if (lineage) file.rows.push({ key: hash(last ?? tokens), response: responseId || null, time: event.timestamp, id: event.id });
     const matched = last && sameTokens(last, tokens);
     const pricingUsage = matched ? rawLast : {};
@@ -207,4 +244,118 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
     if (payload?.type === 'task_complete' || payload?.type === 'turn_aborted') turnId = null;
   };
   return parse;
+}
+
+// Codex keeps an index of threads beside its rollouts (state_<version>.sqlite).
+// Its `tokens_used` is the thread's last running total of tokens, input
+// (cached included) plus output, so it outlives a rollout that was deleted or
+// cut short.
+const STATE_FILE = /^state_\d+\.sqlite$/;
+const instant = value => {
+  if (!Number.isSafeInteger(value) || value <= 0) return null;
+  const time = new Date(value < 1e12 ? value * 1000 : value);
+  return Number.isFinite(time.getTime()) ? time.toISOString() : null;
+};
+function parentOf(row, spawned) {
+  if (typeof row.attached_thread_parent_id === 'string' && row.attached_thread_parent_id) return row.attached_thread_parent_id;
+  try {
+    const parent = JSON.parse(row.source)?.subagent?.thread_spawn?.parent_thread_id;
+    if (typeof parent === 'string' && parent) return parent;
+  } catch {}
+  return spawned.get(row.id) ?? null;
+}
+
+export async function readCodexThreads(directory, diagnostics) {
+  let names;
+  try { names = (await readdir(directory)).filter(name => STATE_FILE.test(name)).sort(); }
+  catch { return []; }
+  const threads = [];
+  for (const name of names) {
+    let database;
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      database = new DatabaseSync(join(directory, name), { readOnly: true });
+      database.exec('PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;');
+      const columns = table => new Set(database.prepare('SELECT name FROM pragma_table_info(?)').all(table).map(column => column.name));
+      const known = columns('threads');
+      if (!['id', 'tokens_used', 'created_at', 'updated_at'].every(column => known.has(column))) continue;
+      const spawned = new Map();
+      if (['parent_thread_id', 'child_thread_id'].every(column => columns('thread_spawn_edges').has(column))) {
+        for (const edge of database.prepare('SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges').iterate()) {
+          if (typeof edge.parent_thread_id === 'string') spawned.set(edge.child_thread_id, edge.parent_thread_id);
+        }
+      }
+      // Never SELECT *: titles and first messages are text the scan must not keep.
+      const optional = ['model', 'source', 'attached_thread_parent_id'].filter(column => known.has(column));
+      for (const row of database.prepare(`SELECT id, tokens_used, created_at, updated_at${optional.map(column => `, ${column}`).join('')} FROM threads`).iterate()) {
+        if (typeof row.id !== 'string' || !row.id || !valid(row.tokens_used) || row.tokens_used === 0) continue;
+        threads.push({ id: row.id, tokens: row.tokens_used, created: instant(row.created_at), updated: instant(row.updated_at),
+          model: row.model, parent: parentOf(row, spawned) });
+      }
+    } catch { diagnostics.unreadableFiles++; } finally { database?.close(); }
+  }
+  return threads;
+}
+
+// Split a whole number of tokens by weight. The parts sum to `amount`.
+function divide(amount, weights) {
+  const sum = total(weights);
+  const [largest] = TOKEN_KEYS.toSorted((a, b) => weights[b] - weights[a]);
+  const parts = Object.fromEntries(TOKEN_KEYS.map(key => [key, key === largest ? 0 : Math.floor(amount * (weights[key] / sum))]));
+  parts[largest] = amount - total(parts);
+  return parts;
+}
+
+// What a thread's counter holds beyond the usage the scan has for it becomes
+// rows that each stand for many requests. A thread whose rollout is in the scan
+// is compared with what that rollout holds; otherwise with the rows counted for
+// it elsewhere (and, for a thread with a parent, the parent's usage, which a
+// copied history would carry). The counter says only a total: it is split by
+// the thread's own mix of tokens, then its model's, then read as input, and
+// spread evenly over the days it has rows between its creation and last
+// update, else over those two days.
+export function codexThreadRows(threads, lineage, events, machineId) {
+  const latest = new Map();
+  for (const thread of threads) if (!(latest.get(thread.id)?.tokens >= thread.tokens)) latest.set(thread.id, thread);
+  const bySession = new Map(), byModel = new Map();
+  for (const event of events) {
+    if (event.agent !== 'codex') continue;
+    if (!bySession.has(event.sessionId)) bySession.set(event.sessionId, []);
+    bySession.get(event.sessionId).push(event);
+    byModel.set(event.model, add(byModel.get(event.model) ?? zero(), event.tokens));
+  }
+  const sum = rows => rows.reduce((whole, event) => add(whole, event.tokens), zero());
+  const counted = id => lineage.held(id) ?? total(sum(bySession.get(hash('codex', id)) ?? []));
+  const rows = [];
+  for (const thread of latest.values()) {
+    const session = hash('codex', thread.id);
+    const own = bySession.get(session) ?? [];
+    let held = counted(thread.id);
+    if (lineage.held(thread.id) === undefined && thread.parent) held += counted(thread.parent);
+    const amount = thread.tokens - held;
+    if (amount <= 0) continue;
+    const model = modelName(thread.model);
+    const mix = [sum(own), byModel.get(model)].find(tokens => tokens && total(tokens) > 0) ?? { ...zero(), input: 1 };
+    const first = new Map();
+    for (const event of own) {
+      const date = event.timestamp.slice(0, 10);
+      if ((!thread.created || event.timestamp >= thread.created) && (!thread.updated || event.timestamp <= thread.updated) && !first.has(date)) {
+        first.set(date, new Date(Date.parse(event.timestamp) + 1).toISOString());
+      }
+    }
+    for (const time of first.size ? [] : [thread.created, thread.updated]) {
+      if (time && !first.has(time.slice(0, 10))) first.set(time.slice(0, 10), time);
+    }
+    const slots = [...first.values()];
+    if (!slots.length) continue;
+    const tokens = divide(amount, mix);
+    const parts = Object.fromEntries(TOKEN_KEYS.map(key => [key, Array.from({ length: slots.length },
+      (_, index) => Math.floor(tokens[key] / slots.length) + (index < tokens[key] % slots.length ? 1 : 0))]));
+    slots.forEach((time, index) => {
+      const share = Object.fromEntries(TOKEN_KEYS.map(key => [key, parts[key][index]]));
+      if (total(share)) rows.push({ id: hash('codex', 'thread-counter', thread.id, time.slice(0, 10)), sessionId: session, agent: 'codex',
+        model, timestamp: time, tokens: share, machineId, aggregate: true });
+    });
+  }
+  return rows;
 }

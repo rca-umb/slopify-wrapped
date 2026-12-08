@@ -84,14 +84,15 @@ test('OpenClaw reads token buckets, the model in force, times and the recorded c
   assert.deepEqual(out.diagnostics, { ...fresh().diagnostics, files: 1 });
 });
 
-test('OpenClaw reads odd counters as zero and skips records it cannot count or date', async t => {
+test('OpenClaw reads odd counters as zero, dates a message by its neighbours, and skips what it cannot count', async t => {
   const root = await tree(t);
   await sessionFile(root, 'agents/main/sessions/odd.jsonl', [
     assistant({ input: -4, output: 2.5, cacheRead: '7', cacheWrite: 3 }),
-    // A total larger than the buckets leaves the buckets as they are.
+    // A total larger than the buckets holds output they leave out.
     assistant({ input: 10, output: 20, totalTokens: 50 }, { time: start + 1000 }),
-    // Nothing to count: only a total, all zeros, no usage, or not the assistant.
+    // A total alone is split by the mix of the session's other messages.
     assistant({ totalTokens: 222 }),
+    // Nothing to count: all zeros, no usage, or not the assistant.
     assistant({ input: 0, output: 0 }, { time: null }),
     assistant(null),
     { type: 'message', message: { role: 'user', usage: { input: 5, output: 5 }, timestamp: start } },
@@ -100,17 +101,29 @@ test('OpenClaw reads odd counters as zero and skips records it cannot count or d
     // Usable in kind, but not in content.
     assistant(privateText),
     '{"type":"message","message":{"role":"assistant","usage":{"input":18446744073709551615,"output":1},"timestamp":"2026-08-17T01:00:00Z"}}',
+    // No time, or none that is one, takes the time of the record before.
     assistant({ input: 1, output: 1 }, { time: null }),
     assistant({ input: 1, output: 1 }, { time: 1e300 }),
     assistant({ input: 1, output: 1 }, { time: -5, envelope: { timestamp: '2026-09-20 10:01:02' } }),
     `{"type":"message","message":{"role":"assistant","usage":"${privateText}`,
   ]);
+  // A first message with no time takes the next record's.
+  await sessionFile(root, 'agents/main/sessions/late.jsonl', [assistant({ input: 4, output: 4 }, { time: null }),
+    { type: 'message', message: { role: 'user', content: privateText, timestamp: start + 9000 } }]);
+  // Nothing in the file says when it happened.
+  await sessionFile(root, 'agents/main/sessions/never.jsonl', [assistant({ input: 5, output: 5 }, { time: null })]);
   const out = await scan(root);
+  const one = { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 };
   assert.deepEqual(seen(out), [
+    ['unknown', '2026-08-17T01:00:00.000Z', one, undefined], ['unknown', '2026-08-17T01:00:00.000Z', one, undefined], ['unknown', '2026-08-17T01:00:00.000Z', one, undefined],
     ['unknown', iso(0), { input: 0, cacheRead: 0, cacheWrite: 3, output: 0 }, undefined],
-    ['unknown', iso(1), { input: 10, cacheRead: 0, cacheWrite: 0, output: 20 }, undefined],
+    // The rest of the session is 13 input, 3 cache writes and 43 output.
+    ['unknown', iso(0), { input: 48, cacheRead: 0, cacheWrite: 11, output: 163 }, undefined],
+    ['unknown', iso(1), { input: 10, cacheRead: 0, cacheWrite: 0, output: 40 }, undefined],
+    ['unknown', iso(9), { input: 4, cacheRead: 0, cacheWrite: 0, output: 4 }, undefined],
   ]);
-  assert.equal(out.diagnostics.invalidRecords, 5);
+  assert.equal(new Set(out.events.map(event => event.id)).size, 7);
+  assert.equal(out.diagnostics.invalidRecords, 3);
   assert.equal(out.diagnostics.malformedLines, 1);
 });
 
@@ -166,12 +179,15 @@ test('OpenClaw reads the per-agent database: usage, the model of each session, e
     ['gpt-5.2', iso(0), { input: 1660, cacheRead: 108_928, cacheWrite: 0, output: 55 }, 0.02],
     ['gpt-5.2', iso(60), { input: 30, cacheRead: 0, cacheWrite: 0, output: 40 }, undefined],
     ['gpt-5.2', iso(120), { input: 10, cacheRead: 0, cacheWrite: 0, output: 5 }, undefined],
+    // A row with no time of its own takes the time of the row before.
+    ['gpt-5.2', iso(120), { input: 10, cacheRead: 0, cacheWrite: 0, output: 5 }, undefined],
     ['claude-fable-5-2', iso(180), { input: 3, cacheRead: 0, cacheWrite: 0, output: 4 }, undefined],
     ['gpt-5.2', iso(240), { input: 5, cacheRead: 0, cacheWrite: 0, output: 6 }, undefined],
   ]);
-  assert.deepEqual(out.events.map(event => event.sessionId), ['session-a', 'session-a', 'session-b', 'session-b', 'session-c'].map(name => hash('openclaw', name)));
-  // One unusable usage value and one message with no time anywhere; one row that is not JSON.
-  assert.equal(out.diagnostics.invalidRecords, 2);
+  assert.deepEqual(out.events.map(event => event.sessionId), ['session-a', 'session-a', 'session-b', 'session-b', 'session-b', 'session-c'].map(name => hash('openclaw', name)));
+  assert.equal(new Set(out.events.map(event => event.id)).size, 6);
+  // One unusable usage value; one row that is not JSON.
+  assert.equal(out.diagnostics.invalidRecords, 1);
   assert.equal(out.diagnostics.malformedLines, 1);
   assert.equal(out.diagnostics.files, 2);
 });
@@ -502,16 +518,69 @@ test('OpenClaw gives what a fork copied to the session it was copied from', asyn
   assert.equal(mergeToolEvents(alone.toolEvents, fromDatabase.toolEvents).length, 3);
 });
 
-test('OpenClaw leaves out compaction checkpoints and trajectory logs, which copy a session under another name', async t => {
+test('OpenClaw reads past a database row SQLite cannot read, keeping the rest of its session and the database', async t => {
+  const root = await tree(t);
+  // JSON nested deeper than SQLite will parse makes its JSON functions throw.
+  const deep = `{"type":"message","message":{"role":"assistant","usage":{"input":1},"x":${'['.repeat(1500)}${']'.repeat(1500)}}}`;
+  await agentDb(root, [
+    ['a', assistant({ input: 1, output: 1 }, { model: 'gpt-5.2' })],
+    ['b', assistant({ input: 2, output: 2 }, { model: 'gpt-5.2', time: start + 1000 })],
+    ['b', deep],
+    ['b', assistant({ input: 3, output: 3 }, { model: 'gpt-5.2', time: start + 2000 })],
+    ['c', assistant({ input: 4, output: 4 }, { model: 'gpt-5.2', time: start + 3000 })],
+  ]);
+  const out = await scan(root);
+  assert.deepEqual(out.events.map(event => event.tokens.input), [1, 2, 3, 4]);
+  assert.equal(out.diagnostics.malformedLines, 1);
+  assert.equal(out.diagnostics.unreadableFiles, 0);
+});
+
+test('OpenClaw counts from a compaction checkpoint only the messages its session no longer holds', async t => {
   const root = await tree(t);
   const rows = [assistant({ input: 10, output: 20 }, { model: 'gpt-5.2' }), asks(1, call('call_1', 'exec')), says(2, 'thanks', person)];
+  const compacted = assistant({ input: 7, output: 3 }, { model: 'gpt-5.2', time: start - 60000 });
   await sessionFile(root, 'agents/main/sessions/chat.jsonl', rows);
-  await sessionFile(root, 'agents/main/sessions/chat.checkpoint.0b5e8a52-7c0f-4d53-9a52-3c1f2a6d9e10.jsonl', rows);
-  await sessionFile(root, 'agents/main/sessions/chat.checkpoint.0B5E8A52-7C0F-4D53-9A52-3C1F2A6D9E10.jsonl.deleted.2026-09-21T06-34-44.520Z', rows);
-  await sessionFile(root, 'agents/main/sessions/chat.trajectory.jsonl', rows);
+  await sessionFile(root, 'agents/main/sessions/chat.checkpoint.0b5e8a52-7c0f-4d53-9a52-3c1f2a6d9e10.jsonl', [compacted, ...rows]);
+  await sessionFile(root, 'agents/main/sessions/chat.checkpoint.0B5E8A52-7C0F-4D53-9A52-3C1F2A6D9E10.jsonl.deleted.2026-09-21T06-34-44.520Z', [compacted, ...rows]);
   // Not a checkpoint's name, so a session of its own.
   await sessionFile(root, 'agents/main/sessions/chat.checkpoint.notes.jsonl', [assistant({ input: 1, output: 1 }, { model: 'gpt-5.2', time: start + 5000 })]);
   const out = await scan(root);
-  assert.deepEqual(out.events.map(event => [event.sessionId, event.tokens.input]), [[session('chat'), 10], [session('chat.checkpoint.notes'), 1]]);
-  assert.deepEqual([out.toolEvents.length, out.activityEvents.length, out.diagnostics.files], [1, 1, 2]);
+  assert.deepEqual(out.events.map(event => [event.sessionId, event.tokens.input]),
+    [[session('chat'), 7], [session('chat'), 10], [session('chat.checkpoint.notes'), 1]]);
+  assert.deepEqual([out.toolEvents.length, out.activityEvents.length, out.diagnostics.files], [1, 1, 4]);
+});
+
+test('OpenClaw adds what a trajectory log holds beyond the counted messages of its session', async t => {
+  const root = await tree(t);
+  await sessionFile(root, 'agents/main/sessions/chat.jsonl', [
+    assistant({ input: 10, output: 20 }, { model: 'gpt-5.2' }),
+    assistant({ input: 5, output: 5, cacheRead: 100 }, { model: 'gpt-5.2', time: start + 1000 }),
+  ]);
+  const attempt = (seq, ts, usage, extra = {}) => ({ traceSchema: 'openclaw-trajectory', schemaVersion: 1, traceId: 't1', source: 'runtime',
+    type: 'model.completed', ts: new Date(ts).toISOString(), seq, sessionId: 'chat', runId: `r${seq}`, provider: 'openai', modelId: 'gpt-5.2',
+    data: { usage, assistantTexts: [privateText], finalPromptText: privateText }, ...extra });
+  const log = [
+    { traceSchema: 'openclaw-trajectory', schemaVersion: 1, traceId: 't1', source: 'runtime', type: 'context.compiled', ts: iso(0), seq: 1, sessionId: 'chat', data: { usage: { input: 999 } } },
+    // The first attempt also compacted the session: 40 input and 9 output that no message records.
+    attempt(2, start + 2000, { input: 55, output: 34, cacheRead: 100, total: 189 }),
+    // The next day, a retry whose message was never written.
+    attempt(3, start + 86400000, { input: 21, output: 2 }),
+    // Not a model call of the run.
+    attempt(4, start + 86400000, { input: 500, output: 500 }, { source: 'transcript' }),
+  ];
+  await sessionFile(root, 'agents/main/sessions/chat.trajectory.jsonl', log);
+  // A copy of the log in another home is the same attempts.
+  const other = join(root, 'other');
+  await sessionFile(other, 'agents/main/sessions/chat.trajectory.jsonl', log);
+  const out = await scan(root);
+  const again = await scan(root);
+  const rows = out.events.filter(event => event.aggregate);
+  // 61 input and 11 output beyond the messages, spread over the two days the attempts ran.
+  assert.deepEqual(rows.map(event => [event.model, event.timestamp, event.tokens]), [
+    ['gpt-5.2', iso(2), { input: 31, cacheRead: 0, cacheWrite: 0, output: 6 }],
+    ['gpt-5.2', iso(86400), { input: 30, cacheRead: 0, cacheWrite: 0, output: 5 }],
+  ]);
+  assert.equal(out.events.length, 4);
+  assert.deepEqual(again.events.map(event => event.id), out.events.map(event => event.id));
+  assert.ok(!JSON.stringify(out).includes(privateText));
 });

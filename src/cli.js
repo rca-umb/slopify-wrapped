@@ -102,8 +102,8 @@ function warnings(diagnostics) {
   }
   if (counterResets) console.error(`${counterResets} Codex counter resets found; totals after resets may be incomplete.`);
   if (unresolvedForks) console.error(`Missing history for ${unresolvedForks} Codex forks; usage may be incomplete.`);
-  if (diagnostics.copilotDatabaseErrors) console.error(`Could not read ${diagnostics.copilotDatabaseErrors} Copilot session ${diagnostics.copilotDatabaseErrors === 1 ? 'index' : 'indexes'} (session-store.db); usage recorded only there is missing.`);
-  if (diagnostics.copilotDatabaseSessions) console.error(`Used Copilot SQLite usage for ${diagnostics.copilotDatabaseSessions} sessions without usable CLI usage events.`);
+  if (diagnostics.copilotDatabaseErrors) console.error(`Could not read ${diagnostics.copilotDatabaseErrors} Copilot session ${diagnostics.copilotDatabaseErrors === 1 ? 'index' : 'indexes'} (session-store.db) in full; usage recorded only there may be missing.`);
+  if (diagnostics.copilotDatabaseSessions) console.error(`Used Copilot SQLite usage for ${diagnostics.copilotDatabaseSessions} sessions whose CLI logs lack some of it.`);
   for (const [field, label] of Object.entries({ unsupportedCompressedFiles: 'unsupported compressed files', unsupportedLogFiles: 'unsupported files',
     oversizedLines: 'oversized log lines', invalidActivityRecords: 'invalid activity records' })) {
     if (diagnostics[field]) console.error(`Skipped ${diagnostics[field]} ${label}.`);

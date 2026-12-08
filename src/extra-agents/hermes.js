@@ -1,10 +1,10 @@
 // Log format checked against the agent's own source: https://github.com/NousResearch/hermes-agent at ff032cf (schema 34).
 import { join, resolve } from 'node:path';
-import { count, total } from '../core.js';
+import { TOKEN_KEYS, count, total, zero } from '../core.js';
 import { manners } from '../activity.js';
 import { addActivity, addTool, addUsage, bareModel, children, hasId } from './io.js';
 
-// The last millisecond of the year 9999. A start time past it is a damaged value.
+// The last millisecond of the year 9999.
 const LATEST = 253_402_300_799_999;
 
 // Where a person types to the agent: the local surfaces Hermes calls attended,
@@ -28,23 +28,120 @@ export function hermesRoots(home, env = {}) {
 // A counter that is absent, negative or not a number counts as zero.
 const whole = value => (Number.isFinite(value) && value > 0 ? count(Math.trunc(value)) : 0);
 
-function consume(row, out) {
+// Hermes writes times in seconds. A value that would land past the year 9999
+// as seconds was written in milliseconds.
+function when(value) {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const time = Math.floor(value * 1000 > LATEST ? value : value * 1000);
+  return time <= LATEST ? time : null;
+}
+
+// Hermes keeps the two cache counters apart from the input. Reasoning is a
+// part of the output, so an output below it was not fully written.
+function counters(row) {
+  const tokens = { input: whole(row.input), cacheRead: whole(row.cacheRead), cacheWrite: whole(row.cacheWrite),
+    output: Math.max(whole(row.output), whole(row.reasoning)) };
+  total(tokens);
+  return tokens;
+}
+const named = model => (typeof model === 'string' && model.trim() ? bareModel(model.trim()) : 'unknown');
+// Hermes writes a cost of zero both for free usage and when the provider
+// reported no cost, so only a positive actual cost is taken as the bill.
+// estimated_cost_usd is Hermes's own guess at list price, not a bill, and is not read.
+const bill = cost => (Number.isFinite(cost) && cost > 0 ? { recordedUsd: cost } : {});
+
+// A session row holds the running totals of every call in the session. It is
+// dated when the session started: its calls are not dated one by one, and a
+// share spread over later days could shrink as the session grows, which a
+// rescan merged with an earlier export would then count twice. The totals of
+// every session with an identity are kept in `totals` for its model rows.
+function consume(row, out, firstMessage, totals) {
   let tokens;
-  try {
-    // Hermes keeps the two cache counters apart from the input, and counts
-    // reasoning inside the output, so the four columns are used as they are.
-    tokens = { input: whole(row.input), cacheRead: whole(row.cacheRead), cacheWrite: whole(row.cacheWrite), output: whole(row.output) };
-    if (!total(tokens)) return;
-  } catch { out.diagnostics.invalidRecords++; return; }
-  // The start time is always in seconds, with a fraction.
-  const time = Number.isFinite(row.started) && row.started > 0 ? Math.floor(row.started * 1000) : 0;
-  if (!hasId(row.id) || time <= 0 || time > LATEST) { out.diagnostics.invalidRecords++; return; }
-  const model = typeof row.model === 'string' && row.model.trim() ? bareModel(row.model.trim()) : 'unknown';
-  // Hermes writes a cost of zero both for free usage and when the provider
-  // reported no cost, so only a positive actual cost is taken as the bill.
-  const billed = Number.isFinite(row.cost) && row.cost > 0;
-  addUsage(out, { agent: 'hermes', session: row.id, identity: ['session', row.id], model, time, tokens },
-    billed ? { recordedUsd: row.cost } : {});
+  try { tokens = counters(row); } catch { out.diagnostics.invalidRecords++; return; }
+  const dated = () => when(row.started) ?? when(row.ended) ?? when(firstMessage(row.id)) ?? when(row.active);
+  if (hasId(row.id)) totals.set(row.id, { tokens, dated });
+  if (!total(tokens)) return;
+  const time = dated();
+  if (!hasId(row.id) || time === null) { out.diagnostics.invalidRecords++; return; }
+  addUsage(out, { agent: 'hermes', session: row.id, identity: ['session', row.id], model: named(row.model), time, tokens },
+    { aggregate: true, ...bill(row.cost) });
+}
+
+// Hands `amount` of one token kind out over `rows` in proportion to what each
+// holds, rounding at the running sum, so no row gets more than it holds and
+// the shares add up to the amount exactly.
+function share(rows, kind, amount) {
+  const held = rows.reduce((sum, row) => sum + row.tokens[kind], 0);
+  if (!amount || !held) return;
+  let running = 0;
+  let given = 0n;
+  for (const row of rows) {
+    running += row.tokens[kind];
+    const upto = BigInt(amount) * BigInt(running) / BigInt(held);
+    row.added[kind] = Number(upto - given);
+    given = upto;
+  }
+}
+
+// session_model_usage splits a session's calls by model and task. Every call
+// of the main loop (task '') and of a per-turn route such as voice_chat is in
+// the session's totals as well; an auxiliary call (vision, compression, titles,
+// background review, ...) is written only here. So what the table holds beyond
+// the session's totals, kind by kind, is usage counted nowhere else. A task row
+// does not say which kind of call wrote it, so that excess goes to the task
+// rows, each under its own model. Totals an older gateway overwrote rather than
+// added to can sit below the main rows; only then does any excess left over
+// after the task rows go to the main rows. Each row is read from its own
+// session only: a /branch copies no usage rows, so a branch and its source
+// never share one.
+function attribute(db, columns, totals, out) {
+  const has = name => columns.has(name);
+  if (!['session_id', 'model', 'input_tokens', 'output_tokens'].every(has)) return;
+  const number = name => (has(name) ? real(`u.${name}`) : 'NULL');
+  // Hermes sets first_seen once, so a row added later sorts after the rows a
+  // copy of the store already held. The billing route only breaks ties: the
+  // endpoint never leaves SQLite.
+  const order = ['first_seen', 'task', 'model', 'billing_provider', 'billing_mode', 'billing_base_url'].filter(has).map(name => `u.${name}`);
+  const rows = db.prepare(`SELECT ${text('u.session_id')} AS session, ${text('u.model')} AS model,
+    ${has('task') ? `COALESCE(${text('u.task')}, '')` : "''"} AS task,
+    ${number('input_tokens')} AS input, ${number('output_tokens')} AS output, ${number('reasoning_tokens')} AS reasoning,
+    ${number('cache_read_tokens')} AS cacheRead, ${number('cache_write_tokens')} AS cacheWrite,
+    ${number('actual_cost_usd')} AS cost, ${number('first_seen')} AS first, ${number('last_seen')} AS last
+    FROM session_model_usage u ORDER BY u.session_id, ${order.join(', ')}`).all();
+  const bySession = Map.groupBy(rows.filter(row => hasId(row.session)), row => row.session);
+  for (const [session, group] of bySession) {
+    // Without readable totals nothing says what the table holds beyond them.
+    const totalsOf = totals.get(session);
+    if (!totalsOf) continue;
+    const seen = new Map();
+    const parts = [];
+    for (const row of group) {
+      const model = named(row.model);
+      const key = JSON.stringify([row.task, model]);
+      const index = seen.get(key) ?? 0;
+      seen.set(key, index + 1);
+      try { parts.push({ ...row, model, index, tokens: counters(row), added: zero() }); }
+      catch { out.diagnostics.invalidRecords++; }
+    }
+    const tasks = parts.filter(part => part.task);
+    const main = parts.filter(part => !part.task);
+    for (const kind of TOKEN_KEYS) {
+      const sum = list => list.reduce((value, part) => value + part.tokens[kind], 0);
+      const beyond = Math.max(0, sum(parts) - totalsOf.tokens[kind]);
+      const onTasks = Math.min(beyond, sum(tasks));
+      share(tasks, kind, onTasks);
+      share(main, kind, beyond - onTasks);
+    }
+    for (const part of parts) {
+      if (!total(part.added)) continue;
+      const time = when(part.first) ?? when(part.last) ?? totalsOf.dated();
+      if (time === null) { out.diagnostics.invalidRecords++; continue; }
+      // A recorded cost is the bill for the whole row, so it is kept only when the whole row is counted.
+      const entire = TOKEN_KEYS.every(kind => part.added[kind] === part.tokens[kind]);
+      addUsage(out, { agent: 'hermes', session, identity: ['model-usage', session, part.task, part.model, part.index],
+        model: part.model, time, tokens: part.added }, { aggregate: true, ...(entire ? bill(part.cost) : {}) });
+    }
+  }
 }
 
 const real = name => `CASE WHEN typeof(${name}) IN ('integer','real','text') THEN CAST(${name} AS REAL) END`;
@@ -196,21 +293,45 @@ async function database(path, out) {
     // Only counters, the model name, the start time and the cost leave SQLite:
     // titles and prompts are never selected.
     const rows = db.prepare(`SELECT ${text('id')} AS id, ${text('model')} AS model, ${number('started_at')} AS started,
-      ${number('input_tokens')} AS input, ${number('output_tokens')} AS output,
+      ${number('ended_at')} AS ended, ${number('last_activity_at')} AS active,
+      ${number('input_tokens')} AS input, ${number('output_tokens')} AS output, ${number('reasoning_tokens')} AS reasoning,
       ${number('cache_read_tokens')} AS cacheRead, ${number('cache_write_tokens')} AS cacheWrite,
       ${number('actual_cost_usd')} AS cost FROM sessions`);
-    for (const row of rows.iterate()) consume(row, out);
-    messages(db, table('messages'), columns, out);
+    const stored = table('messages');
+    // Asked only for a session whose own times are unusable.
+    const first = stored.has('session_id') && stored.has('timestamp')
+      ? db.prepare(`SELECT MIN(CASE WHEN ${real('timestamp')} > 0 THEN ${real('timestamp')} END) AS at FROM messages WHERE session_id = ?`)
+      : null;
+    const firstMessage = id => (first && hasId(id) ? first.get(id)?.at : null);
+    const totals = new Map();
+    for (const row of rows.iterate()) consume(row, out, firstMessage, totals);
+    attribute(db, table('session_model_usage'), totals, out);
+    messages(db, stored, columns, out);
   } catch { out.diagnostics.unreadableFiles++; }
   finally { db?.close(); }
 }
 
-// <home>/state.db holds one row of running totals per session, so a session is
-// one usage record dated at the moment it started. Its messages table gives the
-// tool calls and the thank-yous.
-export async function scanHermes(root, out) {
-  const entries = await children(root, out.diagnostics);
+async function store(folder, out) {
+  const entries = await children(folder, out.diagnostics);
   if (!entries.some(entry => entry.isFile() && entry.name === 'state.db')) return;
   out.diagnostics.files++;
-  await database(join(root, 'state.db'), out);
+  await database(join(folder, 'state.db'), out);
+}
+
+// The folders below `folder` whose names Hermes did not hide with a dot.
+async function subfolders(folder, diagnostics) {
+  return (await children(folder, diagnostics))
+    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.')).map(entry => join(folder, entry.name));
+}
+
+// <home>/state.db holds one row of running totals per session, its
+// session_model_usage table the auxiliary calls those totals leave out, and
+// its messages table the tool calls and the thank-yous. Each profile is a home of its own
+// under profiles/. `hermes backup` and `hermes update` keep whole copies of a
+// home's state.db under state-snapshots/<id>/, which may still hold sessions
+// pruned since; a session found in several stores is one session.
+export async function scanHermes(root, out) {
+  for (const home of [root, ...await subfolders(join(root, 'profiles'), out.diagnostics)]) {
+    for (const folder of [home, ...await subfolders(join(home, 'state-snapshots'), out.diagnostics)]) await store(folder, out);
+  }
 }

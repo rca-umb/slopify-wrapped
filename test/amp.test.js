@@ -39,11 +39,12 @@ test('Amp reads a ledger thread: fresh tokens from the ledger, cache counts from
   await thread(root, 'T-ledger.json', { ...wrapping, id: 'T-ledger', usageLedger: { events: [
     { id: 'e1', timestamp: '2026-01-30T23:30:00.000Z', model: 'claude-sonnet-4-20250514', credits: 1.25, operationType: 'inference',
       tokens: { input: 1200, output: 340 }, fromMessageId: 0, toMessageId: 1 },
-    // A time written with an offset; a total larger than its parts adds nothing.
+    // A time written with an offset. The total is larger than the fresh counts and
+    // no reply gives the cache, so the rest is cache, split like the thread's.
     { id: 'e2', timestamp: '2026-01-31T10:00:00+09:00', model: 'gpt-5', tokens: { input: 900, output: 120, total: 1500 } },
     // Only the reply's cache counts are known.
     { id: 'e3', timestamp: '2026-01-31T12:00:00Z', model: 'anthropic/claude-sonnet-4-5', tokens: { total: 20 }, toMessageId: 3 },
-    // A grand total alone cannot be split into input and output.
+    // A grand total alone is split like the thread's other entries.
     { id: 'e4', timestamp: '2026-02-14T08:00:00.000Z', model: 'gpt-5', tokens: { total: 345 } },
     { id: 'e5', timestamp: '2026-02-14T08:00:00.000Z', model: 'gpt-5', tokens: { input: 0, output: 0 } },
     { id: 'e6', timestamp: '2026-02-14T08:00:00.000Z', model: 'gpt-5', tokens: privateText },
@@ -61,17 +62,19 @@ test('Amp reads a ledger thread: fresh tokens from the ledger, cache counts from
   const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
   assert.deepEqual(shape(events), [
     ['claude-sonnet-4-20250514', '2026-01-30T23:30:00.000Z', { input: 1200, cacheRead: 7000, cacheWrite: 500, output: 340 }],
-    ['gpt-5', '2026-01-31T01:00:00.000Z', { input: 900, cacheRead: 0, cacheWrite: 0, output: 120 }],
+    ['gpt-5', '2026-01-31T01:00:00.000Z', { input: 900, cacheRead: 468, cacheWrite: 12, output: 120 }],
     ['claude-sonnet-4-5', '2026-01-31T12:00:00.000Z', { input: 0, cacheRead: 12_000, cacheWrite: 0, output: 0 }],
-    // No model is written; a message number that is not a number points at nothing.
+    ['gpt-5', '2026-02-14T08:00:00.000Z', { input: 32, cacheRead: 299, cacheWrite: 7, output: 7 }],
+    // No model is written. The message number written as text points at the
+    // reply whose cache counts e1 already took, so it brings none.
     ['unknown', '2026-02-14T09:00:00.000Z', { input: 7, cacheRead: 0, cacheWrite: 0, output: 1 }],
   ]);
   assert.ok(events.every(event => event.agent === 'amp' && event.sessionId === hash('amp', 'T-ledger') && event.machineId === 'local-machine'));
-  assert.equal(new Set(events.map(event => event.id)).size, 4);
+  assert.equal(new Set(events.map(event => event.id)).size, 5);
   // Credits are Amp's own unit, not dollars.
   assert.ok(events.every(event => !('recordedUsd' in event) && !('credits' in event)));
   assert.deepEqual([toolEvents, activityEvents], [[], []]);
-  assert.deepEqual([diagnostics.files, diagnostics.invalidRecords], [1, 1]);
+  assert.deepEqual([diagnostics.files, diagnostics.invalidRecords], [1, 0]);
 });
 
 test('Amp reads usage from replies when a thread has no ledger', async t => {
@@ -88,11 +91,14 @@ test('Amp reads usage from replies when a thread has no ledger', async t => {
     said('assistant', { messageId: 5, usage: privateText }),
     said('assistant', { messageId: 6 }),
     privateText,
-    // Unusable: a total alone, no time, a time without a zone, a number for a time, and counts that are not counts.
+    // A total alone is split like the thread's other replies.
     said('assistant', { messageId: 7, usage: { model: 'gpt-5', totalTokens: 345, timestamp: '2026-01-19T11:46:00Z' } }),
+    // No time, or a time without a zone: the nearest earlier one stands in.
     said('assistant', { messageId: 8, usage: { model: 'gpt-5', inputTokens: 9 } }),
     said('assistant', { messageId: 9, usage: { model: 'gpt-5', inputTokens: 9, timestamp: '2026-01-19T11:47:00' } }),
+    // Milliseconds since 1970.
     said('assistant', { messageId: 10, usage: { model: 'gpt-5', inputTokens: 9, timestamp: 1_768_823_220_000 } }),
+    // A count that is not a count is none; the rest of the reply still counts, if there is any.
     said('assistant', { messageId: 11, usage: { model: 'gpt-5', inputTokens: -4, outputTokens: 1, timestamp: '2026-01-19T11:48:00Z' } }),
     said('assistant', { messageId: 12, usage: { model: 'gpt-5', inputTokens: 1.5, timestamp: '2026-01-19T11:48:00Z' } }),
     said('assistant', { messageId: 13, usage: { model: 'gpt-5', inputTokens: '12', timestamp: '2026-01-19T11:48:00Z' } }),
@@ -102,12 +108,17 @@ test('Amp reads usage from replies when a thread has no ledger', async t => {
     ['claude-haiku-4-5-20251001', '2026-01-19T11:42:10.652Z', { input: 10, cacheRead: 11_372, cacheWrite: 986, output: 178 }],
     ['gpt-5.2', '2026-01-19T11:43:00.000Z', { input: 5, cacheRead: 0, cacheWrite: 0, output: 42 }],
     ['unknown', '2026-01-19T11:44:00.123Z', { input: 1, cacheRead: 0, cacheWrite: 0, output: 2 }],
+    ['gpt-5', '2026-01-19T11:46:00.000Z', { input: 1, cacheRead: 312, cacheWrite: 26, output: 6 }],
+    ['gpt-5', '2026-01-19T11:46:00.000Z', { input: 9, cacheRead: 0, cacheWrite: 0, output: 0 }],
+    ['gpt-5', '2026-01-19T11:46:00.000Z', { input: 9, cacheRead: 0, cacheWrite: 0, output: 0 }],
+    ['gpt-5', '2026-01-19T11:47:00.000Z', { input: 9, cacheRead: 0, cacheWrite: 0, output: 0 }],
+    ['gpt-5', '2026-01-19T11:48:00.000Z', { input: 0, cacheRead: 0, cacheWrite: 0, output: 1 }],
   ]);
   assert.ok(events.every(event => event.sessionId === hash('amp', 'T-messages') && !('recordedUsd' in event)));
-  assert.equal(diagnostics.invalidRecords, 7);
+  assert.equal(diagnostics.invalidRecords, 2);
 });
 
-test('Amp reads the ledger alone when it has entries, and the replies when it has none', async t => {
+test('Amp reads the replies a ledger does not cover, and the replies alone when it has no entries', async t => {
   const root = await tree(t);
   const reply = said('assistant', { usage: { model: 'claude-haiku-4-5-20251001', inputTokens: 99, outputTokens: 99, timestamp: '2026-01-19T11:42:10.652Z' } });
   await thread(root, 'T-both.json', { id: 'T-both', messages: [reply],
@@ -116,11 +127,78 @@ test('Amp reads the ledger alone when it has entries, and the replies when it ha
     await thread(root, `${name}.json`, { id: name, usageLedger, messages: [reply] });
   }
   const { events, diagnostics } = await scan(root);
-  const seen = Object.fromEntries(events.map(event => [event.sessionId, [event.model, event.tokens.input]]));
-  assert.equal(events.length, 5);
-  assert.deepEqual(seen[hash('amp', 'T-both')], ['gpt-5', 1]);
-  for (const name of ['T-bare', 'T-text', 'T-empty', 'T-odd']) assert.deepEqual(seen[hash('amp', name)], ['claude-haiku-4-5-20251001', 99], name);
+  const seen = name => events.filter(event => event.sessionId === hash('amp', name)).map(event => [event.model, event.tokens.input]);
+  assert.equal(events.length, 6);
+  assert.deepEqual(seen('T-both'), [['gpt-5', 1], ['claude-haiku-4-5-20251001', 99]]);
+  for (const name of ['T-bare', 'T-text', 'T-empty', 'T-odd']) assert.deepEqual(seen(name), [['claude-haiku-4-5-20251001', 99]], name);
   assert.deepEqual([diagnostics.files, diagnostics.invalidRecords], [5, 0]);
+});
+
+test('Amp counts a call that is in both the ledger and the replies once', async t => {
+  const root = await tree(t);
+  const at = minute => `2026-05-01T10:0${minute}:00Z`;
+  await thread(root, 'T-mixed.json', { id: 'T-mixed', usageLedger: { events: [
+    // A message number written as text points at its reply all the same.
+    { id: 'e1', timestamp: at(1), model: 'gpt-5', tokens: { input: 100, output: 10 }, toMessageId: 'm1' },
+    { id: 'e2', timestamp: at(2), model: 'gpt-5', tokens: { input: 200, output: 20 } },
+  ] }, messages: [
+    said('assistant', { messageId: 'm1', usage: { model: 'gpt-5', inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 50, cacheCreationInputTokens: 5, timestamp: at(1) } }),
+    // Points at no reply, but has an entry's fresh counts: the same call.
+    said('assistant', { messageId: 'm2', usage: { model: 'gpt-5', inputTokens: 200, outputTokens: 20, timestamp: at(2) } }),
+    // Written after the ledger stopped: a call of its own.
+    said('assistant', { messageId: 'm3', usage: { model: 'gpt-5', inputTokens: 300, outputTokens: 30, cacheReadInputTokens: 70, timestamp: at(3) } }),
+  ] });
+  const { events } = await scan(root);
+  assert.deepEqual(shape(events), [
+    ['gpt-5', '2026-05-01T10:01:00.000Z', { input: 100, cacheRead: 50, cacheWrite: 5, output: 10 }],
+    ['gpt-5', '2026-05-01T10:02:00.000Z', { input: 200, cacheRead: 0, cacheWrite: 0, output: 20 }],
+    ['gpt-5', '2026-05-01T10:03:00.000Z', { input: 300, cacheRead: 70, cacheWrite: 0, output: 30 }],
+  ]);
+  assert.equal(events[2].id, hash('amp', ['T-mixed', 'message', 'm3']));
+});
+
+test('Amp counts a total above its parts as the part the record does not name', async t => {
+  const root = await tree(t);
+  await thread(root, 'T-over.json', { id: 'T-over', messages: [
+    // Its cache counts are named, so the rest is output it does not list.
+    said('assistant', { messageId: 1, usage: { model: 'gpt-5', inputTokens: 10, outputTokens: 5, cacheReadInputTokens: 80, totalTokens: 120, timestamp: '2026-05-02T10:00:00Z' } }),
+    // No cache counts beside it, and none anywhere else that says read or written: read.
+    said('assistant', { messageId: 2, usage: { model: 'gpt-5', inputTokens: 10, outputTokens: 5, totalTokens: 60, timestamp: '2026-05-02T10:01:00Z' } }),
+  ] });
+  // A bare total whose thread has nothing else to split it by takes its model's mix in the folder.
+  await thread(root, 'T-bare.json', { id: 'T-bare', messages: [
+    said('assistant', { messageId: 1, usage: { model: 'gpt-5', totalTokens: 100, timestamp: '2026-05-02T11:00:00Z' } }),
+  ] });
+  await thread(root, 'T-unknown.json', { id: 'T-unknown', messages: [
+    said('assistant', { messageId: 1, usage: { model: 'brand-new', totalTokens: 100, timestamp: '2026-05-02T12:00:00Z' } }),
+  ] });
+  const { events, diagnostics } = await scan(root);
+  const sessions = { [hash('amp', 'T-over')]: 'over', [hash('amp', 'T-bare')]: 'bare', [hash('amp', 'T-unknown')]: 'unknown' };
+  assert.deepEqual(events.map(event => [sessions[event.sessionId], event.tokens]).sort((a, b) => a[0].localeCompare(b[0])), [
+    ['bare', { input: 18, cacheRead: 73, cacheWrite: 0, output: 9 }],
+    ['over', { input: 10, cacheRead: 80, cacheWrite: 0, output: 30 }],
+    ['over', { input: 10, cacheRead: 45, cacheWrite: 0, output: 5 }],
+    // Nothing to split by: all input.
+    ['unknown', { input: 100, cacheRead: 0, cacheWrite: 0, output: 0 }],
+  ]);
+  assert.equal(diagnostics.invalidRecords, 0);
+});
+
+test('Amp gives a record without a usable time its nearest neighbour\'s, and drops it only when the thread has none', async t => {
+  const root = await tree(t);
+  const reply = (messageId, timestamp) => said('assistant', { messageId, usage: { model: 'gpt-5', inputTokens: messageId, outputTokens: 1, ...(timestamp ? { timestamp } : {}) } });
+  await thread(root, 'T-times.json', { id: 'T-times', messages: [
+    reply(1), reply(2, 'yesterday'),
+    // A message without usage still has a time to lend.
+    said('user', { messageId: 3, timestamp: '2026-05-03T09:00:00Z' }),
+    reply(4), reply(5, '2026-05-03T10:00:00Z'), reply(6),
+  ] });
+  await thread(root, 'T-timeless.json', { id: 'T-timeless', messages: [reply(1), reply(2, 'yesterday')] });
+  const { events, diagnostics } = await scan(root);
+  assert.deepEqual(events.map(event => [event.tokens.input, event.timestamp]), [
+    [1, '2026-05-03T09:00:00.000Z'], [2, '2026-05-03T09:00:00.000Z'], [4, '2026-05-03T09:00:00.000Z'],
+    [5, '2026-05-03T10:00:00.000Z'], [6, '2026-05-03T10:00:00.000Z']]);
+  assert.equal(diagnostics.invalidRecords, 2);
 });
 
 test('Amp counts a call once across rescans and copied folders, and keeps threads apart', async t => {
@@ -163,17 +241,20 @@ test('Amp skips files that are not usable threads and says so', async t => {
   await thread(root, 'T-truncated.json', '{"id":"T-truncated","usageLedger":{"events":[{"id":"e1","timest');
   await thread(root, 'T-number.json', '7');
   await thread(root, 'T-list.json', [{ id: 'T-list', messages: [{ role: 'assistant', usage }] }]);
-  // Usage that belongs to no thread is not counted; a file with none is simply not a thread.
+  // Without an ID of its own a thread is named for its file. Usage in a file
+  // named for no thread is not counted; a file with none is simply not a thread.
   await thread(root, 'T-anonymous.json', { messages: [{ role: 'assistant', messageId: 1, usage }] });
   await thread(root, 'T-blank-id.json', { id: '  ', usageLedger: { events: [{ id: 'e1', timestamp: '2026-04-01T00:00:00Z', model: 'gpt-5', tokens: { total: 9 } }] } });
+  await thread(root, 'unnamed.json', { messages: [{ role: 'assistant', messageId: 1, usage }] });
   await thread(root, 'T-nothing.json', { messages: [{ role: 'assistant', model: 'gpt-5', usage: privateText }, { role: 'user', usage: { inputTokens: 5 } }] });
   await thread(root, 'T-idle.json', { id: 'T-idle', messages: [] });
   await thread(root, 'notes.txt', privateText);
   await writeFile(join(root, 'secrets.json'), JSON.stringify({ apiKey: privateText, id: 'T-x', messages: [{ role: 'assistant', usage }] }));
   const { events, diagnostics } = await scan(root);
-  assert.deepEqual(events.map(event => event.sessionId).sort(), [hash('amp', 'T-good'), hash('amp', 'T-nested')].sort());
-  assert.deepEqual(diagnostics, { files: 9, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 1,
-    unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 4 });
+  assert.deepEqual(events.map(event => [event.sessionId, event.tokens.input]).sort(),
+    [[hash('amp', 'T-good'), 10], [hash('amp', 'T-nested'), 10], [hash('amp', 'T-anonymous'), 10], [hash('amp', 'T-blank-id'), 9]].sort());
+  assert.deepEqual(diagnostics, { files: 10, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 1,
+    unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 3 });
 });
 
 test('Amp treats a missing data folder as nothing to read', async t => {

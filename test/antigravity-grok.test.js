@@ -143,33 +143,42 @@ test('Antigravity model labels resolve to one name per model, and unknown ones s
   }
 });
 
-test('Antigravity falls back to the conversation start for undated rows and skips what it cannot read', async t => {
+test('Antigravity dates undated rows by their neighbours or the conversation start, counts step-only databases, and skips what it cannot read', async t => {
   const root = await tree(t);
   const dir = join(root, 'conversations');
   await conversation(join(dir, 'dated-by-start.db'), { started: second + 9,
     generations: [[1, { modelId: 246, row: { input: 4, output: 2 } }], [2, Uint8Array.from([0x0a, 0x7f, 0x01])],
       [3, { label: 'MODEL_PLACEHOLDER_M9999', row: { input: 1, output: 1, response: 'x' } }], [4, { label: 'Gemini 3 Pro' }]] });
   await conversation(join(dir, 'undated.db'), { generations: [[1, { label: 'Gemini 3 Pro', row: { input: 9, output: 9 } }]] });
+  // An undated row between dated ones takes the time of the one before it; a first undated row, the one after it.
+  await conversation(join(dir, 'neighbours.db'), { started: second, generations: [
+    [1, { label: 'Gemini 3 Pro', row: { input: 21, output: 1, response: 'n1' } }],
+    [2, { label: 'Gemini 3 Pro', time: second + 20, row: { input: 22, output: 1, response: 'n2' } }],
+    [3, { label: 'Gemini 3 Pro', row: { input: 23, output: 1, response: 'n3' } }],
+    [4, { label: 'Gemini 3 Pro', time: second + 40, row: { input: 24, output: 1, response: 'n4' } }]] });
   await writeFile(join(dir, 'empty.db'), '');
   const summaries = new DatabaseSync(join(dir, 'conversation_summaries.db'));
   summaries.exec('CREATE TABLE summaries (id TEXT, text TEXT)');
   summaries.close();
+  // Steps with no generations still carry their usage.
   const orphan = new DatabaseSync(join(dir, 'steps-only.db'));
   orphan.exec('CREATE TABLE steps (idx INTEGER, metadata BLOB)');
+  orphan.prepare('INSERT INTO steps VALUES (?,?)').run(1, stepRow({ label: 'gemini-3-flash-agent', time: second + 30, row: { input: 6, output: 3, response: 's1' } }));
   orphan.close();
   await writeFile(join(dir, 'notes.txt'), privateText);
   const { events, diagnostics } = await scan({ antigravityDirs: [root] });
-  assert.deepEqual(events.map(event => [event.model, event.timestamp, event.tokens.input]).sort((a, b) => b[2] - a[2]),
-    [['gemini-2.5-pro', iso(9), 4], ['unknown', iso(9), 1]]);
-  // One undecodable row and one row with no time anywhere; one database with steps but no generations.
+  assert.deepEqual(events.map(event => [event.model, event.timestamp, event.tokens.input]).sort((a, b) => b[2] - a[2]), [
+    ['gemini-3-pro-preview', iso(40), 24], ['gemini-3-pro-preview', iso(20), 23], ['gemini-3-pro-preview', iso(20), 22],
+    ['gemini-3-pro-preview', iso(20), 21], ['gemini-3.5-flash', iso(30), 6], ['gemini-2.5-pro', iso(9), 4], ['unknown', iso(9), 1]]);
+  // One undecodable row and one row with no time anywhere in its database.
   assert.equal(diagnostics.invalidRecords, 2);
-  assert.equal(diagnostics.unsupportedLogFiles, 1);
-  assert.equal(diagnostics.files, 5);
+  assert.equal(diagnostics.unsupportedLogFiles, 0);
+  assert.equal(diagnostics.files, 6);
 
   await writeFile(join(dir, 'broken.db'), 'this is not a database');
   const broken = await scan({ antigravityDirs: [root] }, { clean: false });
   assert.equal(broken.diagnostics.unreadableFiles, 1);
-  assert.equal(broken.events.length, 2);
+  assert.equal(broken.events.length, 7);
 });
 
 const turn = ({ session = 's1', event, at, seconds = second, usage: row, extra = {} }) => ({ timestamp: seconds, method: '_x.ai/session/update',
@@ -211,14 +220,14 @@ test('Grok Build splits a turn by model, takes cache out of the prompt count and
   assert.equal(agentLabel('grok'), 'Grok Build');
 });
 
-test('Grok Build counts a copied turn once, leaves subagent sessions to their parent and distrusts partial costs', async t => {
+test('Grok Build counts a copied turn once, leaves subagent sessions to their parent and floors partial costs', async t => {
   const root = await tree(t);
   const row = { inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, modelUsage: { 'grok-4.7-build-fast': { inputTokens: 1_000_000, outputTokens: 100_000 } } };
   await session(root, 'parent', [
     turn({ session: 'parent', event: 'e1', usage: row }),
     // No model breakdown: the session's own model applies. The total's cost is used.
     turn({ session: 'parent', event: 'e2', seconds: second + 60, usage: { inputTokens: 10, outputTokens: 5, costUsdTicks: 50_000_000 } }),
-    // A cost Grok flagged as a partial sum, and one on a turn it flagged incomplete, are estimates' business.
+    // A cost Grok flagged as a partial sum is a floor under the estimate; one on a turn it flagged incomplete is the estimate's business.
     turn({ session: 'parent', event: 'e3', seconds: second + 120, usage: { inputTokens: 1_000_000, outputTokens: 0, modelUsage: { 'grok-4.5': { inputTokens: 1_000_000, outputTokens: 0, costUsdTicks: 5, costIsPartial: true } } } }),
     turn({ session: 'parent', event: 'e4', seconds: second + 180, usage: { inputTokens: 1_000_000, outputTokens: 0, usageIsIncomplete: true, costUsdTicks: 7, modelUsage: { 'grok-4.3': { inputTokens: 1_000_000, outputTokens: 0, costUsdTicks: 7 } } } }),
     // A turn that prices only its total shares it across its models.
@@ -229,29 +238,64 @@ test('Grok Build counts a copied turn once, leaves subagent sessions to their pa
   // A fork starts from a copy of the conversation, under the same event.
   await session(root, 'fork', [turn({ session: 'fork', event: 'e1', usage: row }), turn({ session: 'fork', event: 'f1', seconds: second + 300, usage: row })]);
   await session(root, 'child', [turn({ session: 'child', event: 'c1', usage: row })]);
-  // Without an event ID the turn is identified by where and when it happened.
+  // Without an event ID the turn is identified by where and when it happened;
+  // one with no time takes the time of the update before it.
   await session(root, 'old', [turn({ session: 'old', seconds: second + 400, usage: row }), turn({ session: 'old', seconds: second + 400, usage: row }),
     turn({ session: 'old', seconds: 0, usage: row })]);
   const { events, diagnostics } = await scan({ grokDirs: [root] });
-  const seen = events.map(event => [event.model, event.timestamp, event.recordedUsd === undefined ? null : Number(event.recordedUsd.toFixed(6)), estimateUsd(event)]);
+  const old = events.filter(event => event.sessionId === hash('grok', 'old'));
+  assert.deepEqual(old.map(event => event.timestamp), [iso(400), iso(400)]);
+  const seen = events.filter(event => !old.includes(event))
+    .map(event => [event.model, event.timestamp, event.recordedUsd === undefined ? null : Number(event.recordedUsd.toFixed(6)), estimateUsd(event)]);
   assert.deepEqual(seen.map(row => row.slice(0, 3)), [
-    ['grok-4.7-fast', iso(0), null], ['grok-4.5', iso(60), 0.005], ['grok-4.5', iso(120), null], ['grok-4.3', iso(180), null],
-    ['grok-4.6', iso(240), 1.5], ['grok-4.7', iso(240), 1.5], ['grok-4.7-fast', iso(300), null], ['grok-4.7-fast', iso(400), null],
+    ['grok-4.7-fast', iso(0), null], ['grok-4.5', iso(60), 0.005], ['grok-4.5', iso(120), 2], ['grok-4.3', iso(180), null],
+    ['grok-4.6', iso(240), 1.5], ['grok-4.7', iso(240), 1.5], ['grok-4.7-fast', iso(300), null],
   ]);
   // Estimates use the base rates: $4 in and $12 out per million for Grok 4.7 Fast.
   assert.equal(seen[0][3], 4 + 1.2);
   assert.equal(seen[2][3], 2);
   assert.equal(seen[3][3], 1.25);
   assert.equal(events.filter(event => event.sessionId === hash('grok', 'child')).length, 0);
-  assert.equal(diagnostics.invalidRecords, 1);
+  assert.equal(diagnostics.invalidRecords, 0);
+});
+
+test('Grok Build counts a subagent whose parent turn never completed, what a turn holds beyond its models, and a partial cost above the estimate', async t => {
+  const root = await tree(t);
+  await session(root, 'parent', [
+    // A child's turn relayed into the parent's own file is still the child's.
+    turn({ session: 'child', event: 'c1', seconds: second - 30, usage: { inputTokens: 70, outputTokens: 7 } }),
+    // The turn's totals hold 500 more input and 50 more output than its models.
+    turn({ session: 'parent', event: 'p1', usage: { inputTokens: 1500, outputTokens: 150, cachedReadTokens: 400,
+      modelUsage: { 'grok-4.5-build': { inputTokens: 1000, outputTokens: 100, cachedReadTokens: 400, costUsdTicks: 9_000_000_000, costIsPartial: true } } } }),
+    // Then a turn that was cut off: no turn_completed.
+    { timestamp: second + 100, params: { sessionId: 'parent', update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: privateText } } } },
+    turn({ session: 'child', event: 'c2', seconds: second + 110, usage: { inputTokens: 80, outputTokens: 8 } }),
+  ], { 'summary.json': { current_model_id: 'grok-4.7-build-fast' },
+    'subagents/a1/meta.json': { parent_session_id: 'parent', child_session_id: 'child' } });
+  await session(root, 'child', [
+    // Included in the parent's completed turn.
+    turn({ session: 'child', event: 'c1', seconds: second - 30, usage: { inputTokens: 70, outputTokens: 7 } }),
+    // Run during the turn that never completed.
+    turn({ session: 'child', event: 'c2', seconds: second + 110, usage: { inputTokens: 80, outputTokens: 8 } }),
+  ], { 'summary.json': { current_model_id: 'grok-4.5-build' } });
+  const { events } = await scan({ grokDirs: [root] });
+  assert.deepEqual(events.map(event => [event.sessionId === hash('grok', 'child'), event.model, event.tokens]), [
+    [false, 'grok-4.5', { input: 600, cacheRead: 400, cacheWrite: 0, output: 100 }],
+    [false, 'grok-4.7-fast', { input: 500, cacheRead: 0, cacheWrite: 0, output: 50 }],
+    [true, 'grok-4.5', { input: 80, cacheRead: 0, cacheWrite: 0, output: 8 }],
+  ].sort((a, b) => events.findIndex(e => e.model === a[1] && (e.sessionId === hash('grok', 'child')) === a[0])
+    - events.findIndex(e => e.model === b[1] && (e.sessionId === hash('grok', 'child')) === b[0])));
+  // The partial cost ($0.90) is above the list price for those tokens, so it stands.
+  assert.equal(events.find(event => event.model === 'grok-4.5' && event.tokens.input === 600).recordedUsd, 0.9);
+  assert.equal(events.find(event => event.model === 'grok-4.7-fast').recordedUsd, undefined);
 });
 
 test('Grok Build names and prompt counts are normalized', () => {
   assert.deepEqual(['grok-4.5-build', 'grok-4.7-build-fast', 'grok-build-0.1', 'grok-4.5', 'claude-fable-5-2', undefined].map(grokModel),
     ['grok-4.5', 'grok-4.7-fast', 'grok-build-0.1', 'grok-4.5', 'claude-fable-5-2', undefined]);
-  // Cache counts larger than the prompt they belong to are capped by it.
+  // Cache counts larger than the prompt they would sit inside are buckets of their own.
   assert.deepEqual(grokTokens({ inputTokens: 100, outputTokens: 7, cachedReadTokens: 90, cacheCreationTokens: 40 }),
-    { input: 0, cacheRead: 90, cacheWrite: 10, output: 7 });
+    { input: 100, cacheRead: 90, cacheWrite: 40, output: 7 });
   assert.throws(() => grokTokens({ inputTokens: 1.5 }));
 });
 

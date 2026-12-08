@@ -1,7 +1,7 @@
 import { stat } from 'node:fs/promises';
 import { copilotDatabaseEvent, canonicalizeCopilot } from './adapters/copilot.js';
 
-export async function readCopilotDatabase(path, { machineId, diagnostics, excludedSessions }) {
+export async function readCopilotDatabase(path, { machineId, diagnostics }) {
   try { if (!(await stat(path)).isFile()) return []; }
   catch (error) {
     if (error.code !== 'ENOENT') diagnostics.copilotDatabaseErrors++;
@@ -21,18 +21,12 @@ export async function readCopilotDatabase(path, { machineId, diagnostics, exclud
       cache_read_tokens, cache_write_tokens, reasoning_tokens, created_at
       FROM assistant_usage_events ORDER BY session_id, created_at, turn_index, rowid`);
     for (const row of statement.iterate()) {
-      try {
-        const event = copilotDatabaseEvent(row);
-        if (!excludedSessions.has(event.sessionId)) events.push({ ...event, machineId });
-      } catch { diagnostics.invalidRecords++; }
+      try { events.push({ ...copilotDatabaseEvent(row), machineId }); }
+      catch { diagnostics.invalidRecords++; }
     }
   } catch {
-    // Partial reads are not a reliable snapshot. Do not leak SQL, paths, or data.
+    // Keep the calls read before the failure. Do not leak SQL, paths, or data.
     diagnostics.copilotDatabaseErrors++;
-    return [];
   } finally { database?.close(); }
-  const sessions = new Set(events.map(event => event.sessionId));
-  for (const session of sessions) excludedSessions.add(session);
-  diagnostics.copilotDatabaseSessions += sessions.size;
   return canonicalizeCopilot(events);
 }

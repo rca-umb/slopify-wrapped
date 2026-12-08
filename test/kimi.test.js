@@ -76,14 +76,17 @@ test('Kimi CLI reads the four buckets and the fractional clock from old wire log
   assert.deepEqual(diagnostics, { files: 1, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 1, unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 });
 });
 
-test('Kimi Code counts turn records only and files every agent under its session', async t => {
+test('Kimi Code counts every usage record and files every agent under its session', async t => {
   const root = await tree(t);
   await put(root, 'sessions/workspace/session-b/agents/agent-1/wire.jsonl', [
     record({ inputOther: 3064, output: 76, inputCacheRead: 14848, inputCacheCreation: 0 }, { at: 1782113184943 }),
-    // The running total of the session repeats the turns before it.
+    // A record outside a turn that holds everything before it would be a running total: only what is beyond that counts.
     record({ inputOther: 5000, output: 200, inputCacheRead: 20000, inputCacheCreation: 100 }, { at: 1782113185000, scope: 'session' }),
-    record({ inputOther: 1, output: 1 }, { at: 1782113185001, scope: null }),
-    { type: 'usage.record', model: 'kimi-k2', usageScope: 'turn', usage: null, time: 1782113185002 },
+    // Requests outside a turn: compaction, a prediction, and a record written before scopes.
+    record({ inputOther: 900, output: 40 }, { at: 1782113185001, scope: 'session' }),
+    record({ inputOther: 30, output: 3 }, { at: 1782113185002, scope: 'prediction' }),
+    record({ inputOther: 1, output: 1 }, { at: 1782113185003, scope: null }),
+    { type: 'usage.record', model: 'kimi-k2', usageScope: 'turn', usage: null, time: 1782113185004 },
   ]);
   await put(root, 'sessions/workspace/session-b/agents/agent-2/wire.jsonl', [
     record({ inputOther: 10, output: 2, inputCacheCreation: 5 }, { at: 1782113186000, model: 'kimi-code/kimi-k2' }),
@@ -95,6 +98,10 @@ test('Kimi Code counts turn records only and files every agent under its session
   const { events, diagnostics } = await scan(root);
   assert.deepEqual(events.map(shape), [
     ['kimi-for-coding', '2026-06-22T07:26:24.943Z', { input: 3064, cacheRead: 14848, cacheWrite: 0, output: 76 }],
+    ['kimi-for-coding', '2026-06-22T07:26:25.000Z', { input: 1936, cacheRead: 5152, cacheWrite: 100, output: 124 }],
+    ['kimi-for-coding', '2026-06-22T07:26:25.001Z', { input: 900, cacheRead: 0, cacheWrite: 0, output: 40 }],
+    ['kimi-for-coding', '2026-06-22T07:26:25.002Z', { input: 30, cacheRead: 0, cacheWrite: 0, output: 3 }],
+    ['kimi-for-coding', '2026-06-22T07:26:25.003Z', { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }],
     ['kimi-k2', '2026-06-22T07:26:26.000Z', { input: 10, cacheRead: 0, cacheWrite: 5, output: 2 }],
     ['claude-sonnet-4-5', '2026-06-22T07:26:27.000Z', { input: 11, cacheRead: 0, cacheWrite: 0, output: 2 }],
     ['kimi-for-coding', '2026-06-22T07:26:28.000Z', { input: 12, cacheRead: 0, cacheWrite: 0, output: 2 }],
@@ -102,6 +109,8 @@ test('Kimi Code counts turn records only and files every agent under its session
     ['unknown', '2026-06-22T07:26:30.000Z', { input: 14, cacheRead: 0, cacheWrite: 0, output: 2 }],
   ]);
   assert.ok(events.every(event => event.sessionId === hash('kimi-cli', 'session-b')));
+  // Only the running total's surplus stands for many requests.
+  assert.deepEqual(events.map(event => event.aggregate === true), [false, true, false, false, false, false, false, false, false, false]);
   assert.deepEqual([diagnostics.files, diagnostics.invalidRecords], [2, 0]);
 });
 
@@ -116,21 +125,25 @@ test('Kimi files a log that names no model under the plan name, whatever the con
   }
 });
 
-test('Kimi reads an unusable count as zero and skips records it cannot add up or date', async t => {
+test('Kimi reads an unusable count as zero, dates a record by its neighbours, and skips what it cannot add up', async t => {
   const root = await tree(t);
+  const reply = { inputOther: 10, output: 2 };
   await put(root, 'sessions/group/s/wire.jsonl', [
-    // Each of these is the right kind of record but cannot be used.
+    // The right kind of record, but nothing in it can be added up.
     '{"type":"usage.record","model":"kimi-k2","usageScope":"turn","usage":{"inputOther":18446744073709551615,"output":1},"time":1770983427000}',
     record(privateText),
     record([1, 2]),
-    record({ inputOther: 10, output: 2 }, { at: null }),
-    record({ inputOther: 10, output: 2 }, { at: '2026-09-20T10:01:02.000Z' }),
-    record({ inputOther: 10, output: 2 }, { at: 0 }),
-    record({ inputOther: 10, output: 2 }, { at: second + 0.5 }),
-    record({ inputOther: 10, output: 2 }, { at: 9e15 }),
+    // No time, or none that is one, takes the time of the record before.
+    record(reply, { at: null }),
+    record(reply, { at: 0 }),
+    record(reply, { at: 9e15 }),
+    // A written time, and milliseconds with a fraction, are times.
+    record(reply, { at: '2026-09-20T10:01:02.250+00:00' }),
+    record(reply, { at: (second + 0.5) * 1000 + 0.75 }),
     status({ input_other: 10, output: 2 }, { at: null }),
     status({ input_other: 10, output: 2 }, { at: 'yesterday' }),
     status({ input_other: 10, output: 2 }, { at: -5 }),
+    status({ input_other: 10, output: 2 }, { at: '2026-09-20T10:01:02.750Z' }),
     status(privateText),
     status({ input_other: Number.MAX_SAFE_INTEGER, output: 1 }),
     // These are fine: the counts that are not whole numbers are simply absent.
@@ -138,12 +151,31 @@ test('Kimi reads an unusable count as zero and skips records it cannot add up or
     record({ inputOther: 9, output: -1, inputCacheRead: 8, inputCacheCreation: true }, { at: (second + 2) * 1000 }),
     status({ input_other: '3', output: 4, input_cache_read: {}, input_cache_creation: 6, total: 'many' }, { at: second + 3 }),
   ]);
+  // A first report with no time takes the next record's, then the moment the log was opened.
+  await put(root, 'sessions/ws/k/agents/main/wire.jsonl', [
+    { type: 'metadata', protocol_version: '1.5', created_at: (second + 10) * 1000 },
+    record({ inputOther: 7, output: 1 }, { at: null }),
+    { type: 'turn.ended', agentId: 'main', turnId: 0, reason: 'completed', time: (second + 11) * 1000 },
+  ]);
+  await put(root, 'sessions/ws/opened/agents/main/wire.jsonl', [
+    { type: 'metadata', protocol_version: '1.5', created_at: (second + 20) * 1000 },
+    record({ inputOther: 8, output: 1 }, { at: null }),
+  ]);
   const { events, diagnostics } = await scan(root);
+  const ten = { input: 10, cacheRead: 0, cacheWrite: 0, output: 2 };
   assert.deepEqual(events.map(shape), [
+    ['kimi-for-coding', iso(0), ten], ['kimi-for-coding', iso(0), ten], ['kimi-for-coding', iso(0), ten],
+    ['kimi-for-coding', iso(0.25), ten], ['kimi-for-coding', iso(0.5), ten],
+    ['kimi-for-coding', iso(0.5), ten], ['kimi-for-coding', iso(0.5), ten], ['kimi-for-coding', iso(0.5), ten],
+    ['kimi-for-coding', iso(0.75), ten],
     ['kimi-for-coding', iso(2), { input: 9, cacheRead: 8, cacheWrite: 0, output: 0 }],
     ['kimi-for-coding', iso(3), { input: 0, cacheRead: 0, cacheWrite: 6, output: 4 }],
+    ['kimi-for-coding', iso(11), { input: 7, cacheRead: 0, cacheWrite: 0, output: 1 }],
+    ['kimi-for-coding', iso(20), { input: 8, cacheRead: 0, cacheWrite: 0, output: 1 }],
   ]);
-  assert.equal(diagnostics.invalidRecords, 13);
+  // Records dated by the same neighbour are still different records.
+  assert.equal(mergeEvents(events).length, 13);
+  assert.equal(diagnostics.invalidRecords, 5);
   assert.equal(diagnostics.malformedLines, 0);
 });
 
@@ -167,19 +199,24 @@ test('Kimi keeps one copy of a repeated report, the one with the most output', a
     status(same),
     status(same, { id: 'm1', at: second + 0.001 }),
     status({ ...same, input_cache_read: 1 }, { id: 'm1' }),
+    // A total above the buckets holds output they leave out.
     status({ ...same, total: 170 }, { id: 'm1' }),
-    // A surplus alone is not usage.
+    // A total alone is split by the mix of the session's other reports.
     status({ total: 432 }, { id: 'm3' }),
-    // A copy that never got its output keeps what it has.
+    // A copy of a report with its buckets adds nothing.
+    status({ total: 150 }, { id: 'm1' }),
+    // A copy that never got its output has its surplus for it.
     status({ input_other: 30, total: 45 }, { id: 'm4', at: second + 9 }),
   ]);
   // The same report in another session is the copy a fork made of it.
   await put(root, 'sessions/group/session-b/wire.jsonl', [status(same, { id: 'm1' }), status(same, { id: 'm1', at: second + 0.002 })]);
   const { events, diagnostics } = await scan(root);
-  assert.equal(events.length, 10);
+  assert.equal(events.length, 11);
   const merged = mergeEvents(events);
-  assert.equal(merged.length, 8);
-  assert.deepEqual(merged.at(-1).tokens, { input: 30, cacheRead: 0, cacheWrite: 0, output: 0 });
+  assert.equal(merged.length, 9);
+  assert.deepEqual(merged.map(event => event.tokens.output).sort((a, b) => a - b), [15, 50, 50, 50, 50, 50, 50, 70, 149]);
+  // The rest of the session read 630 input and 1 cache read and wrote 335 output.
+  assert.deepEqual(merged.find(event => event.tokens.output === 149).tokens, { input: 283, cacheRead: 0, cacheWrite: 0, output: 149 });
   assert.equal(diagnostics.invalidRecords, 0);
 
   // Turn records carry no message id: the instant and the counts identify them.
@@ -322,6 +359,39 @@ test('Kimi CLI counts each tool call once, a subagent\'s from its own log, and t
   ]);
   assert.ok([...events, ...toolEvents, ...activityEvents].every(event => event.sessionId === hash('kimi-cli', 'session-a')));
   assert.deepEqual([diagnostics.invalidToolRecords, diagnostics.invalidRecords, diagnostics.unsupportedLogFiles], [1, 0, 0]);
+});
+
+test('Kimi CLI reads a subagent\'s relayed events when the subagent\'s own log is gone', async t => {
+  const root = await tree(t);
+  await put(root, 'sessions/group/session-a/wire.jsonl', [
+    relayed(call('Grep:0', 'Grep', second + 1), { agent: 'kept', at: second + 1.001 }),
+    relayed(status({ input_other: 20, output: 2 }, { at: second + 2, id: 'sub-1' }), { agent: 'kept', at: second + 2.001 }),
+    relayed(call('Read:0', 'Read', second + 3), { agent: 'gone', at: second + 3.001 }),
+    relayed(status({ input_other: 30, output: 3 }, { at: second + 4, id: 'sub-2' }), { agent: 'gone', at: second + 4.001 }),
+  ]);
+  await put(root, 'sessions/group/session-a/subagents/kept/wire.jsonl', [
+    call('Grep:0', 'Grep', second + 1), status({ input_other: 20, output: 2 }, { at: second + 2, id: 'sub-1' })]);
+  const { events, toolEvents } = await scan(root);
+  assert.deepEqual(events.map(event => [event.timestamp, event.tokens.input]), [[iso(4.001), 30], [iso(2), 20]]);
+  assert.deepEqual(toolEvents.map(event => event.name), ['Read', 'Grep']);
+});
+
+test('Kimi Code counts the requests a session makes outside its turns', async t => {
+  const root = await tree(t);
+  const at = 1795098852000;
+  await put(root, 'sessions/ws/s/agents/main/wire.jsonl', [
+    record({ inputOther: 100, output: 10, inputCacheRead: 1000 }, { at }),
+    record({ inputOther: 200, output: 20, inputCacheRead: 2000 }, { at: at + 1 }),
+    // Compaction reads the whole context but writes a short summary, so it holds less than the turns before it.
+    record({ inputOther: 2500, output: 400 }, { at: at + 2, scope: 'session' }),
+    record({ inputOther: 50, output: 5 }, { at: at + 3, scope: 'prediction' }),
+    // A record that holds everything before it and more is a running total; what it adds is many requests'.
+    record({ inputOther: 2900, output: 450, inputCacheRead: 3500 }, { at: at + 4, scope: 'session' }),
+  ]);
+  const { events } = await scan(root);
+  assert.deepEqual(events.map(event => [event.tokens.input, event.tokens.cacheRead, event.tokens.output, event.aggregate ?? false]), [
+    [100, 1000, 10, false], [200, 2000, 20, false], [2500, 0, 400, false], [50, 0, 5, false], [50, 500, 15, true],
+  ]);
 });
 
 test('Kimi Code counts tool.call steps and typed prompts, and sets injected text aside', async t => {

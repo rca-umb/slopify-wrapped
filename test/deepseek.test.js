@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as zlib from 'node:zlib';
 import { deepSeekRoots, scanDeepSeek } from '../src/extra-agents/deepseek.js';
-import { hash, mergeEvents, mergeToolEvents } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents, total } from '../src/core.js';
 import { mergeActivityEvents } from '../src/activity.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
@@ -116,67 +116,91 @@ test('DeepSeek Harness falls back to the last streamed usage and recovers output
     { type: 'assistant/attempt', seq: 2, time: start + 1000, data: { stream: [chunk({ inputTokens: 5, outputTokens: 0 }), words, chunk({ inputTokens: 50, outputTokens: 3 })] } },
     reply(3, 2, null, { interrupted: true, stream: [chunk({ inputTokens: 40, outputTokens: 2 }), 'noise', { type: 'done', chunk: { type: 'usage', usage: { inputTokens: 1 } } }] }),
     { type: 'assistant/attempt', seq: 4, time: start, data: { stream: [] } },
-    // The last usage chunk is the one that counts, even when it carries nothing.
+    // A usage chunk that carries nothing says nothing: the last one with counts stands.
     { type: 'assistant/attempt', seq: 5, time: start, data: { stream: [chunk({ inputTokens: 9 }), { type: 'chunk', chunk: { type: 'usage' } }] } },
     // Output is what the prompt leaves of the total, when input was recorded.
     reply(6, 3, { inputTokens: 100, cacheReadTokens: 20, cacheWriteTokens: 10, totalTokens: 180 }),
-    // A recorded output stands; tokens the total adds beyond the counters fit no bucket.
+    // A recorded output stands; the harness reads the rest of a total beyond the counters as prompt.
     reply(7, 4, { inputTokens: 100, outputTokens: 0, totalTokens: 150 }),
     reply(8, 5, { inputTokens: 100, totalTokens: 90 }),
     // Counters that are not whole numbers read as absent.
     reply(9, 6, { inputTokens: 8, outputTokens: '4', cacheReadTokens: -3, cacheWriteTokens: 1.5, totalTokens: null }),
     reply(10, 7, { inputTokens: 0, outputTokens: 0 }),
+    // Settled usage with no counts in it gives way to the stream.
     reply(11, 7, {}, { stream: [chunk({ inputTokens: 77 })] }),
-    // A total with no counters cannot be placed, and a count too large to add is not a count.
-    reply(12, 7, { totalTokens: 7 }),
+    // A total with no counters takes the session's mix, and a count too large to add is not a count.
+    reply(12, 7, { totalTokens: 70 }),
     reply(13, 7, { inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: Number.MAX_SAFE_INTEGER }),
   ]);
   const { events, diagnostics } = await scan(root);
   assert.deepEqual(shape(events), [
     ['deepseek-v4-pro', iso(1), bucket(50, 3)],
     ['deepseek-v4-pro', iso(2), bucket(40, 2)],
+    ['deepseek-v4-pro', iso(0), bucket(9, 0)],
     ['deepseek-v4-pro', iso(3), bucket(100, 50, 20, 10)],
-    ['deepseek-v4-pro', iso(4), bucket(100, 0)],
+    ['deepseek-v4-pro', iso(4), bucket(150, 0)],
     ['deepseek-v4-pro', iso(5), bucket(100, 0)],
     ['deepseek-v4-pro', iso(6), bucket(8, 0)],
+    ['deepseek-v4-pro', iso(7), bucket(77, 0)],
+    // 70 split as the session's 534 input, 55 output, 20 cache reads and 10 cache writes.
+    ['deepseek-v4-pro', iso(7), bucket(61, 6, 2, 1)],
   ]);
-  assert.equal(diagnostics.invalidRecords, 2);
+  assert.equal(diagnostics.invalidRecords, 1);
 });
 
-test('DeepSeek Harness dates a request by its own time, then by the session header', async t => {
+test('DeepSeek Harness dates a request by its own time, then the nearest earlier and later times in its log, then the session header', async t => {
   const root = await tree(t);
-  await session(root, 'dated', [header('dated', { createdAt: start + 9000 }), reply(1, null, { inputTokens: 5 }),
-    { ...reply(2, null, { inputTokens: 6 }), time: -1 }, { ...reply(3, null, { inputTokens: 7 }), time: '2026-09-20T10:01:02Z' }, reply(4, 1, { inputTokens: 8 })]);
-  await session(root, 'undated', [header('undated', { createdAt: 0 }), reply(1, null, { inputTokens: 5 }),
-    { ...reply(2, null, { inputTokens: 5 }), time: -1 }, { ...reply(3, null, { inputTokens: 5 }), time: 8.7e15 }, reply(4, 2, { inputTokens: 9 }),
-    reply(5, null, { inputTokens: 0 })]);
+  // No time, a negative one, one in the wrong form, one beyond the calendar: none is the request's own.
+  await session(root, 'later', [header('later', { createdAt: start + 9000 }), reply(1, null, { inputTokens: 5 }),
+    { ...reply(2, null, { inputTokens: 6 }), time: -1 }, { ...reply(3, null, { inputTokens: 7 }), time: '2026-09-20T10:01:02Z' },
+    { ...reply(4, null, { inputTokens: 8 }), time: 8.7e15 }, reply(5, 1, { inputTokens: 9 })]);
+  await session(root, 'earlier', [header('earlier', { createdAt: 0 }), context(1, 'deepseek-v4-pro'), { ...context(2, 'deepseek-v4-pro'), time: start + 2000 },
+    reply(3, null, { inputTokens: 5 }), reply(4, null, { inputTokens: 0 })]);
+  await session(root, 'header', [header('header', { createdAt: start + 3000 }), reply(1, null, { inputTokens: 6 })]);
+  // With no time anywhere a request cannot be placed.
+  await session(root, 'timeless', [header('timeless', { createdAt: 0 }), reply(1, null, { inputTokens: 7 })]);
   const { events, diagnostics } = await scan(root);
-  assert.deepEqual(events.map(event => [event.timestamp, event.tokens.input]), [[iso(9), 5], [iso(9), 6], [iso(9), 7], [iso(1), 8], [iso(2), 9]]);
-  // Two requests with no time anywhere, and one beyond the calendar.
-  assert.equal(diagnostics.invalidRecords, 3);
+  const at = name => events.filter(event => event.sessionId === hash('deepseek-harness', name)).map(event => [event.timestamp, event.tokens.input]);
+  assert.deepEqual(at('later'), [[iso(1), 5], [iso(1), 6], [iso(1), 7], [iso(1), 8], [iso(1), 9]]);
+  assert.deepEqual([...at('earlier'), ...at('header'), ...at('timeless')], [[iso(2), 5], [iso(3), 6]]);
+  // Requests that share a borrowed time are still told apart.
+  assert.equal(new Set(events.map(event => event.id)).size, events.length);
+  assert.equal(diagnostics.invalidRecords, 1);
 });
 
-test('DeepSeek Harness counts a fork only after the history it copied from its parent', async t => {
+test('DeepSeek Harness leaves what a fork copied to the session that holds it, and keeps it when that session is gone', async t => {
   const root = await tree(t);
   const inherited = [request(1, 'deepseek-v4-pro'), reply(3, 1, { inputTokens: 1200, outputTokens: 300, cacheReadTokens: 8000 })];
   await session(root, 'parent', [header('parent'), ...inherited, reply(5, 2, { inputTokens: 400, outputTokens: 120 })]);
-  await session(root, 'fork', [header('fork', { isSeeded: true, parentSession: 'parent' }), ...inherited,
-    // A marker that is not inherited ends nothing; a fork of a fork carries two that are.
-    endSeed(4, false), reply(5, null, { totalTokens: 3 }), endSeed(6, true), reply(7, 3, { inputTokens: 50, outputTokens: 5 }), endSeed(8, true),
+  // A fork of a fork carries two inherited markers; a marker that is not inherited ends nothing. The fork in between
+  // is not here, so what it added before this fork was made is only recorded here.
+  await session(root, 'fork', [header('fork', { isSeeded: true }), ...inherited,
+    endSeed(4, false), reply(5, 2, { totalTokens: 30 }), endSeed(6, true), reply(7, 3, { inputTokens: 50, outputTokens: 5 }), endSeed(8, true),
     request(9, 'deepseek-flash'), reply(10, 4, { inputTokens: 3000, outputTokens: 500, cacheWriteTokens: 2000 })]);
-  // A seeded log cut off before its marker holds only the parent's requests: nothing to count or report.
+  // A seeded log cut off before its marker: what the parent holds is the parent's, and the rest is only here.
   await session(root, 'torn-fork', [header('torn-fork', { isSeeded: true, createdAt: 0 }), ...inherited, reply(4, null, { inputTokens: 1 })]);
-  // The same history in a log that is not seeded is that session's own.
+  // The same history in a log that is not seeded is that log's own, and the same requests: counted once when merged.
   await session(root, 'plain', [header('plain'), ...inherited]);
-  const { events, diagnostics } = await scan(root);
-  assert.deepEqual(events.map(event => [event.sessionId, event.model, event.tokens.input]).sort(), [
-    [hash('deepseek-harness', 'fork'), 'deepseek-flash', 3000],
-    [hash('deepseek-harness', 'parent'), 'deepseek-v4-pro', 1200],
-    [hash('deepseek-harness', 'parent'), 'deepseek-v4-pro', 400],
-    [hash('deepseek-harness', 'plain'), 'deepseek-v4-pro', 1200],
+  const { events, merged, diagnostics } = await scan(root);
+  const fork = hash('deepseek-harness', 'fork');
+  assert.deepEqual(events.map(event => [event.sessionId, event.model, total(event.tokens)]).sort(), [
+    [fork, 'deepseek-flash', 5500], [fork, 'deepseek-v4-pro', 30], [fork, 'deepseek-v4-pro', 55],
+    [hash('deepseek-harness', 'parent'), 'deepseek-v4-pro', 9500], [hash('deepseek-harness', 'parent'), 'deepseek-v4-pro', 520],
+    [hash('deepseek-harness', 'torn-fork'), 'deepseek-v4-pro', 1], [hash('deepseek-harness', 'plain'), 'deepseek-v4-pro', 9500],
   ].sort());
+  assert.equal(merged.length, 6);
+  // The parent's request is known by its time and counts wherever it turns up.
+  assert.equal(merged.filter(event => total(event.tokens) === 9500).length, 1);
   assert.equal(diagnostics.invalidRecords, 0);
   assert.equal(diagnostics.files, 4);
+
+  // Without the parent, every request the forks copied from it is counted, once.
+  const alone = await tree(t);
+  await session(alone, 'fork', [header('fork', { isSeeded: true }), ...inherited, endSeed(2, true), reply(3, 5, { inputTokens: 7, outputTokens: 1 })]);
+  await session(alone, 'sibling', [header('sibling', { isSeeded: true }), ...inherited, endSeed(2, true)]);
+  await session(alone, 'torn', [header('torn', { isSeeded: true }), ...inherited]);
+  const orphaned = await scan(alone);
+  assert.deepEqual(orphaned.merged.map(event => total(event.tokens)).sort((a, b) => a - b), [8, 9500]);
 });
 
 test('DeepSeek Harness counts each tool call once, denied and failed ones included, and nothing that mirrors it', async t => {
@@ -213,26 +237,29 @@ test('DeepSeek Harness counts each tool call once, denied and failed ones includ
     // A provider may hand out an id again once the first call is answered.
     call(20, 7, 'call_1', 'read', { step: 2 }),
     result(21, 'call_1'),
-    // A name that is not a plain tool name is not kept, and a call without a time takes the session's.
+    // A name that is not a plain tool name is not kept, and a call without a time takes the nearest one before it.
     call(22, 8, 'call_5', `/home/${privateText}/tool`, { step: 2 }),
     { ...call(23, 0, 'call_6', 'write', { step: 2 }), time: undefined },
     // A call with no id cannot be told from its copies.
     call(24, 9, undefined, 'read'), call(25, 9, '', 'read'), call(26, 9, 7, 'read'), { ...inner(27, 9, 'call_4', 3, 'read'), data: { name: 'read' } },
     { type: 'tool/call', seq: 28, time: start, data: privateText },
   ]);
-  // Without a time on the call or the session there is nothing to date it by.
+  // With nothing before it, a call without a time takes the nearest one after it; with no time anywhere it cannot be dated.
   await session(root, 'undated', [header('undated', { createdAt: 0 }), { ...call(1, 0, 'call_1', 'read'), time: undefined }, call(2, 1, 'call_2', 'read')]);
+  await session(root, 'timeless', [header('timeless', { createdAt: 0 }), { ...call(1, 0, 'call_1', 'read'), time: undefined }]);
   const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
   assert.deepEqual(tools(toolEvents.filter(event => event.sessionId === hash('deepseek-harness', 'sid'))), [
     ['read', null, iso(1)], ['shell', null, iso(2)], ['mcp__github__create_issue', 'github', iso(3)], ['run_code', null, iso(4)],
-    ['grep', null, iso(5)], ['mcp__docs__search', 'docs', iso(6)], ['read', null, iso(7)], ['unknown', null, iso(8)], ['write', null, iso(0)],
+    ['grep', null, iso(5)], ['mcp__docs__search', 'docs', iso(6)], ['read', null, iso(7)], ['unknown', null, iso(8)], ['write', null, iso(8)],
   ]);
-  assert.deepEqual(tools(toolEvents.filter(event => event.sessionId === hash('deepseek-harness', 'undated'))), [['read', null, iso(1)]]);
+  assert.deepEqual(tools(toolEvents.filter(event => event.sessionId === hash('deepseek-harness', 'undated'))), [['read', null, iso(1)], ['read', null, iso(1)]]);
   assert.equal(new Set(toolEvents.map(event => event.id)).size, toolEvents.length);
   assert.ok(toolEvents.every(event => event.agent === 'deepseek-harness' && event.machineId === 'local-machine'));
-  // The identity is the session, the turn and step, and the log's own call id: no name and no argument.
-  assert.equal(toolEvents[0].id, hash('deepseek-harness', 'tool-call', ['call', 'sid', 1, 1, 'call_1']));
-  assert.equal(toolEvents[4].id, hash('deepseek-harness', 'tool-call', ['inner', 'sid', 'call_4:ptc:1']));
+  // The identity is the call's own time, the turn and step, and the log's own call id: no name and no argument.
+  // A call that borrowed its time is known by its session instead.
+  assert.equal(toolEvents[0].id, hash('deepseek-harness', 'tool-call', ['call', 'time', start + 1000, 1, 1, 'call_1']));
+  assert.equal(toolEvents[4].id, hash('deepseek-harness', 'tool-call', ['inner', 'time', start + 5000, 'call_4:ptc:1']));
+  assert.equal(toolEvents[8].id, hash('deepseek-harness', 'tool-call', ['call', 'session', 'sid', 1, 2, 'call_6']));
   assert.deepEqual([events.length, activityEvents.length, diagnostics.invalidToolRecords, diagnostics.invalidRecords], [1, 0, 5, 0]);
 });
 
@@ -320,7 +347,7 @@ test('DeepSeek Harness drops the tool calls and thank-yous a fork copied, and kn
   const packed = seq0 => ({ type: 'text-chunks', seq0, time0: start, data: { turn: 1, step: 1, index: 0, dt: [3], texts: ['thanks', privateText] } });
   const numbered = [context(0, 'deepseek-v4-pro'), said(1, 1, 'thanks'), call(2, 2, 'call_1', 'read'), packed(3), reply(5, 3, { inputTokens: 700, outputTokens: 70 }),
     said(6, 5, 'thank you', typed, 'message-own'), call(7, 6, 'call_2', 'edit', { turn: 2 }), packed(8), reply(10, 7, { inputTokens: 900, outputTokens: 90 }),
-    // A row that lost its number cannot be placed on either side of the cut.
+    // A row that lost its number cannot be placed on either side of the cut, and no other log holds it.
     { ...call(11, 8, 'call_3', 'glob'), seq: undefined }];
   await session(first, 'old-parent', [old('old-parent'), ...numbered.slice(0, 5)], 'session.v1.jsonl');
   await session(first, 'old-fork', [old('old-fork', { seedLength: 6, parentSession: 'old-parent' }), ...numbered], 'session.v1.jsonl');
@@ -337,7 +364,7 @@ test('DeepSeek Harness drops the tool calls and thank-yous a fork copied, and kn
   assert.deepEqual(one.toolEvents.map(event => [event.sessionId, event.name]).sort(), [
     [session_('parent'), 'read'], [session_('parent'), 'grep'], [session_('parent'), 'shell'],
     [session_('fork'), 'edit'], [session_('second-fork'), 'glob'],
-    [session_('old-parent'), 'read'], [session_('old-fork'), 'edit'], [session_('old-empty-seed'), 'read'],
+    [session_('old-parent'), 'read'], [session_('old-fork'), 'edit'], [session_('old-fork'), 'glob'], [session_('old-empty-seed'), 'read'],
   ].sort());
   assert.deepEqual(one.activityEvents.map(event => [event.sessionId, event.timestamp]).sort(), [
     [session_('parent'), iso(1)], [session_('fork'), iso(5)], [session_('old-parent'), iso(1)], [session_('old-fork'), iso(5)], [session_('old-empty-seed'), iso(1)],
@@ -346,11 +373,14 @@ test('DeepSeek Harness drops the tool calls and thank-yous a fork copied, and kn
   assert.deepEqual(one.events.map(event => [event.sessionId, event.tokens.input]).sort(), [[session_('old-parent'), 700], [session_('old-fork'), 900]].sort());
   assert.deepEqual([one.diagnostics.invalidToolRecords, one.diagnostics.invalidRecords], [0, 0]);
 
+  // The second root holds the fork without its parent, so there what it copied is the only record of those calls.
+  // They are the parent's calls all the same: whichever root is read first, each is counted once.
   for (const roots of [[first, second], [second, first], [first, second, second]]) {
     const both = await scan(roots);
     const forked = mergeToolEvents(both.toolEvents).filter(event => event.sessionId === session_('fork'));
-    assert.deepEqual(forked.map(event => event.name).sort(), ['edit', 'write']);
-    assert.equal(mergeToolEvents(both.toolEvents).length, one.toolEvents.length + 1);
+    assert.deepEqual(forked.map(event => event.name).sort(), roots[0] === first ? ['edit', 'write'] : ['edit', 'grep', 'read', 'write']);
+    // A call is known by its own time, turn, step and id in any log: the logs here share some records word for word.
+    assert.equal(mergeToolEvents(both.toolEvents).length, mergeToolEvents(one.toolEvents).length + 1);
     assert.deepEqual(mergeActivityEvents(both.activityEvents), mergeActivityEvents(one.activityEvents));
   }
 });
@@ -377,26 +407,27 @@ test('DeepSeek Harness reads only the newest generation of a session', async t =
   assert.equal(diagnostics.files, 2);
 });
 
-test('DeepSeek Harness counts a request once when it is found in more than one root', async t => {
+test('DeepSeek Harness counts a request once wherever a copy of it is found', async t => {
   const [first, second] = [join(await tree(t), 'a'), join(await tree(t), 'b')];
-  const numbered = [header('sid'), context(1, 'deepseek-v4-pro'), reply(2, 1, { inputTokens: 1200, outputTokens: 300, cacheReadTokens: 8000 }),
-    reply(3, 2, { inputTokens: 100, outputTokens: 5 })];
+  const usage = [{ inputTokens: 1200, outputTokens: 300, cacheReadTokens: 8000 }, { inputTokens: 100, outputTokens: 5 }];
+  const numbered = [header('sid'), context(1, 'deepseek-v4-pro'), reply(2, 1, usage[0]), reply(3, 2, usage[1])];
   await session(first, 'sid', numbered, 'session.v3.jsonl');
   await session(first, 'sid', numbered);
-  // The second root holds a later, fuller copy, and the same sequence numbers under another session.
-  await session(second, 'sid', [...numbered.slice(0, 3), reply(3, 2, { inputTokens: 100, outputTokens: 9 }), reply(4, 3, { inputTokens: 1, outputTokens: 1 })]);
-  await session(second, 'other', [header('other'), ...numbered.slice(1)]);
-  // Without sequence numbers a request is known by its session, time and counts, whatever model it names.
-  const loose = (usage, model = 'deepseek-flash') => [{ type: 'session', createdAt: start }, context(undefined, model), { ...reply(0, 5, usage), seq: undefined }];
-  await session(first, 'loose', [...loose({ inputTokens: 10, outputTokens: 0, totalTokens: 15 }), { ...reply(0, 5, { inputTokens: 11, outputTokens: 5 }), seq: undefined }]);
-  await session(second, 'loose', loose({ inputTokens: 10, outputTokens: 5, totalTokens: 15 }, 'deepseek-v4-pro'));
+  // The second root holds a later copy with one request more, renumbered as a migration does.
+  await session(second, 'sid', [header('sid'), context(1, 'deepseek-v4-pro'), reply(5, 1, usage[0]), reply(6, 2, usage[1]), reply(7, 3, { inputTokens: 1, outputTokens: 1 })]);
+  // Another session's own requests under the same numbers are other requests.
+  await session(second, 'other', [header('other'), context(1, 'deepseek-v4-pro'), reply(2, 4, usage[0]), reply(3, 5, usage[1])]);
+  // Without sequence numbers a request is still known by its time and counts, whatever model it names.
+  const loose = (usage, model = 'deepseek-flash') => [{ type: 'session', createdAt: start }, context(undefined, model), { ...reply(0, 6, usage), seq: undefined }];
+  await session(first, 'loose', [...loose({ inputTokens: 10, outputTokens: 5 }), { ...reply(0, 6, { inputTokens: 11, outputTokens: 5 }), seq: undefined }]);
+  await session(second, 'loose', loose({ inputTokens: 10, outputTokens: 5 }, 'deepseek-v4-pro'));
   for (const roots of [[first, second], [second, first]]) {
     const { events, merged, diagnostics } = await scan(roots);
     assert.equal(events.length, 10);
     assert.deepEqual(merged.map(event => [event.sessionId, event.timestamp, event.tokens.input, event.tokens.output]).sort(), [
-      [hash('deepseek-harness', 'sid'), iso(1), 1200, 300], [hash('deepseek-harness', 'sid'), iso(2), 100, 9], [hash('deepseek-harness', 'sid'), iso(3), 1, 1],
-      [hash('deepseek-harness', 'other'), iso(1), 1200, 300], [hash('deepseek-harness', 'other'), iso(2), 100, 5],
-      [hash('deepseek-harness', 'loose'), iso(5), 10, 5], [hash('deepseek-harness', 'loose'), iso(5), 11, 5],
+      [hash('deepseek-harness', 'sid'), iso(1), 1200, 300], [hash('deepseek-harness', 'sid'), iso(2), 100, 5], [hash('deepseek-harness', 'sid'), iso(3), 1, 1],
+      [hash('deepseek-harness', 'other'), iso(4), 1200, 300], [hash('deepseek-harness', 'other'), iso(5), 100, 5],
+      [hash('deepseek-harness', 'loose'), iso(6), 10, 5], [hash('deepseek-harness', 'loose'), iso(6), 11, 5],
     ].sort());
     assert.equal(diagnostics.files, 5);
   }
@@ -436,6 +467,35 @@ test('DeepSeek Harness reads zstd logs frame by frame and keeps what precedes a 
     assert.deepEqual(seen.events.map(event => event.tokens.input), cut === last.length ? [1200, 9999] : [1200], `cut at ${cut}`);
     assert.equal(seen.diagnostics.unreadableFiles, cut === 0 || cut === last.length ? 0 : 1, `cut at ${cut}`);
   }
+});
+
+test('DeepSeek Harness reads an older generation when the newest cannot be read to its end, and keeps the fuller one', { skip: !zlib.zstdCompressSync }, async t => {
+  const root = await tree(t);
+  const frame = lines => zlib.zstdCompressSync(Buffer.from(jsonl(lines)));
+  const head = id => [header(id), context(1, 'deepseek-v4-pro')];
+  // Each session's requests at their own times.
+  const requests = at => [reply(2, at + 1, { inputTokens: 100, outputTokens: 10 }), reply(3, at + 2, { inputTokens: 200, outputTokens: 20 }),
+    reply(4, at + 3, { inputTokens: 300, outputTokens: 30 })];
+  // The migration renumbered the rows; the requests kept their times and counts.
+  const migrated = at => requests(at).map(record => ({ ...record, seq: record.seq + 10 }));
+  const torn = (id, lines, kept) => Buffer.concat([frame(head(id)), ...lines.slice(0, kept).map(line => frame([line])), frame([reply(99, 9, { inputTokens: 1 })]).subarray(0, 9)]);
+  // Torn after one request: the older log holds more, and is kept.
+  await session(root, 'short', torn('short', migrated(0), 1), 'session.v4.jsonl.zstd');
+  await session(root, 'short', [...head('short'), ...requests(0).slice(0, 2)], 'session.v3.jsonl');
+  await session(root, 'short', [...head('short'), ...requests(0).slice(0, 1)], 'session.jsonl');
+  // Torn after three requests, more than the older log holds: the newest is kept.
+  await session(root, 'long', torn('long', migrated(10), 3), 'session.v4.jsonl.zstd');
+  await session(root, 'long', [...head('long'), ...requests(10).slice(0, 2)], 'session.v3.jsonl');
+  // Not a log at all, and no header: the next one down is read until one is whole.
+  await session(root, 'broken', Buffer.from(`not a zstd frame ${privateText}`), 'session.v4.jsonl.zstd');
+  await session(root, 'broken', Buffer.alloc(0), 'session.v3.jsonl');
+  await session(root, 'broken', [...head('broken'), ...requests(20)], 'session.v2.jsonl');
+  const { events, merged, diagnostics } = await scan(root, { clean: false });
+  const of = name => merged.filter(event => event.sessionId === hash('deepseek-harness', name)).map(event => event.tokens.input);
+  assert.deepEqual([of('short'), of('long'), of('broken')], [[100, 200], [100, 200, 300], [100, 200, 300]]);
+  assert.equal(events.length, merged.length);
+  // short: v4 and v3; long: v4 and v3; broken: all three.
+  assert.equal(diagnostics.files, 7);
 });
 
 test('DeepSeek Harness joins lines across zstd frames of every kind', { skip: !zlib.zstdCompressSync }, async t => {

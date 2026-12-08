@@ -134,7 +134,8 @@ async function conversation(path, session, out) {
     db = new DatabaseSync(path, { readOnly: true });
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN;');
     const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('gen_metadata','steps','trajectory_metadata_blob')").all().map(row => row.name));
-    if (!tables.has('gen_metadata')) {
+    // Either table alone is a record of calls; a database with steps and no generations still has their usage.
+    if (!tables.has('gen_metadata') && !tables.has('steps')) {
       if (tables.size) out.diagnostics.unsupportedLogFiles++;
       return found;
     }
@@ -144,7 +145,8 @@ async function conversation(path, session, out) {
         try { started ??= seconds(message(decode(row.data), 2)); } catch { /* undated */ }
       }
     }
-    const generations = readRows(db, 'SELECT idx, data FROM gen_metadata ORDER BY idx', generation, out.diagnostics);
+    const generations = tables.has('gen_metadata')
+      ? readRows(db, 'SELECT idx, data FROM gen_metadata ORDER BY idx', generation, out.diagnostics) : [];
     const steps = tables.has('steps')
       ? readRows(db, 'SELECT idx, metadata AS data FROM steps WHERE metadata IS NOT NULL ORDER BY idx', step, out.diagnostics) : [];
 
@@ -157,16 +159,15 @@ async function conversation(path, session, out) {
     for (const row of generations) if (row.time) learn([...links(row), ...[row.usage, ...row.retries].flatMap(item => item?.keys ?? [])], row.time);
 
     // `sure` ranks where a model name came from: 2 the row itself, 1 the row before it, 0 a guess.
-    const add = (item, row, model, sure, fallback, linked) => {
+    const add = (item, row, model, sure, fallback, linked, table) => {
       if (!item || !Object.values(item.tokens).some(Boolean)) return;
       const keys = item.keys.length ? item.keys : fallback;
       const known = [...keys, ...linked].map(key => times.get(key)).find(time => time !== undefined);
-      const time = row.time ?? known ?? started;
-      if (!time) { out.diagnostics.invalidRecords++; return; }
+      const time = row.time ?? known ?? null;
       const own = item.modelId ? fromNumber(item.modelId) : null;
       const named = own ?? (!item.modelId || item.modelId === row.modelId ? model : null);
-      found.push({ session, tokens: item.tokens, keys, model: named, sure: own ? 2 : named ? sure : 0, time, dated: row.time || known ? 1 : 0 });
-      if (row.time || known) learn(keys, time);
+      found.push({ session, tokens: item.tokens, keys, model: named, sure: own ? 2 : named ? sure : 0, time, dated: time ? 1 : 0, table, idx: row.idx });
+      if (time) learn(keys, time);
     };
     // A step that names no model is assumed to have used the conversation's latest one,
     // unless the generation it belongs to says otherwise.
@@ -174,8 +175,8 @@ async function conversation(path, session, out) {
     for (const row of steps) {
       const own = rowModel(row);
       const [model, sure] = own === undefined ? [lastModel, 0] : [own, 2];
-      add(row.usage, row, model, sure, [stepKey(row.idx)], [stepKey(row.idx)]);
-      row.retries.forEach((retry, index) => add(retry, row, model, sure, [`retry:${stepKey(row.idx)}:${index}`], []));
+      add(row.usage, row, model, sure, [stepKey(row.idx)], [stepKey(row.idx)], 'steps');
+      row.retries.forEach((retry, index) => add(retry, row, model, sure, [`retry:${stepKey(row.idx)}:${index}`], [], 'steps'));
     }
     let current = null;
     for (const row of generations) {
@@ -183,8 +184,20 @@ async function conversation(path, session, out) {
       const own = rowModel(row) ?? (row.usage?.modelId ? fromNumber(row.usage.modelId) : rowModel(row));
       const sure = own === undefined ? 1 : 2;
       if (own !== undefined) current = own;
-      add(row.usage, row, current, sure, links(row), links(row));
-      row.retries.forEach((retry, index) => add(retry, row, current, sure, [`retry:gen:${session}:${row.idx}:${index}`], []));
+      add(row.usage, row, current, sure, links(row), links(row), 'generations');
+      row.retries.forEach((retry, index) => add(retry, row, current, sure, [`retry:gen:${session}:${row.idx}:${index}`], [], 'generations'));
+    }
+    // An undated row takes the time of the nearest dated row before it in its
+    // table, else after it, else the conversation's start.
+    for (const item of found) {
+      if (item.time) continue;
+      const near = found.filter(other => other.dated && other.table === item.table);
+      item.time = near.filter(other => other.idx < item.idx).sort((a, b) => b.idx - a.idx)[0]?.time
+        ?? near.filter(other => other.idx > item.idx).sort((a, b) => a.idx - b.idx)[0]?.time ?? started;
+    }
+    for (const item of found.filter(item => !item.time)) {
+      out.diagnostics.invalidRecords++;
+      found.splice(found.indexOf(item), 1);
     }
   } catch { out.diagnostics.unreadableFiles++; }
   finally { db?.close(); }

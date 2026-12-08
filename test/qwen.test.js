@@ -50,41 +50,41 @@ const result = (id, name, { status = 'success', ...rest } = {}) => record('tool_
 const forked = (records, session) => records.map(row => ({ ...row, sessionId: session, forkedFrom: { sessionId: row.sessionId, messageUuid: row.uuid } }));
 const buckets = events => events.map(event => event.tokens);
 
-test('Qwen token counts are split into four exclusive buckets', () => {
+test('Qwen token counts are split into exclusive buckets', () => {
   const cases = [
     // Cache reads are part of the prompt count.
-    [{ promptTokenCount: 1000, candidatesTokenCount: 200, cachedContentTokenCount: 400, totalTokenCount: 1200 }, [600, 400, 200, 0, 0]],
+    [{ promptTokenCount: 1000, candidatesTokenCount: 200, cachedContentTokenCount: 400, totalTokenCount: 1200 }, [600, 400, 200, 0]],
     // Thinking inside the candidates (the total has no room for it) is not added again.
-    [{ promptTokenCount: 1000, candidatesTokenCount: 200, thoughtsTokenCount: 50, cachedContentTokenCount: 400, totalTokenCount: 1200 }, [600, 400, 200, 0, 0]],
-    // Thinking beside the candidates is added once.
-    [{ promptTokenCount: 1000, candidatesTokenCount: 200, thoughtsTokenCount: 50, cachedContentTokenCount: 400, totalTokenCount: 1250 }, [600, 400, 200, 50, 50]],
-    [{ promptTokenCount: 100, candidatesTokenCount: 50, thoughtsTokenCount: 10, cachedContentTokenCount: 5, totalTokenCount: 160 }, [95, 5, 50, 10, 10]],
-    [{ promptTokenCount: 1000, candidatesTokenCount: 0, thoughtsTokenCount: 50, totalTokenCount: 1050 }, [1000, 0, 0, 50, 50]],
-    // Only as much thinking as the total leaves room for; the rest of the gap stays unexplained.
-    [{ promptTokenCount: 1000, candidatesTokenCount: 200, thoughtsTokenCount: 80, totalTokenCount: 1230 }, [1000, 0, 200, 30, 30]],
-    [{ promptTokenCount: 1000, candidatesTokenCount: 200, thoughtsTokenCount: 50, totalTokenCount: 1300 }, [1000, 0, 200, 50, 100]],
+    [{ promptTokenCount: 1000, candidatesTokenCount: 200, thoughtsTokenCount: 50, cachedContentTokenCount: 400, totalTokenCount: 1200 }, [600, 400, 200, 0]],
+    // Whatever the total holds beyond the prompt is output, thinking beside the candidates included.
+    [{ promptTokenCount: 1000, candidatesTokenCount: 200, thoughtsTokenCount: 50, cachedContentTokenCount: 400, totalTokenCount: 1250 }, [600, 400, 250, 0]],
+    [{ promptTokenCount: 100, candidatesTokenCount: 50, thoughtsTokenCount: 10, cachedContentTokenCount: 5, totalTokenCount: 160 }, [95, 5, 60, 0]],
+    [{ promptTokenCount: 1000, candidatesTokenCount: 0, thoughtsTokenCount: 50, totalTokenCount: 1050 }, [1000, 0, 50, 0]],
+    [{ promptTokenCount: 1000, candidatesTokenCount: 200, thoughtsTokenCount: 80, totalTokenCount: 1230 }, [1000, 0, 230, 0]],
+    [{ promptTokenCount: 1000, candidatesTokenCount: 200, thoughtsTokenCount: 50, totalTokenCount: 1300 }, [1000, 0, 300, 0]],
     // Without a total, thinking is taken to be inside the candidates.
-    [{ promptTokenCount: 500, candidatesTokenCount: 120, thoughtsTokenCount: 30, cachedContentTokenCount: 80 }, [420, 80, 120, 0, 0]],
+    [{ promptTokenCount: 500, candidatesTokenCount: 120, thoughtsTokenCount: 30, cachedContentTokenCount: 80 }, [420, 80, 120, 0]],
     // Without candidates, total minus prompt is the output, thinking included.
-    [{ promptTokenCount: 1000, totalTokenCount: 1500 }, [1000, 0, 500, 0, 0]],
-    [{ promptTokenCount: 1000, totalTokenCount: 1500, thoughtsTokenCount: 60 }, [1000, 0, 500, 0, 0]],
-    [{ promptTokenCount: 1000, totalTokenCount: 900 }, [1000, 0, 0, 0, 0]],
+    [{ promptTokenCount: 1000, totalTokenCount: 1500 }, [1000, 0, 500, 0]],
+    [{ promptTokenCount: 1000, totalTokenCount: 1500, thoughtsTokenCount: 60 }, [1000, 0, 500, 0]],
+    [{ promptTokenCount: 1000, totalTokenCount: 900 }, [1000, 0, 0, 0]],
     // Without candidates or a total, recorded thinking is all the output there is.
-    [{ promptTokenCount: 100, thoughtsTokenCount: 20 }, [100, 0, 0, 20, 20]],
+    [{ promptTokenCount: 100, thoughtsTokenCount: 20 }, [100, 0, 20, 0]],
     // A total alone cannot say what was prompt and what was output.
-    [{ totalTokenCount: 321 }, [0, 0, 0, 0, 321]],
-    // A total too small for the candidates bounds them; one no larger than the prompt is ignored.
-    [{ promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 120 }, [100, 0, 20, 0, 0]],
-    [{ promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 90 }, [100, 0, 50, 0, 0]],
-    // A cache count larger than its prompt is capped by it.
-    [{ promptTokenCount: 100, candidatesTokenCount: 1, cachedContentTokenCount: 900 }, [0, 100, 1, 0, 0]],
+    [{ totalTokenCount: 321 }, [0, 0, 0, 321]],
+    // A total too small for the counts beside it is the wrong figure, not the counts.
+    [{ promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 120 }, [100, 0, 50, 0]],
+    [{ promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 90 }, [100, 0, 50, 0]],
+    // A cache count larger than its prompt was counted beside it, and so is it in the total.
+    [{ promptTokenCount: 100, candidatesTokenCount: 1, cachedContentTokenCount: 900 }, [100, 900, 1, 0]],
+    [{ promptTokenCount: 100, candidatesTokenCount: 10, cachedContentTokenCount: 900, totalTokenCount: 1030 }, [100, 900, 30, 0]],
     // Counts that are not whole numbers read as not recorded; a null candidate count is still a recorded zero.
-    [{ promptTokenCount: '100', candidatesTokenCount: 7, cachedContentTokenCount: -5, thoughtsTokenCount: 1.5 }, [0, 0, 7, 0, 0]],
-    [{ promptTokenCount: 100, candidatesTokenCount: null, totalTokenCount: 150 }, [100, 0, 0, 0, 50]],
-    [{}, [0, 0, 0, 0, 0]],
+    [{ promptTokenCount: '100', candidatesTokenCount: 7, cachedContentTokenCount: -5, thoughtsTokenCount: 1.5 }, [0, 0, 7, 0]],
+    [{ promptTokenCount: 100, candidatesTokenCount: null, totalTokenCount: 150 }, [100, 0, 50, 0]],
+    [{}, [0, 0, 0, 0]],
   ];
-  for (const [usage, [input, cacheRead, output, thinking, rest]] of cases) {
-    assert.deepEqual(qwenUsage(usage), { input, cacheRead, output, thinking, rest }, JSON.stringify(usage));
+  for (const [usage, [input, cacheRead, output, unsplit]] of cases) {
+    assert.deepEqual(qwenUsage(usage), { input, cacheRead, output, unsplit }, JSON.stringify(usage));
   }
 });
 
@@ -161,7 +161,7 @@ for (const [label, id] of [['with UUIDs', {}], ['without UUIDs', { uuid: null }]
   await chat(backup, 'chats/session-a.jsonl', transcript);
 
   const { events } = await scan(root, backup);
-  assert.equal(events.length, 10);
+  assert.equal(events.length, 6);
   const merged = mergeEvents(events);
   assert.deepEqual(merged.map(event => [event.timestamp.slice(11, 23), event.sessionId === hash('qwen-code', 'session-a') ? 'a'
     : event.sessionId === hash('qwen-code', `${project}-session-a`) ? 'file' : 'b', event.tokens.input, event.tokens.output]).sort(), [
@@ -187,13 +187,13 @@ test('Qwen identifies a response by its record UUID', async t => {
     assistant({ promptTokenCount: 30, candidatesTokenCount: 9 }, { uuid: 'pieces', time: '2026-03-01T10:01:01.000Z' }),
   ]);
   await chat(root, 'chats/archive/session-one.jsonl', twins);
-  // The same UUID under another session is another session's record.
-  await chat(root, 'chats/session-two.jsonl', [assistant(usage, { uuid: 'twin-1', time: '2026-03-01T10:00:00.000Z', session: 'session-two' })]);
+  // A branch copies a record with its UUID; read first or not, the copy is the original's.
+  await chat(root, 'chats/a-copy.jsonl', forked([twins[0]], 'a-copy'));
 
   const { events } = await scan(root);
-  assert.equal(events.length, 7);
-  assert.deepEqual(mergeEvents(events).map(event => [event.sessionId === hash('qwen-code', 'session-one') ? 'one' : 'two', event.tokens.input, event.tokens.output].join(' ')).sort(),
-    ['one 100 50', 'one 100 50', 'one 30 9', 'two 100 50']);
+  assert.equal(events.length, 3);
+  assert.deepEqual(mergeEvents(events).map(event => [event.sessionId === hash('qwen-code', 'session-one') ? 'one' : 'copy', event.tokens.input, event.tokens.output].join(' ')).sort(),
+    ['one 100 50', 'one 100 50', 'one 30 9']);
 });
 
 test('Qwen counts each call a model response made, once', async t => {
@@ -252,8 +252,9 @@ test('Qwen counts each call a model response made, once', async t => {
   ]);
   assert.equal(new Set(toolEvents.map(event => event.id)).size, 7);
   assert.ok(toolEvents.every(event => event.agent === 'qwen-code' && event.machineId === 'local-machine'));
-  // The branch's inherited responses and the subagent's rounds add no tokens.
-  assert.deepEqual(mergeEvents(events).map(event => [event.sessionId === one ? 'one' : 'fork', event.tokens.input]), [['one', 100], ['one', 100], ['fork', 100]]);
+  // The branch's inherited responses are its source's; the subagent's round is counted with the model its sidecar names.
+  assert.deepEqual(mergeEvents(events).map(event => [event.sessionId === one ? 'one' : 'fork', event.model, event.tokens.input, event.tokens.output]),
+    [['one', 'qwen3-coder-plus', 100, 50], ['one', 'qwen3-coder-plus', 100, 50], ['one', 'qwen3-coder-plus', 7000, 70], ['fork', 'qwen3-coder-plus', 100, 50]]);
   assert.deepEqual(activityEvents, []);
   assert.deepEqual([diagnostics.invalidToolRecords, diagnostics.invalidRecords, diagnostics.unsupportedLogFiles], [3, 0, 0]);
   const again = await scan(root, backup);
@@ -323,41 +324,158 @@ test('Qwen counts a thank-you only where a person typed it', async t => {
   assert.deepEqual(again.activityEvents.map(event => event.id), activityEvents.map(event => event.id));
 });
 
-test('Qwen skips unusable records and reports them', async t => {
+test('Qwen counts what it can of odd records, and reports what it cannot', async t => {
   const root = await tree(t);
   await chat(root, 'chats/chat.jsonl', [
     assistant({ promptTokenCount: 20, candidatesTokenCount: 3 }, { time: '2026-02-01T00:30:00.000Z' }),
-    // No time, a time that is not one, a time without a zone, and a number: never the file's own date.
+    // No time, a time that is not one and a time without a zone take the time of the record before: never the file's own date.
     assistant({ promptTokenCount: 1 }, { time: null }),
-    assistant({ promptTokenCount: 1 }, { time: 'invalid' }),
-    assistant({ promptTokenCount: 1 }, { time: '2026-02-01T00:30:00.000' }),
-    assistant({ promptTokenCount: 1 }, { time: 1769905800000 }),
+    assistant({ promptTokenCount: 2 }, { time: 'invalid' }),
+    assistant({ promptTokenCount: 3 }, { time: '2026-02-01T00:30:00.000' }),
+    // Milliseconds since 1970 are a time.
+    assistant({ promptTokenCount: 4 }, { time: 1769905860000 }),
     // Usage that is not a set of counts.
     assistant(privateText),
     assistant([1, 2, 3]),
     // A count too large to be one.
     assistant({ promptTokenCount: Number.MAX_SAFE_INTEGER, thoughtsTokenCount: 5 }),
-    // Nothing to count, so nothing to report: empty usage, none at all, a total alone, and other record types.
+    // Nothing to count, so nothing to report: empty usage, none at all, and other record types.
     assistant({}, { time: null }),
     assistant(null, { time: null }),
     assistant(undefined, { time: null }),
-    assistant({ totalTokenCount: 321 }, { time: null }),
     { type: 'user', usageMetadata: privateText },
     { ...assistant({ promptTokenCount: 5, candidatesTokenCount: 5 }), type: 'Assistant' },
     `{"type":"assistant","usageMetadata":{"promptTokenCount":5,"text":"${privateText}`,
     '',
     '[1,2,3]',
+    // A total alone is split by the mix of the session's other requests.
+    assistant({ totalTokenCount: 321 }, { time: null }),
     assistant({ promptTokenCount: 40, candidatesTokenCount: 4 }, { time: '2026-02-01T00:31:00.000Z' }),
+  ]);
+  // A first record with no time takes the next one's.
+  await chat(root, 'chats/late.jsonl', [
+    assistant({ promptTokenCount: 6, candidatesTokenCount: 1 }, { time: null, session: 'late' }),
+    user('go on', { time: '2026-02-02T00:00:00.000Z', session: 'late' }),
   ]);
   // Not a chat log at all.
   await chat(root, 'chats/other-tool.jsonl', [{ kind: 'message', text: privateText }, [privateText]]);
   await chat(root, 'chats/empty.jsonl', []);
+  // Nothing in the file says when it happened.
   await chat(root, 'chats/archive/chat.jsonl', [assistant({ promptTokenCount: 1, candidatesTokenCount: 1 }, { time: 'yesterday' })], 'second-project');
 
   const { events, diagnostics } = await scan(root);
-  assert.deepEqual(buckets(events), [{ input: 20, cacheRead: 0, cacheWrite: 0, output: 3 }, { input: 40, cacheRead: 0, cacheWrite: 0, output: 4 }]);
-  assert.deepEqual(diagnostics, { files: 4, invalidRecords: 8, invalidToolRecords: 0, malformedLines: 1,
+  const at = minute => `2026-02-01T00:${minute}:00.000Z`;
+  assert.deepEqual(events.map(event => [event.timestamp, event.tokens]), [
+    [at(30), { input: 20, cacheRead: 0, cacheWrite: 0, output: 3 }],
+    [at(30), { input: 1, cacheRead: 0, cacheWrite: 0, output: 0 }],
+    [at(30), { input: 2, cacheRead: 0, cacheWrite: 0, output: 0 }],
+    [at(30), { input: 3, cacheRead: 0, cacheWrite: 0, output: 0 }],
+    [at(31), { input: 4, cacheRead: 0, cacheWrite: 0, output: 0 }],
+    // The rest of the session is 70 input to 7 output. The record before it is the one with too large a count.
+    ['2026-02-23T14:24:56.857Z', { input: 292, cacheRead: 0, cacheWrite: 0, output: 29 }],
+    [at(31), { input: 40, cacheRead: 0, cacheWrite: 0, output: 4 }],
+    ['2026-02-02T00:00:00.000Z', { input: 6, cacheRead: 0, cacheWrite: 0, output: 1 }],
+  ]);
+  assert.deepEqual(diagnostics, { files: 5, invalidRecords: 4, invalidToolRecords: 0, malformedLines: 1,
     unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 1 });
+});
+
+test('Qwen counts what a branch copied under its source, once whether or not the source is on disk', async t => {
+  const at = second => `2026-04-02T09:00:0${second}.000Z`;
+  const source = [assistant({ promptTokenCount: 10, candidatesTokenCount: 1 }, { uuid: 's1', time: at(1), session: 'src' })];
+  const branch = [...forked(source, 'br'), assistant({ promptTokenCount: 20, candidatesTokenCount: 2 }, { uuid: 'b1', time: at(2), session: 'br' })];
+  // A branch of a branch names only the branch it copied.
+  const again = [...forked(branch, 'br2'), assistant({ promptTokenCount: 30, candidatesTokenCount: 3 }, { uuid: 'c1', time: at(3), session: 'br2' })];
+  const seen = events => mergeEvents(events).map(event => [Object.entries({ src: 'src', br: 'br', br2: 'br2' })
+    .find(([, name]) => event.sessionId === hash('qwen-code', name))[0], event.tokens.input]);
+
+  const all = await tree(t);
+  await chat(all, 'chats/a-br2.jsonl', again);
+  await chat(all, 'chats/b-br.jsonl', branch);
+  await chat(all, 'chats/src.jsonl', source);
+  const both = await scan(all);
+  assert.deepEqual(seen(both.events), [['src', 10], ['br', 20], ['br2', 30]]);
+
+  // With the sources gone, the copies are the only record of their usage.
+  const alone = await tree(t);
+  await chat(alone, 'chats/br2.jsonl', again);
+  const only = await scan(alone);
+  assert.deepEqual(seen(only.events), [['br', 10], ['br', 20], ['br2', 30]]);
+  // An export made then merges with a later scan of everything.
+  assert.equal(mergeEvents(only.events, both.events).length, 3);
+});
+
+// A telemetry event Qwen Code writes into the session for every model request it records.
+const telemetry = (counts, { at, execution, subagent, session = 'main', ...rest } = {}) => record('system', { subtype: 'ui_telemetry', provenance: 'system', time: at, session,
+  systemPayload: { uiEvent: { 'event.name': 'qwen-code.api_response', 'event.timestamp': at, response_id: 'chatcmpl-1', ...(execution ? { execution_id: execution } : {}),
+    model: 'qwen3-coder-plus', duration_ms: 900, input_token_count: counts[0], output_token_count: counts[1], cached_content_token_count: counts[2] ?? 0,
+    thoughts_token_count: 0, total_token_count: counts[0] + counts[1], prompt_id: `${privateText}########1`, response_text: privateText, auth_type: 'qwen-oauth',
+    ...(subagent ? { subagent_id: subagent, subagent_type: 'Explore', subagent_name: 'Explore' } : {}) } }, ...rest });
+// A line of the token ledger in usage/token-usage-<month>.jsonl.
+const ledger = (session, counts, { at, execution, model = 'qwen3-coder-plus' } = {}) => ({ schemaVersion: 1, id: `ledger-${++serial}`,
+  ...(execution ? { executionId: execution } : {}), timestamp: at, localDate: at.slice(0, 10), localMonth: at.slice(0, 7), sessionId: session, model,
+  authType: 'qwen-oauth', source: 'main', inputTokens: counts[0], outputTokens: counts[1], cachedTokens: counts[2] ?? 0, thoughtsTokens: 0,
+  totalTokens: counts[0] + counts[1], apiDurationMs: 900 });
+
+test('Qwen counts the requests that only its telemetry and its token ledger record', async t => {
+  const root = await tree(t);
+  const other = await tree(t);
+  const at = second => `2026-04-01T09:00:${String(second).padStart(2, '0')}.000Z`;
+  const reply = (counts, second) => assistant({ promptTokenCount: counts[0], candidatesTokenCount: counts[1], cachedContentTokenCount: counts[2] }, { time: at(second), session: 'main' });
+  const transcript = [
+    reply([100, 50, 40], 1), telemetry([100, 50, 40], { at: at(1), execution: 'e1' }),
+    // A request in the middle of a turn that left no response record of its own.
+    telemetry([150, 30], { at: at(2), execution: 'e2' }),
+    reply([200, 20], 3), telemetry([200, 20], { at: at(3), execution: 'e3' }),
+    // A subagent's requests: one its own log holds, one from a log that is gone.
+    telemetry([7000, 70], { at: at(4), execution: 'e4', subagent: 'explore-7f3c' }),
+    telemetry([800, 8], { at: at(5), execution: 'e5', subagent: 'explore-0000' }),
+    // An older event with no execution ID.
+    telemetry([60, 6], { at: at(6) }),
+  ];
+  await chat(root, 'chats/main.jsonl', transcript);
+  await chat(root, 'chats/archive/main.jsonl', transcript);
+  await chat(root, 'subagents/main/agent-explore-7f3c.jsonl', [record('assistant', { agentId: 'explore-7f3c', isSidechain: true, time: at(4), session: 'main',
+    message: { role: 'model', parts: [{ text: privateText }] }, usageMetadata: { promptTokenCount: 7000, candidatesTokenCount: 70 } })]);
+  // The ledger has every request again, a compression summary that no session file records, and a session whose file is gone.
+  await mkdir(join(other, 'usage'));
+  await writeFile(join(other, 'usage', 'token-usage-2026-04.jsonl'), [
+    ...[[100, 50, 40], [150, 30], [200, 20], [7000, 70], [800, 8]].map((counts, index) => ledger('main', counts, { at: at(index + 1), execution: `e${index + 1}` })),
+    ledger('main', [60, 6], { at: at(6) }),
+    ledger('main', [5000, 500], { at: at(7), execution: 'e7', model: 'qwen3-coder-flash' }),
+    ledger('gone', [300, 30], { at: at(8), execution: 'g1' }),
+    { sessionId: 'main', timestamp: 'yesterday', inputTokens: 1 },
+  ].map(line => JSON.stringify(line)).join('\n'));
+  // A subagent's round names no model, but its telemetry does.
+
+  const expected = [
+    ['main', 'qwen3-coder-plus', at(1), 60, 40, 50], ['main', 'qwen3-coder-plus', at(2), 150, 0, 30], ['main', 'qwen3-coder-plus', at(3), 200, 0, 20],
+    ['main', 'qwen3-coder-plus', at(4), 7000, 0, 70], ['main', 'qwen3-coder-plus', at(5), 800, 0, 8], ['main', 'qwen3-coder-plus', at(6), 60, 0, 6],
+    ['main', 'qwen3-coder-flash', at(7), 5000, 0, 500], ['gone', 'qwen3-coder-plus', at(8), 300, 0, 30],
+  ];
+  const seen = events => mergeEvents(events).map(event => [event.sessionId === hash('qwen-code', 'main') ? 'main' : event.sessionId === hash('qwen-code', 'gone') ? 'gone' : '?',
+    event.model, event.timestamp, event.tokens.input, event.tokens.cacheRead, event.tokens.output]);
+  const first = await scan(root, other);
+  assert.deepEqual(seen(first.events), expected);
+  assert.equal(first.diagnostics.invalidRecords, 1);
+  // The data folders can come in either order, and a re-scan gives every request the ID it had.
+  const reversed = await scan(other, root);
+  assert.deepEqual(seen(reversed.events), expected);
+  assert.deepEqual(mergeEvents(reversed.events).map(event => event.id), mergeEvents(first.events).map(event => event.id));
+  // Without the ledger, telemetry alone holds the requests that never became a response record.
+  assert.deepEqual(seen((await scan(root)).events).map(row => row[3]), [60, 150, 200, 7000, 800, 60]);
+});
+
+test('Qwen names no model for a subagent whose sidecar is missing', async t => {
+  const root = await tree(t);
+  await chat(root, 'subagents/session-one/agent-a1.jsonl', [record('assistant', { agentId: 'a1', isSidechain: true,
+    message: { role: 'model', parts: [] }, usageMetadata: { promptTokenCount: 9, candidatesTokenCount: 1 } })]);
+  await chat(root, 'subagents/session-one/agent-a2.jsonl', [record('assistant', { agentId: 'a2', isSidechain: true,
+    message: { role: 'model', parts: [] }, usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 1 } })]);
+  await chat(root, 'subagents/session-one/agent-a2.meta.json', [{ agentId: 'a2', description: privateText, model: ' qwen3-coder-plus ' }]);
+  const { events } = await scan(root);
+  assert.deepEqual(events.map(event => [event.model, event.tokens.input, event.sessionId === hash('qwen-code', 'session-one')]),
+    [['unknown', 9, true], ['qwen3-coder-plus', 8, true]]);
 });
 
 test('Qwen treats a missing or misplaced data folder as no data', async t => {

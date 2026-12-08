@@ -2,6 +2,7 @@
 import { realpath } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import * as zlib from 'node:zlib';
+import { TOKEN_KEYS } from '../core.js';
 import { manners } from '../activity.js';
 import { addActivity, addTool, addUsage, bareModel, children, files, hasId, records } from './io.js';
 
@@ -29,9 +30,13 @@ function millis(value) {
   return time >= 0 && time <= LAST_INSTANT ? time : null;
 }
 
-// The copy of a session kept before a compaction, and the log of a run's inner
-// steps. OpenClaw leaves both out of its own usage totals.
-const NOT_A_SESSION = /\.(?:trajectory|checkpoint\.[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i;
+// <session>.checkpoint.<uuid>.jsonl is a byte copy of the session file taken
+// before a compaction. Its messages are the session's, so a copy of one the
+// session file still holds is that message, and one the session no longer
+// holds is counted from the checkpoint.
+const CHECKPOINT = /\.checkpoint\.[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+// <session>.trajectory.jsonl logs a run's inner steps, among them each attempt's summed usage.
+const TRAJECTORY = /^(.+)\.trajectory\.jsonl$/;
 
 // A session file keeps its name when it is archived: <session>.jsonl,
 // <session>.jsonl.deleted.<time> or <session>.jsonl.reset.<time>.
@@ -39,8 +44,8 @@ function sessionName(name) {
   const at = name.indexOf('.jsonl');
   const suffix = at < 0 ? '' : name.slice(at);
   if (suffix !== '.jsonl' && !suffix.startsWith('.jsonl.deleted.') && !suffix.startsWith('.jsonl.reset.')) return null;
-  if (NOT_A_SESSION.test(name.slice(0, at))) return null;
-  return name.slice(0, at) || name;
+  if (/\.trajectory$/i.test(name.slice(0, at))) return null;
+  return name.slice(0, at).replace(CHECKPOINT, '') || name;
 }
 
 // The model's request for a tool is a block of its message. Older sessions used two other names for the block.
@@ -117,6 +122,7 @@ function read(record, reader, rowTime, state, out) {
   }
   const message = record.message;
   if (record.type !== 'message' || !object(message)) return null;
+  // A message with no time of its own takes its row's, or the nearest record's in its file.
   const time = millis(message.timestamp) ?? millis(record.timestamp) ?? rowTime;
   note(message, reader, time, state, out);
   if (message.role !== 'assistant' || message.usage == null) return null;
@@ -127,10 +133,11 @@ function read(record, reader, rowTime, state, out) {
   const counted = tokens.input + tokens.cacheRead + tokens.cacheWrite + tokens.output;
   const reported = Math.max(whole(usage.totalTokens), counted);
   if (!Number.isSafeInteger(reported)) { out.diagnostics.invalidRecords++; return null; }
-  // A record with only a total says nothing about what kind of tokens they were.
-  if (!counted) return null;
-  if (time === null) { out.diagnostics.invalidRecords++; return null; }
-  return { session: reader.session, time, tokens, extra: reported - counted,
+  // A total above the buckets holds output they leave out. A total alone says
+  // nothing of what kind of tokens it was, and is split once everything is read.
+  if (counted) tokens.output += reported - counted;
+  if (!reported) return null;
+  return { session: reader.session, time, tokens, stated: counted ? 0 : reported,
     model: text(message.modelId) ?? text(message.model) ?? reader.model ?? 'unknown',
     // What OpenClaw worked out this message cost, from the prices it holds for the model.
     // It writes zero for a model it holds no price for, so a zero is left to the estimate.
@@ -164,7 +171,8 @@ const MAX_EVENT_BYTES = 4 * 1024 * 1024;
 // with no text column, so it cannot be cut down inside SQLite. It is decoded
 // here and read like a line of a session file.
 const PACKED = `CASE WHEN event_json IS NULL AND typeof(event_zstd)='blob' AND length(event_zstd) BETWEEN 1 AND ${MAX_EVENT_BYTES} THEN event_zstd END`;
-const rows = packed => `SELECT CASE WHEN typeof(session_id)='text' THEN session_id END AS session, ${packed ? PACKED : 'NULL'} AS packed,
+// `scope` narrows the rows to one session, or to one row of it.
+const rows = (packed, scope) => `SELECT CASE WHEN typeof(session_id)='text' THEN session_id END AS session, ${packed ? PACKED : 'NULL'} AS packed,
   CASE WHEN typeof(created_at) IN ('integer','real') AND created_at BETWEEN 0 AND ${LAST_INSTANT} THEN CAST(created_at AS INTEGER) END AS created,
   CASE WHEN typeof(event_json)='text' AND json_valid(event_json) THEN json_object(
     'type',${at('type')},'id',${at('id')},'customType',${at('customType')},'timestamp',${at('timestamp')},${source('')},
@@ -184,8 +192,33 @@ const rows = packed => `SELECT CASE WHEN typeof(session_id)='text' THEN session_
         'senderIdentity',json_object('senderKind',${at('message.__openclaw.senderIdentity.senderKind')})) END),
       'content',${CONTENT}) END)) END AS event
   FROM transcript_events
-  WHERE ${packed ? 'event_json IS NULL OR ' : ''}${WANTED.map(word => `instr(event_json,'"${word}"')`).join(' OR ')}
-  ORDER BY session_id, seq`;
+  WHERE ${scope} AND (${packed ? 'event_json IS NULL OR ' : ''}${WANTED.map(word => `instr(event_json,'"${word}"')`).join(' OR ')})
+  ORDER BY seq`;
+
+// The time a record carries, as milliseconds, or null.
+const recordTime = record => (object(record) ? millis(record.message?.timestamp) ?? millis(record.timestamp) : null);
+
+// The usage of one session file or one session's rows, in order. A message with
+// no time takes the nearest earlier record's time, then the nearest later one's.
+function timeline(name, ids) {
+  let last = null;
+  const entries = [];
+  const waiting = [];
+  return {
+    reader: { session: name, ids, model: null, asked: new Map() },
+    seen(time) { if (time === null) return; last = time; for (const entry of waiting.splice(0)) entry.time = time; },
+    add(entry) {
+      if (entry.time === null) { entry.nth = entries.length; if (last === null) waiting.push(entry); else entry.time = last; }
+      entries.push(entry);
+    },
+    end(into, out) {
+      for (const entry of entries) {
+        if (entry.time === null) out.diagnostics.invalidRecords++;
+        else into.push(entry);
+      }
+    },
+  };
+}
 
 // agents/<agent>/agent/openclaw-agent.sqlite: the live sessions of one agent, from OpenClaw 2026.9.
 async function database(path, state, out) {
@@ -200,22 +233,38 @@ async function database(path, state, out) {
       out.diagnostics.unsupportedLogFiles++;
       return;
     }
-    let reader = null;
     const packed = columns.has('event_zstd');
     let undecodable = false;
-    for (const row of db.prepare(rows(packed)).iterate()) {
+    const take = (row, session) => {
       let event;
       if (row.packed) {
-        if (!zlib.zstdDecompressSync) { undecodable = true; continue; }
+        if (!zlib.zstdDecompressSync) { undecodable = true; return; }
         try { event = JSON.parse(zlib.zstdDecompressSync(row.packed, { maxOutputLength: MAX_EVENT_BYTES }).toString('utf8')); }
-        catch { out.diagnostics.malformedLines++; continue; }
-      } else if (row.event === null) { out.diagnostics.malformedLines++; continue; }
+        catch { out.diagnostics.malformedLines++; return; }
+      } else if (row.event === null) { out.diagnostics.malformedLines++; return; }
       else event = JSON.parse(row.event);
-      if (typeof row.session !== 'string') { out.diagnostics.invalidRecords++; continue; }
-      if (reader?.session !== row.session) reader = { session: row.session, ids: true, model: null, asked: new Map() };
+      if (typeof row.session !== 'string') { out.diagnostics.invalidRecords++; return; }
+      session.seen(row.created ?? recordTime(event));
       // A message with no time of its own happened when its row was written.
-      const entry = read(event, reader, row.created, state, out);
-      if (entry) state.sqlite.push(entry);
+      const entry = read(event, session.reader, row.created, state, out);
+      if (entry) session.add(entry);
+    };
+    // Sessions are read one at a time, and a session SQLite fails to read is
+    // read again row by row, so one damaged row costs only itself.
+    const query = db.prepare(rows(packed, 'session_id IS ?'));
+    const single = db.prepare(rows(packed, 'session_id IS ? AND seq IS ?'));
+    for (const { id } of db.prepare('SELECT DISTINCT session_id AS id FROM transcript_events ORDER BY session_id').all()) {
+      let session = timeline(typeof id === 'string' ? id : null, true);
+      try {
+        for (const row of query.iterate(id)) take(row, session);
+      } catch {
+        session = timeline(typeof id === 'string' ? id : null, true);
+        for (const { seq } of db.prepare('SELECT seq FROM transcript_events WHERE session_id IS ? ORDER BY seq').all(id)) {
+          try { for (const row of single.iterate(id, seq)) take(row, session); }
+          catch { out.diagnostics.malformedLines++; }
+        }
+      }
+      session.end(state.sqlite, out);
     }
     // This Node cannot decode zstd (it arrived in 22.15), so the cold sessions are missing.
     if (undecodable) out.diagnostics.unsupportedCompressedFiles = (out.diagnostics.unsupportedCompressedFiles ?? 0) + 1;
@@ -272,7 +321,8 @@ function emitActivity(state, out) {
   state.activities = new Set(out.activityEvents.slice(activities));
 }
 // What a message looks like in both stores: where, when and how many tokens.
-const place = entry => [entry.session, entry.time, entry.tokens, entry.extra];
+// A message dated by its neighbours is told from others dated so by its place in its file or session.
+const place = entry => [entry.session, entry.time, entry.tokens, entry.stated, ...(entry.nth === undefined ? [] : [entry.nth])];
 
 // `openclaw doctor --fix` copies session files into the database and leaves the
 // files behind, and an archived or renamed home repeats what the live one holds.
@@ -310,17 +360,85 @@ function emit(state, out) {
   // A message keeps one identity before and after it moves into the database:
   // its place, and its turn among the few that share that place.
   kept.sort((a, b) => a.time - b.time || order(a.event ?? '', b.event ?? '') || (a.cost ?? -1) - (b.cost ?? -1) || order(a.model, b.model));
+  // A total alone is split by the mix of the session's other messages, then the model's, then read as input.
+  const mixes = { session: new Map(), model: new Map() };
+  for (const entry of kept) {
+    if (entry.stated) continue;
+    for (const [kind, value] of [['session', entry.session], ['model', bareModel(entry.model)]]) mixes[kind].set(value, plus(mixes[kind].get(value), entry.tokens));
+  }
+  const counted = new Map();
   const turns = new Map();
   for (const entry of kept) {
     const where = JSON.stringify(place(entry));
     const turn = turns.get(where) ?? 0;
     turns.set(where, turn + 1);
+    const model = bareModel(entry.model);
+    const tokens = entry.stated ? divide(entry.stated, [mixes.session.get(entry.session), mixes.model.get(model)]
+      .find(mix => mix && size(mix) > 0 && Number.isSafeInteger(size(mix))) ?? { ...none(), input: 1 }) : entry.tokens;
+    counted.set(entry.session, plus(counted.get(entry.session), tokens));
     addUsage(out, { agent: 'openclaw', session: entry.session, identity: ['message', ...place(entry), turn],
-      model: bareModel(entry.model), time: new Date(entry.time).toISOString(), tokens: entry.tokens },
+      model, time: new Date(entry.time).toISOString(), tokens },
     entry.cost > 0 && entry.cost <= Number.MAX_SAFE_INTEGER ? { recordedUsd: entry.cost } : {});
+  }
+  // A trajectory log adds up each attempt's requests, compaction and retries
+  // included. What a session's log holds beyond its counted messages is spread
+  // evenly over the days its attempts ran, as rows that stand for many requests.
+  const attempts = new Map();
+  for (const attempt of state.trajectory.values()) attempts.set(attempt.session, [...attempts.get(attempt.session) ?? [], attempt]);
+  for (const [session, list] of [...attempts].sort(([a], [b]) => order(a, b))) {
+    const logged = list.reduce((sum, attempt) => plus(sum, attempt.tokens), none());
+    const before = counted.get(session) ?? none();
+    const beyond = Object.fromEntries(TOKEN_KEYS.map(key => [key, Math.max(0, logged[key] - before[key])]));
+    if (!size(beyond) || !Number.isSafeInteger(size(beyond))) continue;
+    // Each day's share is dated by that day's first attempt.
+    const firsts = new Map();
+    for (const attempt of list) {
+      const day = new Date(attempt.time).toISOString().slice(0, 10);
+      firsts.set(day, Math.min(firsts.get(day) ?? Infinity, attempt.time));
+    }
+    const days = [...firsts.keys()].sort();
+    const share = new Map();
+    for (const attempt of list) share.set(attempt.model, (share.get(attempt.model) ?? 0) + size(attempt.tokens));
+    const model = [...share].sort((a, b) => b[1] - a[1] || order(a[0], b[0]))[0][0];
+    days.forEach((day, index) => {
+      const tokens = Object.fromEntries(TOKEN_KEYS.map(key => [key, Math.floor(beyond[key] / days.length) + (index < beyond[key] % days.length ? 1 : 0)]));
+      if (size(tokens)) addUsage(out, { agent: 'openclaw', session, identity: ['trajectory', session, day], model: bareModel(model),
+        time: new Date(firsts.get(day)).toISOString(), tokens }, { aggregate: true });
+    });
   }
   state.events = new Set(out.events.slice(rest));
   emitActivity(state, out);
+}
+
+const none = () => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
+const size = tokens => tokens.input + tokens.cacheRead + tokens.cacheWrite + tokens.output;
+const plus = (sum = none(), tokens) => Object.fromEntries(TOKEN_KEYS.map(key => [key, sum[key] + tokens[key]]));
+// Split a whole number of tokens by the mix of `weights`. The parts sum to `amount`.
+function divide(amount, weights) {
+  const sum = size(weights);
+  const [largest] = TOKEN_KEYS.toSorted((a, b) => weights[b] - weights[a]);
+  const parts = Object.fromEntries(TOKEN_KEYS.map(key => [key, key === largest ? 0 : Math.floor(amount * weights[key] / sum)]));
+  parts[largest] = amount - size(parts);
+  return parts;
+}
+
+// <session>.trajectory.jsonl: one "model.completed" event per attempt of a run,
+// with the usage of every request the attempt made, summed. Nothing else in it is read.
+async function readTrajectory(path, session, state, out) {
+  let last = null;
+  for await (const event of records(path, out.diagnostics)) {
+    if (!object(event)) continue;
+    last = millis(event.ts) ?? last;
+    if (event.type !== 'model.completed' || (event.source !== undefined && event.source !== 'runtime')) continue;
+    const usage = event.data?.usage;
+    if (!object(usage)) continue;
+    const tokens = { input: whole(usage.input), cacheRead: whole(usage.cacheRead), cacheWrite: whole(usage.cacheWrite), output: whole(usage.output) };
+    tokens.output += Math.max(0, whole(usage.total) - size(tokens));
+    if (!size(tokens) || !Number.isSafeInteger(size(tokens)) || last === null) { if (size(tokens)) out.diagnostics.invalidRecords++; continue; }
+    // A copy of the log in another home is the same attempt.
+    state.trajectory.set(JSON.stringify([session, event.traceId ?? null, event.runId ?? null, event.seq ?? null, last]),
+      { session, time: last, model: text(event.modelId) ?? 'unknown', tokens });
+  }
 }
 
 // What each scan has read so far, kept beside its `out` because the homes are
@@ -329,7 +447,7 @@ const scans = new WeakMap();
 
 export async function scanOpenClaw(root, out) {
   const state = scans.get(out) ?? { roots: new Set(), sqlite: [], jsonl: [], events: new Set(),
-    calls: [], thanks: [], forks: new Set(), tools: new Set(), activities: new Set() };
+    calls: [], thanks: [], forks: new Set(), tools: new Set(), activities: new Set(), trajectory: new Map() };
   scans.set(out, state);
   // An old-name home is often a link to the new one. Read each real directory once.
   const home = await realpath(root).catch(() => root);
@@ -345,12 +463,16 @@ export async function scanOpenClaw(root, out) {
     if (found) await database(join(dir, 'openclaw-agent.sqlite'), state, out);
   }
   // Normally agents/<agent>/sessions/<session>.jsonl, but older layouts differ: take the whole tree.
-  for await (const path of files(home, out.diagnostics, name => sessionName(name) !== null, Infinity)) {
-    const reader = { session: sessionName(basename(path)), ids: false, model: null, asked: new Map() };
+  for await (const path of files(home, out.diagnostics, name => sessionName(name) !== null || TRAJECTORY.test(name), Infinity)) {
+    const trajectory = basename(path).match(TRAJECTORY)?.[1];
+    if (trajectory) { await readTrajectory(path, trajectory, state, out); continue; }
+    const session = timeline(sessionName(basename(path)), false);
     for await (const record of records(path, out.diagnostics)) {
-      const entry = read(record, reader, null, state, out);
-      if (entry) state.jsonl.push(entry);
+      session.seen(recordTime(record));
+      const entry = read(record, session.reader, null, state, out);
+      if (entry) session.add(entry);
     }
+    session.end(state.jsonl, out);
   }
   emit(state, out);
 }

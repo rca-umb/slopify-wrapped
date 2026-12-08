@@ -65,18 +65,24 @@ test('Cline extension tasks give one event per finished request, with its own ca
     request(8, used(200, 40, 20, 30, { cost: 0.004 }), { model: null }),
     request(9, used(9, 9), { model: 'UNKNOWN' }),
     request(10, used(9, 9), { model: '   ' }),
-    // Not requests: one still running, one being streamed, damaged text, an all-zero row, and the two totals.
+    // Not requests: one still running, damaged text, and rows with no tokens, even at a cost.
     request(11, {}),
-    request(12, used(500, 50, 10, 10, { cost: 0.004 }), { partial: true }),
     { ...request(13, {}), text: '{malformed' },
     { ...request(13, {}), text: '[1,2]' },
     { ...request(13, {}), text: 5 },
     request(14, used(0, 0, 0, 0, { cost: 0.5 })),
-    request(15, { tokensIn: 1, tokensOut: 1, cacheReads: 0 }),
     request(16, { cost: 0.5 }),
-    { ...request(17, used(8, 2, 1, 1, { cost: 0.5 })), say: 'deleted_api_reqs' },
-    { ...request(18, used(8, 2, 1, 1, { source: 'subagents' })), say: 'subagent_usage' },
     { ...request(19, used(8, 2, 1, 1)), type: 'ask' },
+    // A row caught while being streamed counts, unless its whole version is there too.
+    request(12, used(500, 50, 10, 10, { cost: 0.004 }), { partial: true }),
+    request(20, used(3, 1), { partial: true }),
+    request(20, used(4, 1)),
+    // A missing cache counter is none.
+    request(15, { tokensIn: 1, tokensOut: 1, cacheReads: 0 }),
+    // The totals of deleted requests and of a batch of subagents: each stands for many requests.
+    { ...request(17, used(8, 2, 1, 1, { cost: 0.5 })), say: 'deleted_api_reqs' },
+    { ...request(18, used(6, 3, 0, 0, { source: 'subagents' })), say: 'subagent_usage' },
+    { ...request(18, used(5, 0, 0, 0, { source: 'subagents' }), { model: null }), say: 'subagent_usage' },
     null, 'text', 7,
   ]);
   // Neither of these may stand in for a missing model.
@@ -94,7 +100,16 @@ test('Cline extension tasks give one event per finished request, with its own ca
     ['unknown', iso(8), { input: 200, cacheRead: 20, cacheWrite: 30, output: 40 }, 0.004],
     ['unknown', iso(9), { input: 9, cacheRead: 0, cacheWrite: 0, output: 9 }, undefined],
     ['unknown', iso(10), { input: 9, cacheRead: 0, cacheWrite: 0, output: 9 }, undefined],
+    ['claude-sonnet-4-20250514', iso(12), { input: 500, cacheRead: 10, cacheWrite: 10, output: 50 }, 0.004],
+    ['claude-sonnet-4-20250514', iso(20), { input: 4, cacheRead: 0, cacheWrite: 0, output: 1 }, undefined],
+    ['claude-sonnet-4-20250514', iso(15), { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }, undefined],
+    ['claude-sonnet-4-20250514', iso(17), { input: 8, cacheRead: 1, cacheWrite: 1, output: 2 }, 0.5],
+    ['claude-sonnet-4-20250514', iso(18), { input: 6, cacheRead: 0, cacheWrite: 0, output: 3 }, undefined],
+    ['unknown', iso(18), { input: 5, cacheRead: 0, cacheWrite: 0, output: 0 }, undefined],
   ]);
+  assert.deepEqual(events.map(event => event.aggregate ?? false), [...Array(13).fill(false), true, true, true]);
+  assert.equal(events[14].id, hash('cline', ['task:1790000000000', 'subagent_usage', start + 18_000, 0]));
+  assert.equal(events[15].id, hash('cline', ['task:1790000000000', 'subagent_usage', start + 18_000, 1]));
   assert.ok(events.every(event => event.agent === 'cline' && event.machineId === 'local-machine'
     && event.sessionId === hash('cline', 'task:1790000000000')));
   assert.equal(new Set(events.map(event => event.id)).size, events.length);
@@ -106,15 +121,21 @@ test('Cline extension tasks give one event per finished request, with its own ca
     unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 });
 });
 
-test('Cline extension rows with broken counters or no time of their own are counted as invalid', async t => {
+test('Cline extension rows count the counters that are counts, and borrow a time when theirs is unusable', async t => {
   const root = await tree(t);
   const whole = used(1, 1, 0, 0, { cost: 0.5 });
+  const one = { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 };
+  const output = { input: 0, cacheRead: 0, cacheWrite: 0, output: 1 };
   await put(root, 'tasks/task-a/ui_messages.json', [
+    // No time of its own, and none earlier: the nearest later row's.
+    { ...request(0, whole), ts: undefined },
     request(1, used('1', 1)),
     request(2, used(-1, 1)),
     request(3, used(1.5, 1)),
+    // Too large to add up: nothing of it can be trusted.
     request(4, used(Number.MAX_SAFE_INTEGER, 1)),
     request(5, used(2 ** 60, 1)),
+    // The nearest earlier row's time stands in for one that is missing or unusable.
     { ...request(6, whole), ts: undefined },
     { ...request(6, whole), ts: String(start) },
     { ...request(6, whole), ts: start + 0.5 },
@@ -125,12 +146,21 @@ test('Cline extension rows with broken counters or no time of their own are coun
     { ...request(6, whole), ts: null, timestamp: iso(6) },
     request(7, whole),
   ]);
+  // A task with no time anywhere is named for the moment it began.
+  await put(root, 'tasks/1790000000000/ui_messages.json', [{ ...request(0, whole), ts: undefined }]);
+  await put(root, 'tasks/unnamed/ui_messages.json', [{ ...request(0, whole), ts: undefined }]);
   const { events, diagnostics } = await scan(root);
-  assert.deepEqual(seen(events), [['claude-sonnet-4-20250514', iso(7), { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }, 0.5]]);
-  assert.equal(diagnostics.invalidRecords, 13);
+  const sonnet = 'claude-sonnet-4-20250514';
+  assert.deepEqual(seen(events), [
+    [sonnet, new Date(1_790_000_000_000).toISOString(), one, 0.5],
+    [sonnet, iso(1), one, 0.5], [sonnet, iso(1), output, undefined], [sonnet, iso(2), output, undefined], [sonnet, iso(3), output, undefined],
+    [sonnet, iso(5), output, undefined], ...Array(8).fill([sonnet, iso(5), one, 0.5]), [sonnet, iso(7), one, 0.5],
+  ]);
+  assert.equal(new Set(events.map(event => event.id)).size, events.length);
+  assert.equal(diagnostics.invalidRecords, 2);
 });
 
-test('Cline CLI transcripts take the cache out of the input count and skip totals that do not add up', async t => {
+test('Cline CLI transcripts take the cache out of the input count, unless it is larger, and count what is valid', async t => {
   const root = await tree(t);
   await put(root, 'data/sessions/session-a/session-a.messages.json', transcript('session-a', [
     reply(60, spent(100, 15, 25, 10, { cost: 0 }), { id: 'assistant-1' }),
@@ -140,21 +170,24 @@ test('Cline CLI transcripts take the cache out of the input count and skip total
     // No `ts`: the written time is used, with a timezone and whole seconds or three decimals.
     { ...reply(0, spent(15, 2, 3, 4)), ts: undefined, timestamp: '2026-09-20T12:01:05+02:00' },
     { ...reply(0, spent(15, 2, 3, 4), { model: null }), ts: undefined, timestamp: ` ${iso(6.5)} ` },
-    // Not usage: other roles, no counters, a missing counter, and an all-zero row.
+    // Not usage: other roles, no counters, and an all-zero row.
     { role: 'user', ts: start, metrics: spent(10, 1) },
     { role: 'assistant', ts: start, content: privateText },
     { role: 'assistant', ts: start, metrics: [] },
+    reply(72, spent(0, 0, 0, 0, { cost: 0.5 })),
+    // A missing counter is none.
     reply(70, { inputTokens: 10, outputTokens: 2, cacheWriteTokens: 1 }),
     reply(71, { inputTokens: 20 }),
-    reply(72, spent(0, 0, 0, 0, { cost: 0.5 })),
-    // Invalid: more cache than input, a count that is not a whole number, and unusable times.
+    // More cache than input: this input left the cache out. A count that is
+    // not a whole number is none, and the rest still counts.
     reply(80, spent(5, 2, 4, 2, { cost: 0.5 })),
     reply(81, spent('15', 2, 3, 4, { cost: 0.5 })),
     reply(82, spent(2 ** 60, 2, 2 ** 60, 1)),
+    // No usable `ts`: the written ISO time, else the nearest earlier message's.
     { ...reply(0, spent(15, 2, 3, 4)), ts: undefined },
     { ...reply(0, spent(15, 2, 3, 4)), ts: String(start) },
     { ...reply(0, spent(15, 2, 3, 4)), ts: 'invalid', timestamp: iso(90) },
-    { ...reply(0, spent(15, 2, 3, 4)), ts: null, timestamp: iso(90) },
+    { ...reply(0, spent(15, 2, 3, 4)), ts: null, timestamp: iso(91) },
     { ...reply(0, spent(15, 2, 3, 4)), ts: undefined, timestamp: '2026-09-20T10:01:02' },
     { ...reply(0, spent(15, 2, 3, 4)), ts: undefined, timestamp: '2026-09-20T10:01:02.5Z' },
     { ...reply(0, spent(15, 2, 3, 4)), ts: undefined, timestamp: '2026-09-20 10:01:02Z' },
@@ -162,18 +195,27 @@ test('Cline CLI transcripts take the cache out of the input count and skip total
     { ...reply(0, spent(15, 2, 3, 4)), ts: undefined, timestamp: start },
   ]));
   const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
+  const sonnet = 'claude-sonnet-4-20250514';
+  const usual = { input: 8, cacheRead: 3, cacheWrite: 4, output: 2 };
   assert.deepEqual(seen(events), [
-    ['claude-sonnet-4-20250514', iso(60), { input: 65, cacheRead: 25, cacheWrite: 10, output: 15 }, undefined],
-    ['claude-sonnet-4-20250514', iso(60), { input: 90, cacheRead: 20, cacheWrite: 10, output: 16 }, 0.0002],
+    [sonnet, iso(60), { input: 65, cacheRead: 25, cacheWrite: 10, output: 15 }, undefined],
+    [sonnet, iso(60), { input: 90, cacheRead: 20, cacheWrite: 10, output: 16 }, 0.0002],
     ['gpt-5.2', iso(61), { input: 0, cacheRead: 80, cacheWrite: 30, output: 30 }, undefined],
-    ['claude-sonnet-4-20250514', iso(3), { input: 8, cacheRead: 3, cacheWrite: 4, output: 2 }, undefined],
-    ['unknown', iso(6.5), { input: 8, cacheRead: 3, cacheWrite: 4, output: 2 }, undefined],
+    [sonnet, iso(3), usual, undefined],
+    ['unknown', iso(6.5), usual, undefined],
+    [sonnet, iso(70), { input: 9, cacheRead: 0, cacheWrite: 1, output: 2 }, undefined],
+    [sonnet, iso(71), { input: 20, cacheRead: 0, cacheWrite: 0, output: 0 }, undefined],
+    [sonnet, iso(80), { input: 5, cacheRead: 4, cacheWrite: 2, output: 2 }, 0.5],
+    [sonnet, iso(81), { input: 0, cacheRead: 3, cacheWrite: 4, output: 2 }, 0.5],
+    [sonnet, iso(82), { input: 0, cacheRead: 0, cacheWrite: 1, output: 2 }, undefined],
+    [sonnet, iso(82), usual, undefined], [sonnet, iso(82), usual, undefined],
+    [sonnet, iso(90), usual, undefined], ...Array(6).fill([sonnet, iso(91), usual, undefined]),
   ]);
-  assert.ok(events.every(event => event.agent === 'cline' && event.sessionId === hash('cline', 'cli:session-a')));
-  assert.equal(new Set(events.map(event => event.id)).size, 5);
+  assert.ok(events.every(event => event.agent === 'cline' && event.sessionId === hash('cline', 'cli:session-a') && !event.aggregate));
+  assert.equal(new Set(events.map(event => event.id)).size, events.length);
   // The transcript's typed text has no ID of its own to count a thank-you by.
   assert.deepEqual([toolEvents, activityEvents], [[], []]);
-  assert.equal(diagnostics.invalidRecords, 12);
+  assert.equal(diagnostics.invalidRecords, 0);
   assert.equal(diagnostics.files, 1);
 });
 
@@ -569,6 +611,10 @@ test('Cline leaves the history a forked or restarted CLI session inherited to th
     said(10, 'msg_u2', typedIn('thank you')),
     answer(11, 'msg_a3', [use('toolu_2', 'editor'), use('toolu_1', 'read_files')], { metrics: spent(300, 30) }),
   ]));
+  // The fork's running total starts from the history it copied: that is no usage beyond its transcript.
+  await put(root, 'data/sessions/1790000000500_bbbbb/1790000000500_bbbbb.json', {
+    version: 1, session_id: '1790000000500_bbbbb', started_at: iso(5), model: 'claude-sonnet-4-5',
+    metadata: { aggregateUsage: { inputTokens: 600, outputTokens: 60, cacheReadTokens: 20, cacheWriteTokens: 0, totalCost: 0.01 } } });
   // Not a copy: an ID that another session happens to use at another time.
   await put(root, 'data/sessions/1790000000900_ccccc/1790000000900_ccccc.messages.json', stored('1790000000900_ccccc', [
     said(20, 'msg_u1', typedIn('thanks')),
@@ -633,4 +679,93 @@ test('Cline leaves a transcript imported from another agent to that agent, up to
   assert.deepEqual(calls(toolEvents), [['editor', null, iso(201)]]);
   assert.deepEqual(activityEvents.map(event => event.timestamp), [iso(200)]);
   assert.deepEqual([diagnostics.invalidRecords, diagnostics.invalidToolRecords, diagnostics.files], [0, 0, 7]);
+});
+
+const running = (inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalCost = 0) =>
+  ({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalCost });
+const manifestOf = (session, metadata) => ({ version: 1, session_id: session, source: 'cli', started_at: iso(0), status: 'completed',
+  provider: 'anthropic', model: 'claude-sonnet-4-5', cwd: privateText, prompt: privateText, metadata: { title: privateText, ...metadata } });
+const day = 86_400;
+
+test('Cline CLI sessions count their sub-agents\' transcripts, and what the running total holds beyond every transcript', async t => {
+  const root = await tree(t);
+  const id = '1790000000000_aaaaa';
+  const folder = `data/sessions/${id}`;
+  await put(root, `${folder}/${id}.messages.json`, stored(id, [
+    said(0, 'msg_u1', typedIn(privateText)),
+    answer(10, 'msg_a1', [use('toolu_1', 'spawn_agent')], { metrics: spent(100, 10, 60, 0) }),
+    answer(day + 5, 'msg_a2', [{ type: 'text', text: privateText }], { metrics: spent(200, 20, 100, 0) }),
+  ]));
+  // A sub-agent's transcript, whose IDs may repeat the session's, and a teammate's, written as a bare list.
+  await put(root, `${folder}/agent_1.messages.json`, stored(id, [answer(20, 'msg_a1', [use('toolu_9', 'read_files')], { metrics: spent(50, 5) })]));
+  await put(root, `${folder}/reviewer__task_1.messages.json`, [answer(30, 'msg_b1', privateText, { metrics: spent(40, 4) })]);
+  await put(root, `${folder}/empty.messages.json`, '');
+  // Its total for the session and every agent in it; the session's own figure beside it is smaller.
+  await put(root, `${folder}/${id}.json`, manifestOf(id, { usage: running(300, 30, 160, 0), aggregateUsage: running(390 + 1001, 39 + 11, 160 + 600, 3, 1) }));
+  // Totals that hold nothing more, a cost alone, and a total that is not whole.
+  for (const [other, metadata] of [['b', { aggregateUsage: running(100, 10, 0, 0) }], ['c', { aggregatedAgentsCost: 5 }],
+    ['d', { aggregateUsage: { inputTokens: 9999, outputTokens: 9999, cacheReadTokens: 0, cacheWriteTokens: 0 } }]]) {
+    await put(root, `sessions/${other}/${other}.messages.json`, stored(other, [answer(40, `msg_${other}`, privateText, { metrics: spent(100, 10) })]));
+    await put(root, `sessions/${other}/${other}.json`, manifestOf(other, metadata));
+  }
+  const { events, toolEvents, diagnostics } = await scan(root);
+  const scope = hash('cline', `cli:${id}`);
+  const mine = events.filter(event => event.sessionId === scope);
+  assert.deepEqual(mine.map(event => [event.timestamp, event.tokens, event.aggregate ?? false]), [
+    [iso(10), { input: 40, cacheRead: 60, cacheWrite: 0, output: 10 }, false],
+    [iso(day + 5), { input: 100, cacheRead: 100, cacheWrite: 0, output: 20 }, false],
+    [iso(20), { input: 50, cacheRead: 0, cacheWrite: 0, output: 5 }, false],
+    [iso(30), { input: 40, cacheRead: 0, cacheWrite: 0, output: 4 }, false],
+    // 1001 more input, of which 603 was cache, spread over the session's two days.
+    ['2026-09-20T12:00:00.000Z', { input: 199, cacheRead: 300, cacheWrite: 2, output: 6 }, true],
+    ['2026-09-21T12:00:00.000Z', { input: 199, cacheRead: 300, cacheWrite: 1, output: 5 }, true],
+  ]);
+  assert.ok(mine.slice(4).every(event => event.model === 'claude-sonnet-4-5'));
+  assert.equal(mine[2].id, hash('cline', [`cli:${id}`, 'agent', 'agent_1', 'id', 'msg_a1', 0]));
+  assert.equal(mine[4].id, hash('cline', [`cli:${id}`, 'beyond', '2026-09-20']));
+  assert.equal(new Set(mine.map(event => event.id)).size, 6);
+  // Only the session's own transcript is read for tool calls.
+  assert.deepEqual(toolEvents.map(event => event.name), ['spawn_agent']);
+  assert.equal(events.length, 6 + 3);
+  assert.deepEqual([diagnostics.files, diagnostics.invalidRecords, diagnostics.unsupportedLogFiles], [4 + 6, 0, 0]);
+
+  // Read again, and through the other layout, the same rows come back.
+  const again = await scan(root, join(root, 'data'));
+  assert.deepEqual(mergeEvents(again.events).map(event => event.id).sort(), mergeEvents(events).map(event => event.id).sort());
+});
+
+test('Cline counts the running total of a session with no usage of its own on the day it began', async t => {
+  const root = await tree(t);
+  await put(root, 'sessions/1790000000000_bbbbb/1790000000000_bbbbb.messages.json', stored('1790000000000_bbbbb', [said(0, 'msg_u1', 'hi')]));
+  await put(root, 'sessions/1790000000000_bbbbb/1790000000000_bbbbb.json', { ...manifestOf('1790000000000_bbbbb', { aggregateUsage: running(50, 5, 0, 0) }), started_at: iso(3 * day) });
+  // No manifest time: the session is named for the moment it began.
+  await put(root, 'sessions/1790000000000_ccccc/1790000000000_ccccc.messages.json', stored('1790000000000_ccccc', []));
+  await put(root, 'sessions/1790000000000_ccccc/1790000000000_ccccc.json', { ...manifestOf('1790000000000_ccccc', { aggregateUsage: running(50, 5, 0, 0) }), started_at: 'soon' });
+  const { events } = await scan(root);
+  assert.deepEqual(events.map(event => [event.timestamp, event.tokens.input, event.aggregate]),
+    [['2026-09-23T12:00:00.000Z', 50, true], ['2026-09-21T12:00:00.000Z', 50, true]]);
+});
+
+test('Cline counts a resumed classic task\'s converted history when the task\'s own files are not in the scan', async t => {
+  const root = await tree(t);
+  const sessions = join(root, '.cline');
+  const editor = join(root, 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev');
+  const warning = 'Warning: this is a legacy conversation, which means tool names may have changed. Please use the most up-to-date tools you are aware of.';
+  await put(editor, 'tasks/1790000000000/ui_messages.json', [request(1, used(100, 10, 5, 5, { cost: 0.02 })), request(3, used(200, 20))]);
+  await put(sessions, 'data/sessions/1790000000000/1790000000000.messages.json', stored('1790000000000', [
+    said(100, 'msg_mr1_1', [{ type: 'text', text: privateText }]),
+    answer(100, 'msg_mr1_2', [{ type: 'text', text: privateText }], { metrics: spent(310, 30, 5, 5, { cost: 0.02 }), modelInfo: { id: 'claude-sonnet-4-20250514', provider: 'unknown' } }),
+    said(100, 'msg_mr1_3', [{ type: 'text', text: warning }]),
+    answer(102, 'msg_a1', [use('toolu_new', 'read_files')], { metrics: spent(50, 5) }),
+  ], { origin: { source: 'vscode', mode: 'user', sessionId: '1790000000000' } }));
+  const alone = (await scan(sessions)).events;
+  // The task's whole usage, written on one reply.
+  assert.deepEqual(alone.map(event => [event.tokens, event.timestamp, event.recordedUsd, event.aggregate ?? false]), [
+    [{ input: 300, cacheRead: 5, cacheWrite: 5, output: 30 }, iso(100), 0.02, true],
+    [{ input: 50, cacheRead: 0, cacheWrite: 0, output: 5 }, iso(102), undefined, false]]);
+  // Whichever root is read first, the task's own rows replace the copy.
+  for (const roots of [[sessions, editor], [editor, sessions]]) {
+    const { events } = await scan(...roots);
+    assert.deepEqual(events.map(event => event.tokens.input).sort((a, b) => a - b), [50, 100, 200]);
+  }
 });

@@ -24,11 +24,11 @@ test('Copilot sample counts inclusive cache once and reasoning as output subset'
   assert.equal(total(copilotTokens({ ...sampleUsage, inputTokens: 1000, cacheReadTokens: 800, cacheWriteTokens: 100 })), 1298);
 });
 
-test('Copilot counts missing optional cache/reasoning as zero and rejects invalid usage', () => {
+test('Copilot counts missing or malformed counts as zero and rejects usage with no count at all', () => {
   assert.deepEqual(copilotTokens({ inputTokens: 100, outputTokens: 20 }), { input: 100, cacheRead: 0, cacheWrite: 0, output: 20 });
-  for (const usage of [undefined, {}, { ...sampleUsage, inputTokens: -1 },
-    { ...sampleUsage, cacheReadTokens: 10 }, { ...sampleUsage, reasoningTokens: 299 },
-    { ...sampleUsage, inputTokens: '19675' }, { ...sampleUsage, outputTokens: null }]) {
+  // Reasoning is part of output; where output is missing, the reasoning is still output.
+  assert.deepEqual(copilotTokens({ ...sampleUsage, outputTokens: null }), { input: 3, cacheRead: 0, cacheWrite: 19672, output: 67 });
+  for (const usage of [undefined, {}, [], { inputTokens: -1, outputTokens: '298' }]) {
     assert.throws(() => copilotTokens(usage));
   }
 });
@@ -113,16 +113,16 @@ async function fixture(t) {
   return { root, copilotDir, db, writeLog, writeDatabase, run };
 }
 
-test('Copilot logs take precedence per session; SQLite fills other sessions read-only', async t => {
+test('Copilot logs and SQLite count a shared call once; SQLite adds the calls a log lacks, read-only', async t => {
   const { db, writeLog, writeDatabase, run } = await fixture(t);
   await writeLog('session-a', [usageRecord(), usageRecord(),
     { type: 'session.usage_checkpoint', data: { usage: sampleUsage } }]);
   writeDatabase([['session-a'], ['session-a', '2026-03-14 12:05:00'], ['session-b']]);
   const before = await readFile(db);
   const result = await run();
-  assert.equal(result.events.length, 2);
-  assert.equal(summarize(result.events).totalTokens, 39946);
-  assert.equal(result.diagnostics.copilotDatabaseSessions, 1);
+  assert.equal(result.events.length, 3);
+  assert.equal(summarize(result.events).totalTokens, 3 * 19973);
+  assert.equal(result.diagnostics.copilotDatabaseSessions, 2);
   assert.deepEqual(await readFile(db), before, 'source database must not be modified');
   const encoded = encodeExport(result.events, { models: false });
   assert.ok(!encoded.includes('PRIVATE'));
@@ -143,7 +143,7 @@ test('Copilot SQLite fallback and later JSONL exports share identities for match
 test('Copilot database fallback works with checkpoint-only or invalid event logs', async t => {
   const { writeLog, writeDatabase, run } = await fixture(t);
   writeDatabase([['session-a']]);
-  await writeLog('session-a', [{ type: 'session.usage_checkpoint' }, usageRecord({ usage: { inputTokens: -1 } })]);
+  await writeLog('session-a', [{ type: 'session.usage_checkpoint' }, usageRecord({ usage: { inputTokens: -1, outputTokens: -1, cacheReadTokens: -1, cacheWriteTokens: -1 } })]);
   const result = await run();
   assert.equal(result.events.length, 1);
   assert.equal(result.diagnostics.invalidRecords, 1);
@@ -180,9 +180,12 @@ test('logs without per-call usage fall back to each shutdown summary, one record
     shutdown('second', '2026-06-01T10:00:00Z', { 'gpt-5.4': usage(500, 10, 400), 'claude-sonnet-4.6': usage(300, 5) }),
     shutdown('second', '2026-06-01T10:00:00Z', { 'gpt-5.4': usage(500, 10, 400) }, { checkpoint: true }),
   ]);
-  // Where per-call records exist, the summary for that stretch repeats them.
-  await writeLog('new-session', [usageRecord({ time: '2026-06-02T09:00:00Z' }), shutdown('third', '2026-06-02T10:00:00Z', { 'example-model': usage(19675, 298) }),
-    shutdown('fourth', '2026-06-03T10:00:00Z', { 'gpt-5.4': usage(70, 7) })]);
+  // Once a log has per-call records its summaries are running totals: 'third'
+  // repeats the recorded call, 'fourth' adds 77 tokens no call recorded.
+  const repeated = { requests: { count: 1 }, usage: sampleUsage };
+  await writeLog('new-session', [usageRecord({ time: '2026-06-02T09:00:00Z' }),
+    shutdown('third', '2026-06-02T10:00:00Z', { 'private-copilot-model': repeated }),
+    shutdown('fourth', '2026-06-03T10:00:00Z', { 'private-copilot-model': repeated, 'gpt-5.4': usage(70, 7) })]);
   const result = await run({ copilotDbs: [] });
   const old = result.events.filter(event => event.timestamp < '2026-06-02');
   const sums = new Map();
@@ -194,7 +197,9 @@ test('logs without per-call usage fall back to each shutdown summary, one record
   assert.deepEqual([...sums].sort(), [['2026-05-31 gpt-5.4', [2, 100, 900, 40]],
     ['2026-06-01 claude-sonnet-4.6', [2, 300, 0, 5]], ['2026-06-01 gpt-5.4', [2, 100, 400, 10]]]);
   assert.equal(new Set(old.map(event => event.sessionId)).size, 1);
-  assert.equal(result.events.length, 9);
+  assert.equal(result.events.length, 8);
+  assert.deepEqual(result.events.filter(event => event.aggregate).map(event => [event.timestamp, total(event.tokens)]),
+    [['2026-06-03T10:00:00.000Z', 77]]);
   assert.equal(summarize(result.events).totalTokens, 1040 + 510 + 305 + 19973 + 77);
   assert.equal(result.diagnostics.invalidRecords, 0);
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
@@ -202,7 +207,7 @@ test('logs without per-call usage fall back to each shutdown summary, one record
 
 test('bad Copilot database rows are skipped without losing good rows', async t => {
   const { writeDatabase, run } = await fixture(t);
-  writeDatabase([['good'], ['bad-time', 'yesterday'], ['bad-usage', undefined, 0, { inputTokens: -1 }]]);
+  writeDatabase([['good'], ['bad-time', 'yesterday'], ['bad-usage', undefined, 0, { inputTokens: -1, outputTokens: -1, cacheReadTokens: -1, cacheWriteTokens: -1 }]]);
   const result = await run();
   assert.equal(result.events.length, 1);
   assert.equal(result.diagnostics.invalidRecords, 2);

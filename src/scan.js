@@ -2,8 +2,8 @@ import { readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, join, sep } from 'node:path';
 import { applyClaudeTallies, createClaudeParser, observeClaudeCost } from './adapters/claude.js';
 import { claudeStatsRows, observeClaudeLine, readClaudeStats } from './adapters/claude-stats.js';
-import { createCodexParser, createCodexLineage } from './adapters/codex.js';
-import { createCopilotParser, canonicalizeCopilot } from './adapters/copilot.js';
+import { codexThreadRows, createCodexParser, createCodexLineage, readCodexThreads } from './adapters/codex.js';
+import { createCopilotLedger, createCopilotParser, copilotUsage } from './adapters/copilot.js';
 import { createToolParser } from './adapters/tools.js';
 import { createActivityParser, mergeActivityEvents } from './activity.js';
 import { readCopilotDatabase } from './copilot-database.js';
@@ -39,7 +39,7 @@ function knownEnvelope(agent, record) {
 async function scanFile(agent, path, session, state) {
   const { diagnostics, machineId, codexLineage, toolEvents, activityEvents } = state;
   const parse = agent === 'claude-code' ? createClaudeParser(session)
-    : agent === 'copilot-cli' ? createCopilotParser(session) : createCodexParser(session, diagnostics, codexLineage);
+    : agent === 'copilot-cli' ? createCopilotParser(session, state.copilotLedger) : createCodexParser(session, diagnostics, codexLineage);
   const events = agent === 'copilot-cli' ? state.copilotEvents : state.events;
   const parseTools = createToolParser(agent, session, diagnostics);
   const observe = createActivityParser(agent, session);
@@ -84,7 +84,7 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
     unreadableFiles: 0, counterResets: 0, forkedSessions: 0, unresolvedForks: 0,
     copilotDatabaseErrors: 0, copilotDatabaseSessions: 0, invalidToolRecords: 0, invalidActivityRecords: 0,
     unsupportedCompressedFiles: 0, unsupportedLogFiles: 0, oversizedLines: 0 };
-  const state = { machineId, diagnostics, events: [], toolEvents: [], activityEvents: [], copilotEvents: [], claudeCosts: new Map(), claudeLines: new Map(), codexLineage: createCodexLineage() };
+  const state = { machineId, diagnostics, events: [], toolEvents: [], activityEvents: [], copilotEvents: [], copilotLedger: createCopilotLedger(), claudeCosts: new Map(), claudeLines: new Map(), codexLineage: createCodexLineage() };
   const seen = new Set();
   for (const [agent, roots] of [['claude-code', claudeDirs], ['codex', codexDirs], ['copilot-cli', copilotDirs]]) {
     onProgress({ agent, diagnostics });
@@ -105,9 +105,19 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
   const inherited = state.codexLineage.inheritedIds(diagnostics);
   const original = event => !inherited.has(event.id);
   const events = state.events.filter(original);
-  const normalizedCopilot = canonicalizeCopilot(state.copilotEvents);
-  for (const event of normalizedCopilot) events.push(event);
-  const excludedSessions = new Set(normalizedCopilot.map(event => event.sessionId));
+  for (const event of state.codexLineage.orphans()) events.push({ ...event, machineId });
+  // Codex keeps its thread index beside the rollout folders.
+  const codexThreads = [], seenHomes = new Set();
+  for (const root of codexDirs) {
+    let home;
+    try { home = await realpath(dirname(root)); } catch { continue; }
+    if (seenHomes.has(home)) continue;
+    seenHomes.add(home);
+    codexThreads.push(...await readCodexThreads(home, diagnostics));
+  }
+  const codex = mergeEvents(events.filter(event => event.agent === 'codex'));
+  for (const event of codexThreadRows(codexThreads, state.codexLineage, codex, machineId)) events.push(event);
+  const copilotDatabase = [];
   const seenDatabases = new Set();
   for (const path of copilotDbs) {
     let canonical;
@@ -118,8 +128,9 @@ export async function scan({ claudeDirs = [], codexDirs = [], copilotDirs = [], 
     }
     if (seenDatabases.has(canonical)) continue;
     seenDatabases.add(canonical);
-    for (const event of await readCopilotDatabase(canonical, { machineId, diagnostics, excludedSessions })) events.push(event);
+    for (const event of await readCopilotDatabase(canonical, { machineId, diagnostics })) copilotDatabase.push(event);
   }
+  for (const event of copilotUsage(state.copilotEvents, state.copilotLedger, copilotDatabase, { machineId, diagnostics })) events.push(event);
   let extra = {};
   if (extraAgents) {
     const { scanExtraAgents } = await import('./extra-agents/index.js');
