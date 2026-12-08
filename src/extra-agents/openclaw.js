@@ -123,7 +123,8 @@ function read(record, reader, rowTime, state, out) {
   const message = record.message;
   if (record.type !== 'message' || !object(message)) return null;
   // A message with no time of its own takes its row's, or the nearest record's in its file.
-  const time = millis(message.timestamp) ?? millis(record.timestamp) ?? rowTime;
+  const written = millis(message.timestamp) ?? millis(record.timestamp);
+  const time = written ?? rowTime;
   note(message, reader, time, state, out);
   if (message.role !== 'assistant' || message.usage == null) return null;
   const usage = message.usage;
@@ -133,11 +134,14 @@ function read(record, reader, rowTime, state, out) {
   const counted = tokens.input + tokens.cacheRead + tokens.cacheWrite + tokens.output;
   const reported = Math.max(whole(usage.totalTokens), counted);
   if (!Number.isSafeInteger(reported)) { out.diagnostics.invalidRecords++; return null; }
+  // A message is known by its counts as written and the total beyond them,
+  // not by where Slopify puts that total.
+  const counts = { ...tokens };
   // A total above the buckets holds output they leave out. A total alone says
   // nothing of what kind of tokens it was, and is split once everything is read.
   if (counted) tokens.output += reported - counted;
   if (!reported) return null;
-  return { session: reader.session, time, tokens, stated: counted ? 0 : reported,
+  return { session: reader.session, time, undated: written === null, tokens, written: counts, extra: reported - counted, stated: counted ? 0 : reported,
     model: text(message.modelId) ?? text(message.model) ?? reader.model ?? 'unknown',
     // What OpenClaw worked out this message cost, from the prices it holds for the model.
     // It writes zero for a model it holds no price for, so a zero is left to the estimate.
@@ -208,7 +212,8 @@ function timeline(name, ids) {
     reader: { session: name, ids, model: null, asked: new Map() },
     seen(time) { if (time === null) return; last = time; for (const entry of waiting.splice(0)) entry.time = time; },
     add(entry) {
-      if (entry.time === null) { entry.nth = entries.length; if (last === null) waiting.push(entry); else entry.time = last; }
+      if (entry.undated) entry.nth = entries.length;
+      if (entry.time === null) { if (last === null) waiting.push(entry); else entry.time = last; }
       entries.push(entry);
     },
     end(into, out) {
@@ -321,8 +326,9 @@ function emitActivity(state, out) {
   state.activities = new Set(out.activityEvents.slice(activities));
 }
 // What a message looks like in both stores: where, when and how many tokens.
-// A message dated by its neighbours is told from others dated so by its place in its file or session.
-const place = entry => [entry.session, entry.time, entry.tokens, entry.stated, ...(entry.nth === undefined ? [] : [entry.nth])];
+// One written without a time is dated by its neighbours in a file and by its
+// row in the database, so in both it is known instead by its place in its file or session.
+const place = entry => [entry.session, ...(entry.undated ? ['undated', entry.nth] : [entry.time]), entry.written, entry.extra];
 
 // `openclaw doctor --fix` copies session files into the database and leaves the
 // files behind, and an archived or renamed home repeats what the live one holds.
@@ -360,12 +366,10 @@ function emit(state, out) {
   // A message keeps one identity before and after it moves into the database:
   // its place, and its turn among the few that share that place.
   kept.sort((a, b) => a.time - b.time || order(a.event ?? '', b.event ?? '') || (a.cost ?? -1) - (b.cost ?? -1) || order(a.model, b.model));
-  // A total alone is split by the mix of the session's other messages, then the model's, then read as input.
-  const mixes = { session: new Map(), model: new Map() };
-  for (const entry of kept) {
-    if (entry.stated) continue;
-    for (const [kind, value] of [['session', entry.session], ['model', bareModel(entry.model)]]) mixes[kind].set(value, plus(mixes[kind].get(value), entry.tokens));
-  }
+  // A total alone is split by the mix of the session's earlier messages, else
+  // read as input. Messages written later never change its split, so an
+  // export taken part-way through a session holds the same row as a later one.
+  const mixes = new Map();
   const counted = new Map();
   const turns = new Map();
   for (const entry of kept) {
@@ -373,8 +377,9 @@ function emit(state, out) {
     const turn = turns.get(where) ?? 0;
     turns.set(where, turn + 1);
     const model = bareModel(entry.model);
-    const tokens = entry.stated ? divide(entry.stated, [mixes.session.get(entry.session), mixes.model.get(model)]
-      .find(mix => mix && size(mix) > 0 && Number.isSafeInteger(size(mix))) ?? { ...none(), input: 1 }) : entry.tokens;
+    const mix = mixes.get(entry.session);
+    if (!entry.stated) mixes.set(entry.session, plus(mix, entry.tokens));
+    const tokens = entry.stated ? divide(entry.stated, mix && size(mix) > 0 && Number.isSafeInteger(size(mix)) ? mix : { ...none(), input: 1 }) : entry.tokens;
     counted.set(entry.session, plus(counted.get(entry.session), tokens));
     addUsage(out, { agent: 'openclaw', session: entry.session, identity: ['message', ...place(entry), turn],
       model, time: new Date(entry.time).toISOString(), tokens },

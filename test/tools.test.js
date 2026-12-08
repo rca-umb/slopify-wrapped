@@ -113,13 +113,13 @@ test('tool exports reject extra fields, missing arrays and other format versions
   const toolEvents = withMachine(parser('copilot-cli')(copilot()));
   const encoded = encodeExport([], { tools: false }, toolEvents);
   const decoded = decodeCollection(JSON.parse(encoded));
-  assert.equal(JSON.parse(encoded).schemaVersion, 3);
+  assert.equal(JSON.parse(encoded).schemaVersion, 4);
   assert.equal(decoded.toolEvents.length, 1);
   assert.equal(decoded.toolEvents[0].name, SECRET_TOOL);
   for (const secret of ['PRIVATE', 'grep_search', 'toolCallId', 'arguments']) {
     assert.ok(!encoded.includes(secret));
   }
-  const empty = { schemaVersion: 3, events: [], toolEvents: [], activityEvents: [] };
+  const empty = { schemaVersion: 4, events: [], toolEvents: [], activityEvents: [] };
   assert.deepEqual(decodeCollection(empty), { events: [], toolEvents: [], activityEvents: [] });
   const base = toolEvents[0];
   for (const invalid of [{ ...base, arguments: 'PRIVATE' }, { ...base, name: { content: 'PRIVATE' } },
@@ -127,7 +127,7 @@ test('tool exports reject extra fields, missing arrays and other format versions
     assert.throws(() => decodeCollection({ ...empty, toolEvents: [invalid] }));
   }
   for (const missing of ['events', 'toolEvents', 'activityEvents']) assert.throws(() => decodeCollection({ ...empty, [missing]: undefined }), /Missing records/);
-  for (const schemaVersion of [1, 2, 4, '3']) assert.throws(() => decodeCollection({ ...empty, schemaVersion }), /Unsupported export format/);
+  for (const schemaVersion of [1, 2, 3, 5, '4']) assert.throws(() => decodeCollection({ ...empty, schemaVersion }), /Unsupported export format/);
 });
 
 test('a malformed tool record does not throw or expose raw content', () => {

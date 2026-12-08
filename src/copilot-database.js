@@ -1,5 +1,5 @@
 import { stat } from 'node:fs/promises';
-import { copilotDatabaseEvent, canonicalizeCopilot } from './adapters/copilot.js';
+import { copilotDatabaseEvent, createCallNames } from './adapters/copilot.js';
 
 export async function readCopilotDatabase(path, { machineId, diagnostics }) {
   try { if (!(await stat(path)).isFile()) return []; }
@@ -9,6 +9,8 @@ export async function readCopilotDatabase(path, { machineId, diagnostics }) {
   }
   let database;
   const events = [];
+  // Rows come in the order each session wrote them, so that alike calls are numbered as written.
+  const name = createCallNames();
   try {
     const { DatabaseSync } = await import('node:sqlite');
     database = new DatabaseSync(path, { readOnly: true });
@@ -21,12 +23,12 @@ export async function readCopilotDatabase(path, { machineId, diagnostics }) {
       cache_read_tokens, cache_write_tokens, reasoning_tokens, created_at
       FROM assistant_usage_events ORDER BY session_id, created_at, turn_index, rowid`);
     for (const row of statement.iterate()) {
-      try { events.push({ ...copilotDatabaseEvent(row), machineId }); }
+      try { events.push({ ...copilotDatabaseEvent(row, name), machineId }); }
       catch { diagnostics.invalidRecords++; }
     }
   } catch {
     // Keep the calls read before the failure. Do not leak SQL, paths, or data.
     diagnostics.copilotDatabaseErrors++;
   } finally { database?.close(); }
-  return canonicalizeCopilot(events);
+  return events;
 }

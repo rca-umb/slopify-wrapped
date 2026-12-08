@@ -256,10 +256,10 @@ test('DeepSeek Harness counts each tool call once, denied and failed ones includ
   assert.equal(new Set(toolEvents.map(event => event.id)).size, toolEvents.length);
   assert.ok(toolEvents.every(event => event.agent === 'deepseek-harness' && event.machineId === 'local-machine'));
   // The identity is the call's own time, the turn and step, and the log's own call id: no name and no argument.
-  // A call that borrowed its time is known by its session instead.
-  assert.equal(toolEvents[0].id, hash('deepseek-harness', 'tool-call', ['call', 'time', start + 1000, 1, 1, 'call_1']));
-  assert.equal(toolEvents[4].id, hash('deepseek-harness', 'tool-call', ['inner', 'time', start + 5000, 'call_4:ptc:1']));
-  assert.equal(toolEvents[8].id, hash('deepseek-harness', 'tool-call', ['call', 'session', 'sid', 1, 2, 'call_6']));
+  // A call that borrowed its time is known by the time before it and its place among the calls like it since.
+  assert.equal(toolEvents[0].id, hash('deepseek-harness', 'tool-call', ['time', start + 1000, 'call', 1, 1, 'call_1']));
+  assert.equal(toolEvents[4].id, hash('deepseek-harness', 'tool-call', ['time', start + 5000, 'inner', 'call_4:ptc:1']));
+  assert.equal(toolEvents[8].id, hash('deepseek-harness', 'tool-call', ['after', start + 8000, 'call', 1, 2, 'call_6', 0]));
   assert.deepEqual([events.length, activityEvents.length, diagnostics.invalidToolRecords, diagnostics.invalidRecords], [1, 0, 5, 0]);
 });
 
@@ -555,4 +555,75 @@ test('DeepSeek Harness roots default to ~/.dsh and DSH_HOME replaces them', () =
   assert.deepEqual(deepSeekRoots(home, { DSH_HOME: '/data/dsh' }), ['/data/dsh']);
   assert.deepEqual(deepSeekRoots(home, { DSH_HOME: ' /data/dsh, ,~/archive/dsh,~,/data/dsh,/missing/dsh-home ' }),
     ['/data/dsh', join(home, 'archive', 'dsh'), home, '/missing/dsh-home']);
+});
+
+// A session part-way through, and the same session later: more requests and
+// calls, a total alone, a summary, a newer generation that renumbers every
+// record, a fork made from it, and a copy in a second data root.
+const growing = (() => {
+  const early = (shift = 0) => [
+    header('s1'),
+    request(1 + shift, 'deepseek-v4-pro'),
+    said(2 + shift, 1, 'thanks', typed, 'message-2'),
+    reply(3 + shift, 2, { inputTokens: 100, outputTokens: 10, cacheReadTokens: 900 }),
+    call(4 + shift, 3, 'call_1', 'read'),
+    // A request and a call with no time of their own.
+    reply(5 + shift, null, { inputTokens: 20, outputTokens: 2 }),
+    { ...call(6 + shift, 0, 'call_2', 'write'), time: undefined },
+    reply(7 + shift, 4, { totalTokens: 500 }),
+  ];
+  const later = shift => [...early(shift),
+    reply(8 + shift, 5, { inputTokens: 300, outputTokens: 30, cacheWriteTokens: 50 }),
+    call(9 + shift, 6, 'call_3', 'shell'),
+    reply(10 + shift, 7, { totalTokens: 200 }),
+    { type: 'compaction/summary', seq: 11 + shift, time: start + 8000, data: { compactionId: 'c1', summary: [], model: 'deepseek-flash', usage: { inputTokens: 4000, outputTokens: 400 } } },
+  ];
+  const fork = [header('f1', { isSeeded: true }), ...early().slice(1), endSeed(8, true), reply(9, 9, { inputTokens: 7, outputTokens: 1 })];
+  return { short: early(), full: later(100), fork };
+})();
+const sums = events => ['input', 'cacheRead', 'cacheWrite', 'output'].map(key => events.reduce((sum, event) => sum + event.tokens[key], 0));
+async function grown(t) {
+  const root = await tree(t);
+  const backup = await tree(t);
+  await session(root, 's1', growing.short);
+  await session(root, 's1', growing.full, 'session.v5.jsonl');
+  await session(root, 'f1', growing.fork);
+  await session(backup, 's1', growing.short);
+  return scan([root, backup]);
+}
+
+test('DeepSeek Harness keeps every row\'s ID and counts as a session grows, gains a generation, is forked and copied', async t => {
+  const root = await tree(t);
+  await session(root, 's1', growing.short);
+  const short = await scan(root);
+  const full = await grown(t);
+  assert.equal(full.merged.length, 7);
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const ids = new Set(full[kind].map(event => event.id));
+    assert.deepEqual(short[kind].filter(event => !ids.has(event.id)), [], kind);
+  }
+  assert.deepEqual(sums(mergeEvents(short.events, full.events)), sums(full.merged));
+});
+
+test('DeepSeek Harness row IDs are the ones exports from this version on are merged by', async t => {
+  const { events, toolEvents, activityEvents } = await grown(t);
+  assert.deepEqual([...events, ...toolEvents, ...activityEvents].map(event => event.id), [
+    'd880bc88c9123dc94cb7f6c0c82bab75284863fd04ef9d65f992f5d921683527',
+    'ea265d1ac645631f76798e6961b24d94744a15e69422b9ef80dda401147c5cb2',
+    '122000cb8292ae59312130bc76df79840ddb62fbff00b304faa57d4e4eb4fad1',
+    '824009ddd68bb0e7644c1f1b670a762cc22cacc294b0b0530346eb3e404ebead',
+    '3b0e2694ae2f7fe2770cc86a0204307b1fcee91e02b9b12b682093afcb552b08',
+    '38f60b38ffb80c79bcf85a9ea58228fb70b952e6c23cfa0fbbfde21ecf02dc13',
+    '57a0d933f37125ac986c2db3629c3705d72b08c36e6fc27a031f26c6838d501c',
+    'ea265d1ac645631f76798e6961b24d94744a15e69422b9ef80dda401147c5cb2',
+    '122000cb8292ae59312130bc76df79840ddb62fbff00b304faa57d4e4eb4fad1',
+    '824009ddd68bb0e7644c1f1b670a762cc22cacc294b0b0530346eb3e404ebead',
+    '08e5bca82fd8c0033b1cb14a6adc56e6d39c4954a97a84da2bbccc45c00e1fef',
+    '4cf70be762da4fe1e34673df9b09bf3dfc2a87682945165f11d14bab3fe4ee41',
+    'a7ef4e4cdb931c1784ccaeebb4bff65ed0da6c49287750ac3ad76e2c7ff287b1',
+    '08e5bca82fd8c0033b1cb14a6adc56e6d39c4954a97a84da2bbccc45c00e1fef',
+    '4cf70be762da4fe1e34673df9b09bf3dfc2a87682945165f11d14bab3fe4ee41',
+    '4a0d2bafaa14045179de1ab395e8a8904763f31aff17fcdd13f0ed971e6d9dae',
+    '4a0d2bafaa14045179de1ab395e8a8904763f31aff17fcdd13f0ed971e6d9dae',
+  ]);
 });

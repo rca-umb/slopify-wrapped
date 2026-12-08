@@ -45,9 +45,14 @@ export function mergePrivateUsage(...groups) {
     ? { ...row, apiUsd: estimateUsd(row) } : row));
 }
 
+// Records merge by id, so the version changes whenever a release changes how
+// ids are made: a file from before then would be counted beside its own
+// records under their new ids. Version 4 is the first with ids that are kept.
+const FORMAT = 4;
+
 export function decodeCollection(value) {
   keys(value, ['schemaVersion', 'events', 'toolEvents', 'activityEvents']);
-  if (value.schemaVersion !== 3) throw new Error('Unsupported export format.');
+  if (value.schemaVersion !== FORMAT) throw new Error('Unsupported export format.');
   if (![value.events, value.toolEvents, value.activityEvents].every(Array.isArray)) throw new Error('Missing records.');
   const events = value.events.map(event => {
     keys(event, [...EVENT_KEYS, ...USAGE_DETAILS]);
@@ -99,20 +104,30 @@ export function privateUsage(events, privacy) {
 }
 
 export function encodeExport(events, privacy, toolEvents = [], activityEvents = []) {
-  const safe = decodeCollection({ schemaVersion: 3, events: privateUsage(mergePrivateUsage(events), privacy),
+  const safe = decodeCollection({ schemaVersion: FORMAT, events: privateUsage(mergePrivateUsage(events), privacy),
     toolEvents: applyToolPrivacy(mergeToolEvents(toolEvents), privacy), activityEvents });
-  return `${JSON.stringify({ schemaVersion: 3, ...safe }, null, 2)}\n`;
+  return `${JSON.stringify({ schemaVersion: FORMAT, ...safe }, null, 2)}\n`;
 }
 
-export async function readCollection(path, { optional = false } = {}) {
+// `imported` marks this machine's own store of imports, which only a reset can replace.
+export async function readCollection(path, { optional = false, imported = false } = {}) {
   let content;
   try { content = await readFile(path, 'utf8'); }
   catch (error) {
     if (optional && error.code === 'ENOENT') return emptyCollection();
     throw new Error('Unable to read stats file.');
   }
-  try { return decodeCollection(JSON.parse(content)); }
-  catch { throw new Error('Invalid stats file: expected a version 3 Slopify export with allowlisted stats only.'); }
+  let value;
+  try { value = JSON.parse(content); } catch {}
+  const version = value?.schemaVersion;
+  if (Number.isSafeInteger(version) && version > FORMAT) throw new Error('This stats file was made by a newer slopify-wrapped. Update slopify-wrapped to read it.');
+  if (Number.isSafeInteger(version) && version < FORMAT) {
+    throw new Error(imported
+      ? 'The stats imported on this machine were made by an older slopify-wrapped, and its records do not merge with this version\'s. Run slopify-wrapped reset --yes, then import fresh exports.'
+      : 'This stats file was made by an older slopify-wrapped, and its records do not merge with this version\'s. Export it again with the current version.');
+  }
+  try { return decodeCollection(value); }
+  catch { throw new Error(`Invalid stats file: expected a version ${FORMAT} Slopify export with allowlisted stats only.`); }
 }
 
 export async function readExport(path, options) {

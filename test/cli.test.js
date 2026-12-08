@@ -148,7 +148,7 @@ test('overlapping log roots scan each file once; invalid usage is skipped', asyn
 
 test('import rejects content-bearing documents and does not store them', async t => {
   const { root, run } = await workspace(t);
-  await writeFile(join(root, 'unsafe.json'), JSON.stringify({ schemaVersion: 3, events: [], toolEvents: [], activityEvents: [], conversations: 'PRIVATE' }));
+  await writeFile(join(root, 'unsafe.json'), JSON.stringify({ schemaVersion: 4, events: [], toolEvents: [], activityEvents: [], conversations: 'PRIVATE' }));
   const result = run('import', 'unsafe.json');
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Invalid stats file/);
@@ -204,17 +204,34 @@ test('tool/MCP config and flags mask names; a usage-only import keeps its usage 
   await writeFile(join(root, '.slopifyrc'), JSON.stringify({ tools: false, mcp: false, excludeTools: ['B*'], excludeMcp: ['acme-*'] }));
   assert.ok(!run(...flags).stdout.includes('Bash'));
   const exportData = JSON.parse(run('export', ...flags).stdout);
-  // An export from before tools and activity were added is no longer read.
-  await writeFile(join(root, 'old.json'), JSON.stringify({ schemaVersion: 1, events: exportData.events }));
-  const old = run('import', 'old.json');
-  assert.equal(old.status, 1);
-  assert.match(old.stderr, /expected a version 3 Slopify export/);
+  // Record ids changed after version 3, so its files would be counted beside
+  // the same usage under new ids. They are refused, with what to do instead.
+  for (const schemaVersion of [1, 3]) {
+    await writeFile(join(root, 'old.json'), JSON.stringify({ ...exportData, schemaVersion }));
+    const old = run('import', 'old.json');
+    assert.equal(old.status, 1);
+    assert.match(old.stderr, /made by an older slopify-wrapped.*Export it again/);
+  }
+  await writeFile(join(root, 'newer.json'), JSON.stringify({ ...exportData, schemaVersion: 5 }));
+  assert.match(run('import', 'newer.json').stderr, /made by a newer slopify-wrapped/);
+  await writeFile(join(root, 'broken.json'), JSON.stringify({ ...exportData, events: 'none' }));
+  assert.match(run('import', 'broken.json').stderr, /expected a version 4 Slopify export/);
   await writeFile(join(root, 'usage.json'), JSON.stringify({ ...exportData, toolEvents: [] }));
   const imported = run('import', 'usage.json');
   assert.equal(imported.status, 0, imported.stderr);
   const stored = JSON.parse(await readFile(join(root, 'data', 'slopify-wrapped', 'imported.json'), 'utf8'));
-  assert.equal(stored.schemaVersion, 3);
+  assert.equal(stored.schemaVersion, 4);
   assert.equal(stored.events.length, 1);
   assert.deepEqual(stored.toolEvents, []);
   assert.match(run(...flags).stdout, /570 TOKENS/);
+  // Imports kept from an older version stop every command until they are reset.
+  const importedPath = join(root, 'data', 'slopify-wrapped', 'imported.json');
+  await writeFile(importedPath, JSON.stringify({ ...stored, schemaVersion: 3 }));
+  for (const command of [flags, ['export', ...flags], ['import', 'usage.json']]) {
+    const stopped = run(...command);
+    assert.equal(stopped.status, 1);
+    assert.match(stopped.stderr, /imported on this machine were made by an older slopify-wrapped.*reset --yes/);
+  }
+  assert.equal(run('reset', '--yes').status, 0);
+  assert.match(run(...flags).stdout, /TOKENS/);
 });

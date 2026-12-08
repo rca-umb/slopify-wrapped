@@ -1,4 +1,5 @@
 import { basename, join } from 'node:path';
+import { TOKEN_KEYS } from '../core.js';
 import { manners } from '../activity.js';
 import { addActivity, addUsage, addTool, children, files, hasId, records } from './io.js';
 
@@ -116,11 +117,13 @@ function modelCalls(session, request) {
   let time = request.timestamp ?? request.responseTimestamp;
   const times = rounds.map(round => (time = (figure(round?.timestamp) > 0 ? round.timestamp : time)));
   const first = times.find(at => at !== undefined);
+  // A call is named by its place in the request: the request's output so far is
+  // written before its rounds are, and counts as the first call until they are.
   return Array.from({ length: n }, (_, i) => {
     const round = rounds[i], latest = i === n - 1;
     const output = latest && last !== undefined ? last
       : rest === undefined ? undefined : Math.floor(rest / shared) + (i < rest % shared ? 1 : 0);
-    return { session, identity: [session, request.requestId, 'call', hasId(round?.id) ? round.id : i],
+    return { session, identity: [session, request.requestId, 'call', i],
       model: modelOf(round?.modelId ?? round?.phaseModelId) ?? model, time: times[i] ?? first ?? time,
       input: latest ? prompt : undefined, output, recorded: latest && last !== undefined };
   });
@@ -148,23 +151,36 @@ function consume(session, request, responder, out, transcriptTools, calls) {
       }
     }
   }
-  // Whole-turn totals per model are complete: nothing is estimated beside them.
+  const mine = modelCalls(session, request);
+  calls.push(...mine);
+  // Whole-turn totals per model are complete. They replace the figures of their
+  // model's calls, split evenly, so the calls keep their ids when the totals
+  // arrive. A model no call names is a row of its own, and holds the calls no
+  // total names.
   if (request.modelTotals?.length) {
+    for (const call of mine) call.tokens = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
     for (const row of request.modelTotals) {
-      addUsage(out, { ...common, identity: [session, request.requestId, row?.model ?? 'unknown'], model: row?.model,
-        tokens: promptTokens(row?.inputTokens, row?.cachedTokens, row?.outputTokens) });
+      const tokens = promptTokens(row?.inputTokens, row?.cachedTokens, row?.outputTokens);
+      const named = mine.filter(call => family(call.model) === family(modelOf(row?.model)));
+      if (!named.length) {
+        addUsage(out, { ...common, identity: [session, request.requestId, row?.model ?? 'unknown'], model: row?.model, tokens });
+      }
+      named.forEach((call, i) => {
+        for (const kind of TOKEN_KEYS) call.tokens[kind] += Math.floor(tokens[kind] / named.length) + (i < tokens[kind] % named.length ? 1 : 0);
+      });
     }
     return;
   }
-  calls.push(...modelCalls(session, request));
   // Compacting a long chat is a call of its own, outside the rounds. One
-  // compaction can be listed on more than one request.
+  // compaction can be listed on more than one request: it is known by its round,
+  // or else by its model and counts as written.
   for (const summary of [...meta?.summaries ?? [], meta?.summary]) {
     const usage = summary?.usage;
     if (!usage) continue;
     const round = meta.toolCallRounds?.find(item => hasId(item?.id) && item.id === summary.toolCallRoundId);
     addUsage(out, { ...common, time: figure(round?.timestamp) > 0 ? round.timestamp : time,
-      identity: [session, 'summary', hasId(summary.toolCallRoundId) ? summary.toolCallRoundId : request.requestId],
+      identity: [session, 'summary', ...hasId(summary.toolCallRoundId) ? [summary.toolCallRoundId]
+        : [summary.model, usage.prompt_tokens, usage.prompt_tokens_details?.cached_tokens, usage.completion_tokens]],
       model: modelOf(summary.model ?? meta.resolvedModel ?? request.modelId),
       tokens: promptTokens(usage.prompt_tokens, usage.prompt_tokens_details?.cached_tokens, usage.completion_tokens) });
   }
@@ -177,7 +193,7 @@ function addCalls(out, calls) {
   const seen = new Set();
   for (const call of calls) {
     const key = JSON.stringify(call.identity);
-    if (seen.has(key)) continue;
+    if (call.tokens || seen.has(key)) continue;
     seen.add(key);
     const mine = samples.get(family(call.model)) ?? { input: [], output: [] };
     samples.set(family(call.model), mine);
@@ -189,8 +205,11 @@ function addCalls(out, calls) {
     const list = [samples.get(family(model))?.[kind], all[kind]].find(values => values?.length);
     return list ? mean(list) : TYPICAL_COPILOT_CALL[kind];
   };
+  // A copy of the chat that has the request's whole-turn totals is its record.
+  const totalled = new Set(calls.filter(call => call.tokens).map(call => JSON.stringify(call.identity)));
   for (const call of calls) {
-    const tokens = { input: call.input ?? typical(call.model, 'input'), cacheRead: 0, cacheWrite: 0,
+    if (!call.tokens && totalled.has(JSON.stringify(call.identity))) continue;
+    const tokens = call.tokens ?? { input: call.input ?? typical(call.model, 'input'), cacheRead: 0, cacheWrite: 0,
       output: call.output ?? typical(call.model, 'output') };
     addUsage(out, { agent, session: call.session, identity: call.identity, model: call.model, time: call.time, tokens });
   }

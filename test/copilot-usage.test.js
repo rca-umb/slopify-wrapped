@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FALLBACK_REQUEST, copilotTokens } from '../src/adapters/copilot.js';
 import { scan } from '../src/scan.js';
-import { hash, total } from '../src/core.js';
+import { hash, mergeEvents, total } from '../src/core.js';
 import { machineId } from './helpers.js';
 
 async function fixture(t) {
@@ -156,8 +156,10 @@ test('database calls missing from a log count, beyond what its summaries already
     [3, 'summarized', '2026-06-01 09:30:00', 'gpt-5.4', 400, 20]]);
   const result = await run();
   assert.equal(tokensOf(result.events, 'summarized'), 1260);
-  assert.deepEqual(result.events.filter(event => event.aggregate).map(event => [event.timestamp, event.tokens]),
-    [['2026-06-01T09:10:00.001Z', { input: 200, cacheRead: 0, cacheWrite: 0, output: 10 }]]);
+  // The earliest calls give way to the summary; the last keeps what is left, under its own id.
+  assert.deepEqual(result.events.filter(event => event.timestamp.startsWith('2026-06-01T09:')).map(event => [event.timestamp, event.tokens]),
+    [['2026-06-01T09:30:00.000Z', { input: 200, cacheRead: 0, cacheWrite: 0, output: 10 }]]);
+  assert.ok(result.events.every(event => !event.aggregate));
   assert.equal(result.diagnostics.copilotDatabaseSessions, 1);
   await rm(db);
   // A failure partway through keeps the calls read before it.
@@ -165,4 +167,108 @@ test('database calls missing from a log count, beyond what its summaries already
   const partial = await run();
   assert.equal(tokensOf(partial.events, 'a-session'), 420);
   assert.equal(partial.diagnostics.copilotDatabaseErrors, 1);
+});
+
+// One machine's Copilot logs, each record in the order it is written.
+function growingLogs() {
+  const sonnet = { model: 'claude-sonnet-4.6', inputTokens: 1000, outputTokens: 50, cacheReadTokens: 800, cacheWriteTokens: 0 };
+  const compacted = { model: 'claude-sonnet-4.6', inputTokens: 500, outputTokens: 50, cacheReadTokens: 400, cacheWriteTokens: 0 };
+  // Every gpt-5.4 request reads 1000 tokens, 900 of them cached, so that an
+  // estimate's prompt side is what the summary later says.
+  const gpt = (requests, output) => ({ requests: { count: requests }, usage: plain(1000 * requests, output, 900 * requests) });
+  const billedGpt = (requests, output) => ({ ...gpt(requests, output), tokenDetails: details(100 * requests + 3, 900 * requests + 400, 97, output + 50) });
+  const compaction = (id, time, used) => ({ type: 'session.compaction_complete', id, timestamp: time, data: { success: true, compactionTokensUsed: used } });
+  return {
+    // Per-call records, with summaries that are running totals.
+    calls: [start('calls', at(8)),
+      { type: 'permission.requested', timestamp: at(8, 30), data: { permissionMode: 'manual' } },
+      { type: 'user.message', id: 'u1', timestamp: at(8, 59), data: { content: 'thanks!' } },
+      receipt('c1', at(9), sonnet), receipt('c2', at(9), sonnet),
+      { type: 'tool.execution_start', timestamp: at(9, 1), data: { toolCallId: 'tool-1', toolName: 'grep_search' } },
+      receipt('c3', at(9, 2), compacted), compaction('cc', at(9, 2), compacted),
+      shutdown('t1', at(18), { 'claude-sonnet-4.6': { requests: { count: 5 }, usage: plain(4000, 200, 3000) } }),
+      { ...shutdown('t1', at(18), { 'claude-sonnet-4.6': { requests: { count: 5 }, usage: plain(4000, 200, 3000) } }), checkpoint: true },
+      resume(at(8, 0, '2026-06-02')), receipt('c4', at(9, 0, '2026-06-02'), sonnet),
+      shutdown('t2', at(18, 0, '2026-06-02'), { 'claude-sonnet-4.6': { requests: { count: 6 }, usage: plain(5250, 250, 3800) } })],
+    // Summaries only: replies are estimated until their summary arrives.
+    summaries: [start('summaries', at(10)),
+      reply('r1', at(10, 1), 10, 'gpt-5.4'), reply('r2', at(10, 2), 20, 'gpt-5.4'),
+      compaction('k1', at(10, 3), { ...compacted, model: 'gpt-5.4', copilotUsage: { tokenDetails: [{ tokenType: 'input', tokenCount: 3 },
+        { tokenType: 'cache_read', tokenCount: 400 }, { tokenType: 'cache_write', tokenCount: 97 }, { tokenType: 'output', tokenCount: 50 }] } }),
+      shutdown('s1', at(10, 4), { 'gpt-5.4': billedGpt(2, 30) }),
+      resume(at(11)), reply('r3', at(11, 1), 7, 'gpt-5.4'),
+      shutdown('s2', at(11, 2), { 'gpt-5.4': billedGpt(1, 7) })],
+    done: [start('done', at(12)), reply('d1', at(12, 1), 5, 'gpt-5.4'), shutdown('d', at(12, 2), { 'gpt-5.4': gpt(1, 5) })],
+  };
+}
+
+async function scanLogs(t, roots, database = []) {
+  const root = await mkdtemp(join(tmpdir(), 'slopify-copilot-growth-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const copilotDirs = [];
+  for (const [index, logs] of roots.entries()) {
+    const dir = join(root, `root-${index}`);
+    copilotDirs.push(dir);
+    for (const [session, records] of Object.entries(logs)) {
+      await mkdir(join(dir, session), { recursive: true });
+      await writeFile(join(dir, session, 'events.jsonl'), records.map(record => JSON.stringify(record)).join('\n'));
+    }
+  }
+  const db = join(root, 'session-store.db');
+  const store = new DatabaseSync(db);
+  store.exec(`CREATE TABLE assistant_usage_events (session_id TEXT, turn_index INTEGER, model TEXT, input_tokens INTEGER,
+    output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER, created_at TEXT)`);
+  const insert = store.prepare('INSERT INTO assistant_usage_events VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)');
+  for (const [session, turn, time, input, output, cacheRead] of database) insert.run(session, turn, 'gpt-5.4', input, output, cacheRead, time);
+  store.close();
+  return scan({ copilotDirs, copilotDbs: [db], machineId });
+}
+
+const sumTokens = events => events.reduce((sum, event) => sum + total(event.tokens), 0);
+// Two calls written at the same second with the same counts, and one more later.
+const DATABASE = [['database-only', 0, '2026-06-01 13:00:00', 400, 20, 0], ['database-only', 1, '2026-06-01 13:00:00', 400, 20, 0],
+  ['database-only', 2, '2026-06-01 13:05:00', 300, 10, 0]];
+
+test('a Copilot session part-way through merges exactly with the same session later', async t => {
+  const logs = growingLogs();
+  const full = await scanLogs(t, [logs, { summaries: logs.summaries.slice(0, 4) }], DATABASE);
+  // calls: four calls and what t1 and t2 hold beyond them; summaries: two
+  // stretches and a compaction; done; and the database-only session.
+  assert.equal(sumTokens(full.events), (1050 * 3 + 550 + 1000 + 250) + (2030 + 1007 + 550) + 1005 + (840 + 310));
+  const grows = (short, label) => {
+    for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+      const ids = new Set(full[kind].map(row => row.id));
+      assert.ok(short[kind].every(row => ids.has(row.id)), `${label}: ${kind}`);
+    }
+    assert.equal(sumTokens(mergeEvents(short.events, full.events)), sumTokens(full.events), label);
+  };
+  for (const session of Object.keys(logs)) {
+    for (let length = 0; length < logs[session].length; length++) {
+      grows(await scanLogs(t, [{ ...logs, [session]: logs[session].slice(0, length) }], DATABASE), `${session} cut at ${length}`);
+    }
+  }
+  // A copy of a log in another data root, and more database calls.
+  grows(await scanLogs(t, [logs], DATABASE.slice(0, 1)), 'before the copy and the later calls');
+  assert.ok(full.toolEvents.length && full.activityEvents.length);
+});
+
+// These ids are a promise: exports made from this version on merge by them.
+test('Copilot usage ids are kept from this version on', async t => {
+  const result = await scanLogs(t, [growingLogs()], DATABASE);
+  assert.deepEqual(result.events.map(event => event.id).sort(), [
+    '039b72914f6af52be13d84cfb6ead616cdd2c3067f0cd52434ca266f2849cd84',
+    '06d257b8f08638ddfe77f97028d570d8c8e3d828d6a30d66864fae942c3c8ce4',
+    '0d72aaa43d7507dd774b91c695d8583587b5c9e2eb65834606e259b0a26a99d9',
+    '1bb70de67875380e62c6dcc84a844dcd2b0149e7a1edfe0e027ff81658036c8a',
+    '46c46124f3da6b854d605e195274e1271f5247197368e25d97fa21a4c225ad6d',
+    '59201dc2c1d4a588a0d098e1a73a39d2848916fd06b3c80fde03fa357be3e0ca',
+    '76df44fa2dd38a17477d13e7e28540ca01e963dbce67a0e8f260145d35aa7e94',
+    '935615949406c733fea4137caf9bf902e603036a4e07dd96f35ed21ab5ec5736',
+    'a4d64c39b203f1c599cab20fddcf2fd5bc0e2b0a3b9debbdc82729bed485e5f8',
+    'c31ec6c9b1e611c70c8c443fdbac8f58ca2d9a1e4e8b1a2f0a7a575e7e053245',
+    'c51a014f479780d477c28813322610046ad9c546d5a488d3a5cf0e870149e8d4',
+    'd7f328286f853856e432f58e5e35720b1643101a5eb185f0255d4244c97896c4',
+    'dfb947d842b842e6c4dc9fa6b5a7516802f86efa8f20737dde4e1780c57295d6',
+    'e7acc3d54ac8cf2df5886e8bae6dd12db57c7e2031e8b7ddb49d2cc9cd13d20b',
+  ]);
 });

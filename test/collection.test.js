@@ -151,7 +151,7 @@ test('concurrent CLI imports merge independent exports and CLI reset retains the
   const args = ['--data-dir', data, '--config', config];
   const inputs = await Promise.all(Array.from({length: 4}, async (_, index) => {
     const input = join(dir, `in-${index}.json`);
-    await writeFile(input, JSON.stringify({ schemaVersion: 3, toolEvents: [], activityEvents: [], events: [{
+    await writeFile(input, JSON.stringify({ schemaVersion: 4, toolEvents: [], activityEvents: [], events: [{
       id: String(index).repeat(64), sessionId: 'a'.repeat(64), machineId: machine, agent: 'codex',
       model: 'unknown', timestamp: '2026-03-15T14:15:00Z', tokens: { input: index, output: 1, cacheRead: 0, cacheWrite: 0 },
     }] }));

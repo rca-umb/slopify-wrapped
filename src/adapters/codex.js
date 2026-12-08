@@ -87,8 +87,10 @@ export function createCodexLineage() {
 
 const valid = value => Number.isSafeInteger(value) && value >= 0;
 
-// A running counter with a malformed count is no baseline for the next one:
-// with `strict` it reads as absent. A single call's counts read leniently.
+// A running counter with a malformed count, or with more cached than input
+// (which Codex counts inside the input), is no baseline for the next one: with
+// `strict` it reads as absent, and the record counts its own call's figure.
+// A single call's counts read leniently.
 function normalized(usage, strict = false) {
   // Aliases present in earlier API and headless result envelopes.
   const counts = {
@@ -98,9 +100,17 @@ function normalized(usage, strict = false) {
     output_tokens: usage.output_tokens ?? usage.completion_tokens ?? usage.output,
   };
   const present = Object.values(counts).filter(value => value !== undefined);
-  if (strict && (!present.length || !present.every(valid))) return null;
+  if (strict && (!present.length || !present.every(valid)
+    || (counts.cached_input_tokens ?? 0) + (counts.cache_write_input_tokens ?? 0) > (counts.input_tokens ?? 0))) return null;
   return codexTokens(counts);
 }
+
+// A call is known by its thread and the response ID Codex gave it, else its
+// time and the counters as Codex wrote them, alike in the thread's own rollout
+// and in a copy of the call elsewhere. Nothing Slopify works out from the
+// counters goes in.
+const callIdentity = (thread, responseId, time, rawTotal, rawLast) => (responseId ? [thread, 'response', responseId]
+  : rawTotal ? [thread, 'total', time, rawTotal] : [thread, 'last', time, rawLast]);
 
 const delta = (cumulative, previous) => Object.fromEntries(TOKEN_KEYS.map(key => [key, Math.max(0, cumulative[key] - previous[key])]));
 
@@ -111,7 +121,6 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
   let model;
   let tier;
   let previous = zero();
-  let epoch = 0;
   let foreignMirror = null;
   let mirror = null;
   const seenResponses = new Set();
@@ -171,7 +180,7 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
         file.produced += total(tokens);
         try {
           file.foreign.push({ owner, event: { ...makeEvent({ agent: 'codex', session: owner, model: info.model ?? model, time, tokens,
-            identity: responseId ? [owner, 'response', responseId] : [owner, 'copied', time, rawLast ?? rawTotal] }),
+            identity: callIdentity(owner, responseId, time, rawTotal, rawLast) }),
           ...pricingFields('codex', last ? rawLast : {}, { service_tier: info.service_tier ?? tier }) } });
         } catch { diagnostics.invalidRecords = (diagnostics.invalidRecords ?? 0) + 1; }
       }
@@ -183,7 +192,6 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
     if (responseId && seenResponses.has(responseId)) return null;
 
     let tokens;
-    let identity;
     if (cumulative) {
       if (sameTokens(cumulative, previous)) {
         mirror = null;
@@ -191,13 +199,12 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
         return null;
       }
       const reset = total(cumulative) < total(previous);
-      if (reset) { epoch++; diagnostics.counterResets++; }
+      if (reset) diagnostics.counterResets++;
       // After a reset with no per-call figure, the new counter is the usage since the reset.
       if (modern && last) tokens = last;
       else if (reset) tokens = last && total(last) ? last : cumulative;
       else tokens = delta(cumulative, previous);
       previous = cumulative;
-      identity = [file.id, 'cumulative', epoch, cumulative];
     } else if (last) {
       // Some versions emit both a durable response and a legacy last-only
       // notification. Consume its matching counterpart once, in either order.
@@ -208,13 +215,11 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
       }
       tokens = last;
       previous = add(previous, last);
-      identity = responseId ? [file.id, 'response', responseId]
-        : [file.id, 'last', time, rawLast];
     } else return null;
     if (!tokens || total(tokens) === 0) return null;
     if (responseId) seenResponses.add(responseId);
     mirror = { modern, tokens };
-    const event = makeEvent({ agent: 'codex', session: file.id, identity,
+    const event = makeEvent({ agent: 'codex', session: file.id, identity: callIdentity(file.id, responseId, time, rawTotal, rawLast),
       model: info.model ?? model, time, tokens });
     file.produced += total(tokens);
     if (lineage) file.rows.push({ key: hash(last ?? tokens), response: responseId || null, time: event.timestamp, id: event.id });

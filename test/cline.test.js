@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { clineRoots, scanCline } from '../src/extra-agents/cline.js';
-import { hash, mergeEvents, mergeToolEvents } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents, TOKEN_KEYS } from '../src/core.js';
 import { mergeActivityEvents } from '../src/activity.js';
 import { estimateUsd } from '../src/pricing.js';
 
@@ -768,4 +768,117 @@ test('Cline counts a resumed classic task\'s converted history when the task\'s 
     const { events } = await scan(...roots);
     assert.deepEqual(events.map(event => event.tokens.input).sort((a, b) => a - b), [50, 100, 200]);
   }
+});
+
+// Ids are a promise to every export made from this version on: a later scan
+// of the same records gives every row, tool call and message the id pinned here.
+function pinned(result, { events, tools = [], activities = [] }) {
+  for (const [kind, ids] of [['events', events], ['toolEvents', tools], ['activityEvents', activities]]) {
+    assert.deepEqual([...new Set(result[kind].map(event => event.id))].sort(), ids, kind);
+  }
+}
+
+// A scan taken part-way through a session merges exactly with one taken later:
+// every row, tool call and message it had keeps its id, and nothing is counted twice.
+function grows(short, full) {
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const later = new Set(full[kind].map(event => event.id));
+    for (const event of short[kind]) assert.ok(later.has(event.id), `${kind} ${event.id}`);
+  }
+  const sum = rows => Object.fromEntries(TOKEN_KEYS.map(key => [key, rows.reduce((whole, event) => whole + event.tokens[key], 0)]));
+  assert.deepEqual(sum(mergeEvents(short.events, full.events)), sum(mergeEvents(full.events)));
+}
+
+const PINNED_CLINE = {
+  events: [
+    '08e69b03b32f432bda11e19b7de9f6b976c78ab17610d90cff5a16f59fe64c1c',
+    '10e3ebddd09e97976042da376a5c16234bf56bc701e06da5e744eb5d69beae2e',
+    '1b853cd2d55bee083f34d8297db40edd407bd5de2f422baf1d8c64841d9f0bcc',
+    '3626ea85d52f70fabc094b3bfe2bc10e0d2d35a07ed589953521928211f2f88c',
+    '3d52448d7e68d445f51bd8c1acbe717ca8485a7f77f79a7b310109eeebc5d6ca',
+    '4ecde6b6719b37355aa5a9cc25f3aa7db0f4c98cefb8bed94d1f8d70e8b97fc2',
+    '5e0a4bf8c38492c67cfefb57ccb1ad3aa5aa5ff04ffa0b23297eef9531a4e548',
+    '6d07927757c0a38337b121b314771673fb4653dd1a710ec989d5c270ae896298',
+    '8421b16921225d5263f630c28e61930d6c0006ba7bcfa866c152268ffb52fe9b',
+    '87b07390ddb163e10b19ec0f9bb301ad9cce60923e56bad4df4d399bbc2d938d',
+    'a192fbe48e7ca6ce50dc9eee2cb82478b486b993500a5abbb7005f5a333a533f',
+    'b078e061910644ba88b5bd0e8b9b907013e2eab90a2787df9acc9da106caa54b',
+    'b1473bf6d2d6261f158311e4e7ddc7f49938bba00f48225dbf87b4e3e4b2043b',
+    'bd7bf95b50988bc875d069d01763f3fa4010b22aed0f410102d42b1018afb05e',
+    'c2b66d63461d6f2e863300570510f35c2348618c93ff2051898726d017dd95cf',
+    'c67b695d7451b987fd41287b1041517a90ff5c27f7ee74e0ee2c7908a33ec905',
+    'e9d97604621eaf6a60bbf0fa82619bbd8427ba7d3c24e7b684dfe606dc968deb',
+    'f797353e8da14dc6d44e8179437c129b5092a7986c32a2010c94b8fbdf8ccec9'],
+  tools: [
+    '384ba811a6d5ae323d9ce0ffdf9fa1af15051b00ce8f90c18cd8de2471d9ee3c',
+    'cb4b493d730ac66c425f7e88b9ac0f723919fbec4783189572dbb158149c89b8'],
+  activities: [
+    '7f04b0f0783a680647ff28b14cac6e670f6debc5113cb097b8f8b5ec98ee71d5',
+    'fbba1fa90a26779b12d8a925fc662cb0b61b5f7f1a9369b8408a20e851151cc0'],
+};
+
+test('Cline gives its rows the ids exports from this version on rely on, numbering requests it may not count among those that share their time or ID', async t => {
+  const root = await tree(t);
+  await put(root, 'tasks/1790000000000/ui_messages.json', [
+    { ts: start, type: 'say', say: 'task', text: `thanks ${privateText}` },
+    { ts: start, type: 'ask', ask: 'tool', text: JSON.stringify({ tool: 'readFile', path: privateText }) },
+    // A row with no time of its own stands in with the one before it, and a later row shares that millisecond.
+    request(1, used(100, 10)), request(1, used(50, 5), { ts: undefined }), request(1, used(70, 7)),
+    // A missing counter, a broken one and an unfinished request, each before a row at the same millisecond.
+    request(2, { tokensIn: 30, tokensOut: 3 }), request(2, used(20, 2)),
+    request(3, used(40, 4, 0, 0, { cacheReads: 'x' })), request(3, used(41, 4)),
+    request(4, used(60, 6), { partial: true }), request(4, used(61, 6)),
+    // Rows that share a request ID.
+    request(6, used(9, 1, 0, 0, { requestId: 'r1' })), request(7, used(8, 1, 0, 0, { requestId: 'r1', cacheWrites: -1 })), request(8, used(7, 1, 0, 0, { requestId: 'r1' })),
+    { ts: start + 9000, type: 'say', say: 'deleted_api_reqs', text: JSON.stringify(used(500, 50)) },
+  ]);
+  await put(root, 'sessions/1790000000001_abc/1790000000001_abc.messages.json', stored('1790000000001_abc', [
+    said(0, 'u1', `thanks ${privateText}`),
+    answer(1, 'm1', [use('toolu_1', 'read_file')], { metrics: spent(100, 10, 20) }),
+    // A broken \`ts\` beside an ISO time, and caches above the input.
+    answer(2, 'm2', 'x', { metrics: spent(50, 5), ts: 'broken', timestamp: iso(2) }),
+    answer(3, 'm3', 'x', { metrics: spent(10, 5, 30) }), answer(4, 'm3', 'x', { metrics: spent(10, 5) }),
+  ]));
+  await put(root, 'sessions/1790000000001_abc/helper.messages.json', { messages: [answer(5, 's1', 'x', { metrics: spent(40, 4) })] });
+  await put(root, 'sessions/1790000000001_abc/1790000000001_abc.json', manifestOf('1790000000001_abc', { aggregateUsage: running(1250, 29, 50, 0) }));
+  const result = await scan(root);
+  pinned(result, PINNED_CLINE);
+});
+
+test('Cline rows keep their ids as a task or session grows, a request finishes, a sub-agent joins and the running total moves on', async t => {
+  const rows = [{ ts: start, type: 'say', say: 'task', text: `thanks ${privateText}` },
+    request(1, used(100, 10)), request(1, used(50, 5), { ts: undefined }), request(2, used(30, 3)), request(2, used(20, 2)),
+    request(3, used(41, 4)), request(4, used(61, 6)), request(day + 5, used(9, 1, 0, 0, { requestId: 'r1' }))];
+  const id = '1790000000001_abc';
+  const messages = [said(0, 'u1', `thanks ${privateText}`), answer(1, 'm1', [use('toolu_1', 'read_file')], { metrics: spent(100, 10, 20) }),
+    answer(2, 'm2', 'x', { metrics: spent(50, 5) }), answer(day + 3, 'm3', 'x', { metrics: spent(10, 5) })];
+  const scanOf = async (task, session, { helper = false, total }) => {
+    const root = await tree(t);
+    await put(root, 'tasks/1790000000000/ui_messages.json', task);
+    await put(root, `sessions/${id}/${id}.messages.json`, stored(id, session));
+    if (helper) await put(root, `sessions/${id}/helper.messages.json`, { messages: [answer(5, 's1', 'x', { metrics: spent(40, 4) })] });
+    // The running total holds 1000 input beyond every transcript, all along.
+    await put(root, `sessions/${id}/${id}.json`, manifestOf(id, { aggregateUsage: running(...total) }));
+    return scan(root);
+  };
+  // Everything up to the end of the first day.
+  const firstDay = await scanOf(rows, messages.slice(0, 3), { helper: true, total: [1190, 19, 20, 0] });
+  for (const short of [
+    await scanOf(rows.slice(0, 3), messages.slice(0, 2), { total: [1100, 10, 20, 0] }),
+    // A request still streaming, and one with a counter not yet written.
+    await scanOf([...rows.slice(0, 3), request(2, { tokensIn: 30 }), request(2, used(20, 2)), request(3, used(40, 4), { partial: true })],
+      messages.slice(0, 3), { total: [1150, 15, 20, 0] }),
+    await scanOf(rows.slice(0, 7), messages.slice(0, 3), { helper: true, total: [1190, 19, 20, 0] }),
+  ]) grows(short, firstDay);
+  const full = await scanOf(rows, messages, { helper: true, total: [1200, 24, 20, 0] });
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const later = new Set(full[kind].map(event => event.id));
+    assert.ok(firstDay[kind].every(event => later.has(event.id)), kind);
+  }
+  // The running total's surplus is spread over the days the session has usage
+  // on. Reaching a second day moves half of it there, and the earlier export's
+  // larger first-day row keeps the half that moved: 500 input twice.
+  const sum = list => TOKEN_KEYS.map(key => list.reduce((whole, event) => whole + event.tokens[key], 0));
+  const [merged, alone] = [sum(mergeEvents(firstDay.events, full.events)), sum(mergeEvents(full.events))];
+  assert.deepEqual(merged.map((value, index) => value - alone[index]), [500, 0, 0, 0]);
 });

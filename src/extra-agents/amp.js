@@ -31,15 +31,17 @@ function when(value) {
 // Older threads keep a ledger with one entry per model call. An entry counts
 // fresh input and output only; what was read from and written to the cache is
 // on the reply the entry points at.
-function ledgerRow(event, reply) {
-  return { kind: 'event', id: text(event.id), model: event.model, time: when(event.timestamp), declared: event.tokens.total,
-    counts: [event.tokens.input, reply?.cacheReadInputTokens, reply?.cacheCreationInputTokens, event.tokens.output], cacheKnown: Boolean(reply) };
+function ledgerRow(event, reply, identity) {
+  return { identity, model: event.model, time: when(event.timestamp), declared: event.tokens.total,
+    counts: [event.tokens.input, reply?.cacheReadInputTokens, reply?.cacheCreationInputTokens, event.tokens.output],
+    // As for the reply alone, so that the call is counted the same before the ledger was written.
+    cacheKnown: reply?.cacheReadInputTokens != null || reply?.cacheCreationInputTokens != null };
 }
 
 // Newer threads have no ledger: each reply carries its own usage.
-function messageRow(message) {
+function messageRow(message, identity) {
   const { usage } = message;
-  return { kind: 'message', id: messageKey(message.messageId), model: text(usage.model) ?? message.model,
+  return { identity, model: text(usage.model) ?? message.model,
     time: when(usage.timestamp) ?? when(message.timestamp), declared: usage.totalTokens,
     counts: [usage.inputTokens, usage.cacheReadInputTokens, usage.cacheCreationInputTokens, usage.outputTokens],
     cacheKnown: usage.cacheReadInputTokens != null || usage.cacheCreationInputTokens != null };
@@ -70,33 +72,54 @@ function placeTimes(rows) {
   }
 }
 
+// A record is known by its own ID. One without is known by the time and the
+// counts it wrote, and by its place among the records that wrote the same.
+function namer() {
+  const seen = new Map();
+  return (kind, id, time, counts) => {
+    if (id) return [kind, id];
+    const key = JSON.stringify([`${kind} at`, time, counts.map(value => Number.isSafeInteger(value) ? value : null)]);
+    seen.set(key, (seen.get(key) ?? -1) + 1);
+    return [...JSON.parse(key), seen.get(key)];
+  };
+}
+
 function read(thread, path) {
   const messages = (Array.isArray(thread.messages) ? thread.messages : []).filter(isObject);
   const events = (Array.isArray(thread.usageLedger?.events) ? thread.usageLedger.events : []).filter(isObject);
   const replies = new Map();
+  const names = new Map();
+  const name = namer();
   for (const message of messages) {
     const key = messageKey(message.messageId);
     if (message.role === 'assistant' && key && !replies.has(key)) replies.set(key, message);
+    const { usage } = message;
+    if (message.role === 'assistant' && isObject(usage)) names.set(message, name('message', key, when(usage.timestamp) ?? when(message.timestamp),
+      [usage.inputTokens, usage.outputTokens, usage.cacheReadInputTokens, usage.cacheCreationInputTokens, usage.totalTokens]));
   }
-  // A reply's cache counts go to the first entry that points at it.
+  // A reply's cache counts go to the first entry that points at it. An entry
+  // and its reply are one call, known by the reply's name, so that a ledger
+  // written after the replies names their calls as they were.
   const claimed = new Set();
   const loose = [];
   const ledger = events.map(event => {
     if (!isObject(event.tokens)) return { time: when(event.timestamp), skip: true };
     const key = messageKey(event.toMessageId);
     const reply = key && !claimed.has(key) ? replies.get(key) : undefined;
+    const row = ledgerRow(event, reply && (isObject(reply.usage) ? reply.usage : {}),
+      names.get(reply) ?? name('event', text(event.id), when(event.timestamp), [event.tokens.input, event.tokens.output, event.tokens.total]));
     if (reply) claimed.add(key);
-    else if (tokens(event.tokens.input) + tokens(event.tokens.output)) loose.push(`${tokens(event.tokens.input)} ${tokens(event.tokens.output)}`);
-    return ledgerRow(event, reply && (isObject(reply.usage) ? reply.usage : {}));
+    else if (tokens(event.tokens.input) + tokens(event.tokens.output)) loose.push({ row, fresh: `${tokens(event.tokens.input)} ${tokens(event.tokens.output)}` });
+    return row;
   });
   // Replies the ledger does not cover are calls of their own, unless an entry
   // that points at no reply has the same fresh counts: that is the same call.
   const own = messages.map(message => {
     const time = when(message.usage?.timestamp) ?? when(message.timestamp);
-    if (message.role !== 'assistant' || !isObject(message.usage) || claimed.has(messageKey(message.messageId))) return { time, skip: true };
-    const twin = loose.indexOf(`${tokens(message.usage.inputTokens)} ${tokens(message.usage.outputTokens)}`);
-    if (twin >= 0) { loose.splice(twin, 1); return { time, skip: true }; }
-    return messageRow(message);
+    if (!names.has(message) || claimed.has(messageKey(message.messageId))) return { time, skip: true };
+    const twin = loose.findIndex(({ fresh }) => fresh === `${tokens(message.usage.inputTokens)} ${tokens(message.usage.outputTokens)}`);
+    if (twin >= 0) { loose.splice(twin, 1)[0].row.identity = names.get(message); return { time, skip: true }; }
+    return messageRow(message, names.get(message));
   });
   placeTimes(ledger);
   placeTimes(own);
@@ -135,7 +158,8 @@ const stated = rows => rows.filter(row => !row.totalOnly);
 const modelOf = row => text(row.model) ?? 'unknown';
 
 // threads/T-<uuid>.json, one whole conversation per file. A bare total is
-// split like its thread's other records, else like its model's in the folder.
+// split like the records its thread wrote before it, so that what the thread
+// writes later does not change it, else read as input.
 export async function scanAmp(root, out) {
   const threads = [];
   for await (const path of files(join(root, 'threads'), out.diagnostics, name => name.endsWith('.json'), 3)) {
@@ -144,14 +168,12 @@ export async function scanAmp(root, out) {
       else out.diagnostics.unsupportedLogFiles++;
     }
   }
-  const models = new Map();
-  for (const row of threads.flatMap(({ rows }) => stated(rows))) models.set(modelOf(row), plus(models.get(modelOf(row)) ?? zero(), row.tokens));
   for (const { session, rows } of threads) {
-    const thread = sum(stated(rows));
     const found = [];
     let invalid = 0;
     for (const row of rows) {
-      const counted = row.extra ? add(row.tokens, unnamed(row, size(thread) > 0 ? thread : models.get(modelOf(row)) ?? zero())) : row.tokens;
+      const before = sum(stated(rows).filter(other => row.time && other.time && other.time < row.time));
+      const counted = row.extra ? add(row.tokens, unnamed(row, before)) : row.tokens;
       if (!total(counted)) { if (row.broken) invalid++; continue; }
       if (!row.time) { invalid++; continue; }
       found.push({ ...row, tokens: counted });
@@ -162,18 +184,9 @@ export async function scanAmp(root, out) {
       continue;
     }
     out.diagnostics.invalidRecords += invalid;
-    const seen = new Map();
+    // Message numbers and ledger IDs are only known to be unique inside their thread.
     for (const row of found) {
-      // Message numbers and ledger IDs are only known to be unique inside their
-      // thread. A record with neither is named by its time and its place among
-      // the records of that moment.
-      let key = [row.kind, row.id];
-      if (!row.id) {
-        const nth = seen.get(`${row.kind} ${row.time}`) ?? 0;
-        seen.set(`${row.kind} ${row.time}`, nth + 1);
-        key = [`${row.kind} at`, row.time, nth];
-      }
-      addUsage(out, { agent: 'amp', session, identity: [session, ...key], model: bareModel(modelOf(row)), time: row.time, tokens: row.tokens });
+      addUsage(out, { agent: 'amp', session, identity: [session, ...row.identity], model: bareModel(modelOf(row)), time: row.time, tokens: row.tokens });
     }
   }
 }

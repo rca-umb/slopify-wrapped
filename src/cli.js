@@ -192,7 +192,7 @@ async function main() {
   if (command === 'import') {
     const incoming = await readCollection(resolve(file));
     await withCollectionLock(dataDir, async () => {
-      const existing = await readCollection(importedPath, { optional: true });
+      const existing = await readCollection(importedPath, { optional: true, imported: true });
       const merged = combine(existing, incoming);
       await writePrivate(importedPath, encodeExport(merged.events, privacy, merged.toolEvents, merged.activityEvents));
       console.log(`Imported ${merged.events.length - existing.events.length} new usage records, ${merged.toolEvents.length - existing.toolEvents.length} new tool calls and ${merged.activityEvents.length - existing.activityEvents.length} new activity records.`);
@@ -209,6 +209,8 @@ async function main() {
   const copilotDirs = values['copilot-dir'] ?? [join(home, '.copilot', 'session-state')];
   const copilotDbs = values['copilot-db'] ?? [join(home, '.copilot', 'session-store.db')];
   const machineId = await machineIdentity(dataDir);
+  // Read first: imports that this version cannot merge should stop the run before the scan, not after it.
+  const imported = await readCollection(importedPath, { optional: true, imported: true });
   // Scanning years of logs takes a while; the robot on stderr shows it is working.
   const local = await withScanProgress(onProgress => scan({ claudeDirs, codexDirs, copilotDirs, copilotDbs, machineId, onProgress,
     extraAgents: { vscodeDirs: values['vscode-dir'], geminiDirs: values['gemini-dir'], opencodeDirs: values['opencode-dir'],
@@ -218,7 +220,7 @@ async function main() {
   if (local.toolEvents.some(event => event.mcpServer)) {
     local.toolEvents = identifyLocalServers(local.toolEvents, await mcpSecret(dataDir));
   }
-  const collection = combine(local, await readCollection(importedPath, { optional: true }));
+  const collection = combine(local, imported);
   if (command === 'export') {
     const { events, toolEvents, activityEvents } = selectYear(collection, year, timezone);
     const content = encodeExport(events, privacy, toolEvents, activityEvents);

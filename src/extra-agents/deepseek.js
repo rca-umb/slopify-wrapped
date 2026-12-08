@@ -156,6 +156,21 @@ async function readSession(path, out) {
   const state = { whole: true };
   const source = path.endsWith('.zstd') ? zstdRecords(path, out.diagnostics, state) : records(path, out.diagnostics);
   const session = { header: null, rows: [], times: [], whole: false };
+  // What a row is wherever a copy of it turns up: a fork copies its parent's
+  // records as they are, and a newer generation keeps their times and counts
+  // while it renumbers them. A row with no time of its own is known by the last
+  // time before it and its place among the rows like it since. With no time
+  // before it, it is known by its log, and its copy in a fork by its number.
+  const seen = new Map();
+  const identify = (row, key) => {
+    if (row.own !== null) return { identity: ['time', row.own, ...key] };
+    const after = session.times.at(-1)?.[1];
+    const known = JSON.stringify([...after === undefined ? [null, session.header.session] : [after], ...key]);
+    seen.set(known, (seen.get(known) ?? -1) + 1);
+    return { identity: ['after', ...JSON.parse(known), seen.get(known)], copy: after === undefined ? JSON.stringify([row.seq, ...key]) : undefined };
+  };
+  // A request that kept only its total is split like the requests before it.
+  const before = zero();
   let route = null;
   let awaitingSeedEnd = false;
   let seedLength = 0;
@@ -203,8 +218,11 @@ async function readSession(path, out) {
       // one is here too. Its result, approval and settlement are other records.
       const inner = type !== 'tool/call';
       const call = inner ? data.subCallId : data.callId;
-      session.rows.push(hasId(call) ? { ...row, kind: 'tool', inner, call, turn: whole(data.turn) ?? null, step: whole(data.step) ?? null, name: data.name }
-        : { ...row, kind: 'bad tool' });
+      // A provider may reuse a call id once the call is answered; the turn, the
+      // step and the time tell the two apart. An inner call's id is unique.
+      const [turn, step] = [whole(data.turn) ?? null, whole(data.step) ?? null];
+      session.rows.push(hasId(call) ? { ...row, kind: 'tool', name: data.name,
+        ...identify(row, [inner ? 'inner' : 'call', ...inner ? [call] : [turn, step, call]]) } : { ...row, kind: 'bad tool' });
       continue;
     }
     if (type === 'user/message' || type === 'steering/message') {
@@ -233,7 +251,12 @@ async function readSession(path, out) {
     if (!usage) continue;
     const read = readTokens(usage);
     if (!read) session.rows.push({ ...row, kind: 'bad usage' });
-    else if (sum(read.tokens) || read.only) session.rows.push({ ...row, kind: 'usage', model, ...read });
+    else if (sum(read.tokens) || read.only) {
+      // Known by its counts as written, not as they are read.
+      session.rows.push({ ...row, kind: 'usage', model, ...read, weights: { ...before },
+        ...identify(row, ['request', ...COUNTERS.map(key => whole(usage[key]) ?? null)]) });
+      add(before, read.tokens);
+    }
   }
   // A seeded log cut off before its marker holds nothing but what it copied.
   if (awaitingSeedEnd) for (const row of session.rows) row.inherited = true;
@@ -242,18 +265,9 @@ async function readSession(path, out) {
 }
 
 const usageTotal = session => session.rows.reduce((all, row) => all + (row.kind === 'usage' ? sum(row.tokens) + row.only : 0), 0);
+const fingerprint = row => row.copy ?? (row.identity ? JSON.stringify(row.identity) : null);
 
-// What a row is wherever a copy of it turns up: a fork copies its parent's
-// records as they are, and a newer generation keeps their times and counts
-// while it renumbers them. A row with no time of its own falls back on its number.
-function fingerprint(row) {
-  const at = row.own ?? ['seq', row.seq];
-  if (row.kind === 'usage') return JSON.stringify(['usage', at, ...Object.values(row.tokens), row.only]);
-  if (row.kind === 'tool') return JSON.stringify([row.inner ? 'inner' : 'call', at, row.turn, row.step, row.call]);
-  return null;
-}
-
-function emit(session, row, mix, out) {
+function emit(session, row, out) {
   const { session: id, created } = session.header;
   // A row with no time of its own takes the nearest earlier time in the log,
   // then the nearest later one, then the session's start.
@@ -263,18 +277,10 @@ function emit(session, row, mix, out) {
   if (row.kind === 'thanks') {
     for (const kind of row.kinds) addActivity(out, { agent: AGENT, session: id, time, kind, requestId: row.requestId });
   } else if (row.kind === 'tool') {
-    // A provider may reuse a call id once the call is answered; the turn, the
-    // step and the time tell the two apart. An inner call's id is unique.
-    const where = row.own === null ? ['session', id] : ['time', row.own];
-    const identity = row.inner ? ['inner', ...where, row.call] : ['call', ...where, row.turn, row.step, row.call];
-    addTool(out, { agent: AGENT, session: id, identity, name: row.name, time });
+    addTool(out, { agent: AGENT, session: id, identity: row.identity, name: row.name, time });
   } else {
-    const tokens = row.only ? divide(row.only, mix(session, row.model)) : row.tokens;
-    // A request with its own time is known by that time and its counts in any
-    // session, root or generation that holds a copy of it.
-    const identity = row.own !== null ? ['request', row.own, ...Object.values(row.tokens), row.only]
-      : row.seq !== null ? ['seq', id, row.seq] : ['turn', id, time, ...Object.values(row.tokens), row.only];
-    addUsage(out, { agent: AGENT, session: id, identity, model: bareModel(row.model ?? 'unknown'), time, tokens });
+    const tokens = row.only ? divide(row.only, sum(row.weights) > 0 ? row.weights : { ...zero(), input: 1 }) : row.tokens;
+    addUsage(out, { agent: AGENT, session: id, identity: row.identity, model: bareModel(row.model ?? 'unknown'), time, tokens });
   }
 }
 
@@ -304,17 +310,5 @@ export async function scanDeepSeek(root, out) {
   // thank-you was typed in the parent and is never the fork's.
   const owned = new Set(sessions.flatMap(session => session.rows.filter(row => !row.inherited).map(fingerprint)));
   const keep = row => !row.inherited || (row.kind !== 'thanks' && fingerprint(row) !== null && !owned.has(fingerprint(row)));
-
-  // A request that kept only its total takes the token mix of its session's
-  // other requests, then of its model's, then is all input.
-  const byModel = new Map();
-  const mixes = new Map(sessions.map(session => [session, zero()]));
-  for (const session of sessions) {
-    for (const row of session.rows.filter(row => row.kind === 'usage' && !row.only)) {
-      add(mixes.get(session), row.tokens);
-      byModel.set(row.model, add(byModel.get(row.model) ?? zero(), row.tokens));
-    }
-  }
-  const mix = (session, model) => [mixes.get(session), byModel.get(model)].find(tokens => tokens && sum(tokens) > 0) ?? { ...zero(), input: 1 };
-  for (const session of sessions) for (const row of session.rows.filter(keep)) emit(session, row, mix, out);
+  for (const session of sessions) for (const row of session.rows.filter(keep)) emit(session, row, out);
 }

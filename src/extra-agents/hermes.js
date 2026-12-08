@@ -116,11 +116,13 @@ function attribute(db, columns, totals, out) {
     const seen = new Map();
     const parts = [];
     for (const row of group) {
-      const model = named(row.model);
-      const key = JSON.stringify([row.task, model]);
-      const index = seen.get(key) ?? 0;
-      seen.set(key, index + 1);
-      try { parts.push({ ...row, model, index, tokens: counters(row), added: zero() }); }
+      // A row is known by its task and its model as Hermes wrote them, and by
+      // its place among the rows that share both, which differ only in where
+      // they were billed: that never leaves SQLite.
+      const key = [row.task, row.model];
+      const index = seen.get(JSON.stringify(key)) ?? 0;
+      seen.set(JSON.stringify(key), index + 1);
+      try { parts.push({ ...row, model: named(row.model), key: [...key, index], tokens: counters(row), added: zero() }); }
       catch { out.diagnostics.invalidRecords++; }
     }
     const tasks = parts.filter(part => part.task);
@@ -138,7 +140,7 @@ function attribute(db, columns, totals, out) {
       if (time === null) { out.diagnostics.invalidRecords++; continue; }
       // A recorded cost is the bill for the whole row, so it is kept only when the whole row is counted.
       const entire = TOKEN_KEYS.every(kind => part.added[kind] === part.tokens[kind]);
-      addUsage(out, { agent: 'hermes', session, identity: ['model-usage', session, part.task, part.model, part.index],
+      addUsage(out, { agent: 'hermes', session, identity: ['model-usage', session, ...part.key],
         model: part.model, time, tokens: part.added }, { aggregate: true, ...(entire ? bill(part.cost) : {}) });
     }
   }

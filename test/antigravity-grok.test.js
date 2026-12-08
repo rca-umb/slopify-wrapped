@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { scanExtraAgents } from '../src/extra-agents/index.js';
 import { antigravityModel } from '../src/extra-agents/antigravity.js';
 import { grokModel, grokTokens } from '../src/extra-agents/grok.js';
-import { hash, summarize } from '../src/core.js';
+import { hash, mergeEvents, summarize, TOKEN_KEYS } from '../src/core.js';
 import { estimateUsd, summarizePricing } from '../src/pricing.js';
 import { agentLabel } from '../src/story.js';
 
@@ -30,6 +30,25 @@ async function scan(options, { clean = true } = {}) {
   assert.doesNotMatch(JSON.stringify(result), new RegExp(privateText));
   if (clean) assert.equal(diagnostics.unreadableFiles, 0);
   return { ...result, diagnostics };
+}
+
+// Ids are a promise to every export made from this version on: a later scan
+// of the same records gives every row, tool call and message the id pinned here.
+function pinned(result, { events, tools = [], activities = [] }) {
+  for (const [kind, ids] of [['events', events], ['toolEvents', tools], ['activityEvents', activities]]) {
+    assert.deepEqual([...new Set(result[kind].map(event => event.id))].sort(), ids, kind);
+  }
+}
+
+// A scan taken part-way through a session merges exactly with one taken later:
+// every row, tool call and message it had keeps its id, and nothing is counted twice.
+function grows(short, full) {
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const later = new Set(full[kind].map(event => event.id));
+    for (const event of short[kind]) assert.ok(later.has(event.id), `${kind} ${event.id}`);
+  }
+  const sum = rows => Object.fromEntries(TOKEN_KEYS.map(key => [key, rows.reduce((whole, event) => whole + event.tokens[key], 0)]));
+  assert.deepEqual(sum(mergeEvents(short.events, full.events)), sum(mergeEvents(full.events)));
 }
 
 // A protobuf writer for fixtures: [field, number] is a varint, [field, bytes|string] a length-delimited value.
@@ -181,6 +200,57 @@ test('Antigravity dates undated rows by their neighbours or the conversation sta
   assert.equal(broken.events.length, 7);
 });
 
+const PINNED_ANTIGRAVITY = {
+  events: [
+    '47daaae5bfcf269820aeb7a69d2547eb9aced5a9408fec760653101c1f3f7035',
+    '5f11ffc96a3a5efef0f470dbea006f530612ea0df0872ba72cedc20217a01e9b',
+    '9b42d8e5a2fa29c5cd3115317ed4f9da96c0f2828d4d69d5522b8beba54c50f0',
+    '9bdd2c1f0dea8d4e96084a364a98e49441523664030c2d864817ddb51375977b',
+    'b8e6ef3c7cfa0122ab4cfac16b6263ebc77eb9c7c4eb20f2cb7e4e5e7ac97029',
+    'd06d6ab0587cbe16fd0fb68d6ea12f7a72f7598a5bac86e97739601511fc762f'],
+  tools: [],
+  activities: [],
+};
+
+test('Antigravity gives its rows the ids exports from this version on rely on', async t => {
+  const root = await tree(t);
+  const shared = { input: 100, output: 50, read: 7, response: 'r1', message: 'm1' };
+  const layout = { started: second, generations: [
+    [1, { label: 'gemini-3-pro', time: second + 1, row: shared, retries: [shared, { input: 80, output: 30, response: 'retry' }] }],
+    // Undated rows, with and without a response ID.
+    [2, { label: 'Gemini 3 Pro', row: { input: 21, output: 1, response: 'n1' } }],
+    [3, { label: 'Gemini 3 Pro', time: second + 20, row: { input: 22, output: 1 } }],
+    [4, { label: 'Gemini 3 Pro', row: { input: 23, output: 1 }, steps: [7] }],
+  ], steps: [[1, { row: shared, time: second }], [7, { label: 'gemini-3-flash-agent', row: { input: 23, output: 1 } }]] };
+  for (const folder of ['antigravity', 'antigravity-backup']) await conversation(join(root, folder, 'conversations', 'chat.db'), layout);
+  const orphan = new DatabaseSync(join(root, 'antigravity', 'conversations', 'steps-only.db'));
+  orphan.exec('CREATE TABLE steps (idx INTEGER, metadata BLOB)');
+  orphan.prepare('INSERT INTO steps VALUES (?,?)').run(1, stepRow({ label: 'gemini-3-flash-agent', time: second + 30, row: { input: 6, output: 3, response: 's1' } }));
+  orphan.close();
+  const result = await scan({ antigravityDirs: [join(root, 'antigravity'), join(root, 'antigravity-backup')] });
+  pinned(result, PINNED_ANTIGRAVITY);
+});
+
+test('Antigravity rows keep their ids as a conversation grows, a step meets its generation and a backup appears', async t => {
+  const shared = { input: 100, output: 50, read: 7, response: 'r1', message: 'm1' };
+  const generations = [
+    [1, { label: 'gemini-3-pro', time: second + 1, row: shared, retries: [{ input: 80, output: 30, response: 'retry' }] }],
+    [2, { label: 'Gemini 3 Pro', row: { input: 21, output: 1, response: 'n1' } }],
+    [3, { label: 'Gemini 3 Pro', time: second + 20, row: { input: 22, output: 1 } }],
+    [4, { label: 'Gemini 3 Pro', row: { input: 23, output: 1 }, steps: [7] }]];
+  const steps = [[1, { row: shared, time: second }], [7, { label: 'gemini-3-flash-agent', row: { input: 23, output: 1 } }]];
+  const scanOf = async (gens, stepRows, backup) => {
+    const root = await tree(t);
+    await conversation(join(root, 'antigravity', 'conversations', 'chat.db'), { started: second, generations: gens, steps: stepRows });
+    if (backup) await conversation(join(root, 'antigravity-backup', 'conversations', 'chat.db'), { started: second, generations: gens, steps: stepRows });
+    return scan({ antigravityDirs: [join(root, 'antigravity'), join(root, 'antigravity-backup')] });
+  };
+  const full = await scanOf(generations, steps, true);
+  for (const [gens, stepRows] of [[generations.slice(0, 1), []], [generations.slice(0, 1), steps.slice(0, 1)], [generations.slice(0, 3), steps],
+    // A step written before its generation.
+    [generations.slice(0, 3), steps.slice(0, 1)]]) grows(await scanOf(gens, stepRows, false), full);
+});
+
 const turn = ({ session = 's1', event, at, seconds = second, usage: row, extra = {} }) => ({ timestamp: seconds, method: '_x.ai/session/update',
   params: { sessionId: session, update: { sessionUpdate: 'turn_completed', prompt_id: 'p', stop_reason: 'end_turn', agent_result: privateText, usage: row, ...extra },
     _meta: { ...(event ? { eventId: event } : {}), ...(at ? { agentTimestampMs: at } : {}) } } });
@@ -249,7 +319,7 @@ test('Grok Build counts a copied turn once, leaves subagent sessions to their pa
     .map(event => [event.model, event.timestamp, event.recordedUsd === undefined ? null : Number(event.recordedUsd.toFixed(6)), estimateUsd(event)]);
   assert.deepEqual(seen.map(row => row.slice(0, 3)), [
     ['grok-4.7-fast', iso(0), null], ['grok-4.5', iso(60), 0.005], ['grok-4.5', iso(120), 2], ['grok-4.3', iso(180), null],
-    ['grok-4.6', iso(240), 1.5], ['grok-4.7', iso(240), 1.5], ['grok-4.7-fast', iso(300), null],
+    ['grok-4.7', iso(240), 1.5], ['grok-4.6', iso(240), 1.5], ['grok-4.7-fast', iso(300), null],
   ]);
   // Estimates use the base rates: $4 in and $12 out per million for Grok 4.7 Fast.
   assert.equal(seen[0][3], 4 + 1.2);
@@ -288,6 +358,70 @@ test('Grok Build counts a subagent whose parent turn never completed, what a tur
   // The partial cost ($0.90) is above the list price for those tokens, so it stands.
   assert.equal(events.find(event => event.model === 'grok-4.5' && event.tokens.input === 600).recordedUsd, 0.9);
   assert.equal(events.find(event => event.model === 'grok-4.7-fast').recordedUsd, undefined);
+});
+
+const PINNED_GROK = {
+  events: [
+    '1f0a0c8ab916dfa512ac3ebad81ac050cf158a2c7f2bd1c00566dcd48e53a106',
+    '3ed302a4a7437d92c4a92575dc1c4a555b6b9939e28d0faaacf4b46a69aedcaa',
+    '53f8da1660b295b3c8acde4c713fe343d0f55f3f64de2cd89c31606b7cf1016b',
+    '6a62ecf86ad98e9c8f49a43a1f0fbf948458e07cc0794b9ae3ea7dba89588ca8',
+    '9f30cedb18b324ae28cac4a1d2dba1fac08e9924dbf0b6e1d0496f538785513c',
+    'b698963c4da9d23f28545b158546376ca37b29150649ec2b02c56cb421d04977',
+    'bbd782fde889d4f715faf735f231fea423da44358dafaf41aafbd6bc112cabfe',
+    'f84a1be1f2214e5b87bc759864716757e83508e3f50ed23042ea26c91385a381'],
+  tools: [],
+  activities: [
+    '34529fedc0793c8cb0c291d3fb3bf858e4523b013f71410a8c6a854cf3c97d3d',
+    '7308b1b4869bed608863c3db8c0940fe28f1fc83213eb2fc92dbba036415a17c',
+    '89e1e4f1ce6925b2308f03493f009cbf2be429d8a7de834427d5b054ae4433ab'],
+};
+
+test('Grok Build gives its rows and thank-yous the ids exports from this version on rely on', async t => {
+  const root = await tree(t);
+  const typed = (text, seconds, event) => ({ timestamp: seconds, params: { sessionId: 's1', update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } },
+    _meta: event ? { eventId: event } : {} } });
+  await session(root, 's1', [typed('thanks a lot', second), typed('please go on', second, 'u2'),
+    turn({ event: 'e1', usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 150 } }),
+    // Without an event ID a turn is known by its time and its counts as written, caches above the prompt included.
+    turn({ seconds: second + 1, usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 150 } }),
+    turn({ seconds: second + 2, usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 50, cacheCreationTokens: 80 } }),
+    turn({ seconds: second + 3, usage: { inputTokens: 300, outputTokens: 30, modelUsage: { 'grok-4.5-build': { inputTokens: 100, outputTokens: 10, cachedReadTokens: 20 },
+      'grok-4.3': { inputTokens: 50, outputTokens: 5 } } } }),
+    turn({ seconds: 0, usage: { inputTokens: 7, outputTokens: 1 } }),
+    typed('thank you', second + 5),
+  ], { 'summary.json': { current_model_id: 'grok-4.5-build' }, 'subagents/c1/meta.json': { child_session_id: 'child', parent_session_id: 's1' } });
+  await session(root, 'child', [turn({ session: 'child', seconds: second + 1, usage: { inputTokens: 40, outputTokens: 4 } })]);
+  // A turn undated in one session and dated in a copy of it: one row, under its event.
+  await session(root, 's2', [turn({ session: 's2', event: 'e9', seconds: 0, usage: { inputTokens: 9, outputTokens: 1 } })]);
+  await session(root, 's3', [turn({ session: 's3', event: 'e9', seconds: second + 9, usage: { inputTokens: 9, outputTokens: 1 } })]);
+  const result = await scan({ grokDirs: [root] });
+  assert.equal(result.events.filter(event => event.tokens.input === 9).length, 1);
+  pinned(result, PINNED_GROK);
+});
+
+test('Grok Build rows keep their ids as a session grows, a copy of it appears and a subagent joins', async t => {
+  const typed = (text, seconds, event) => ({ timestamp: seconds, params: { sessionId: 's1', update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } },
+    _meta: event ? { eventId: event } : {} } });
+  const lines = [typed('thanks a lot', second), turn({ event: 'e1', usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 150 } }),
+    turn({ seconds: 0, usage: { inputTokens: 7, outputTokens: 1 } }),
+    turn({ seconds: second + 1, usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 150 } }),
+    turn({ seconds: second + 1, usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 150 } }),
+    turn({ event: 'e2', seconds: second + 3, usage: { inputTokens: 300, outputTokens: 30, modelUsage: { 'grok-4.5-build': { inputTokens: 100, outputTokens: 10 } } } }),
+    typed('thank you', second + 5, 'u2'), turn({ event: 'e3', seconds: second + 6, usage: { inputTokens: 5, outputTokens: 1 } })];
+  const scanOf = async (cut, more) => {
+    const root = await tree(t);
+    await session(root, 's1', lines.slice(0, cut), more ? { 'subagents/c1/meta.json': { child_session_id: 'child', parent_session_id: 's1' } } : {});
+    if (more) {
+      await session(root, 'child', [turn({ session: 'child', seconds: second + 2, usage: { inputTokens: 40, outputTokens: 4 } })]);
+      // A copy of the session carries its turns under the same events.
+      await session(root, 'copy', [turn({ session: 'copy', event: 'e1', usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 150 } }),
+        turn({ session: 'copy', event: 'e4', seconds: second + 7, usage: { inputTokens: 6, outputTokens: 1 } })]);
+    }
+    return scan({ grokDirs: [root] });
+  };
+  const full = await scanOf(lines.length, true);
+  for (let cut = 1; cut < lines.length; cut++) grows(await scanOf(cut, false), full);
 });
 
 test('Grok Build names and prompt counts are normalized', () => {

@@ -74,22 +74,26 @@ function emit(turn, context, out) {
   const { session, eventId, usage } = turn;
   const models = usage.modelUsage && typeof usage.modelUsage === 'object' && !Array.isArray(usage.modelUsage)
     ? Object.entries(usage.modelUsage).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) : [];
-  const rows = models.length ? [...models] : [[context.model, usage]];
+  // Each row is named by the model key Grok wrote, and is known, with no event
+  // ID, by the counts as Grok wrote them: what the turn holds beyond its models
+  // by the turn's own totals.
+  const rows = models.length ? models.map(([model, row]) => [model, row, model, row]) : [[context.model, usage, 'total', usage]];
   // Whatever the turn's totals hold beyond its models is the session's model's.
   const rest = models.length ? remainder(usage, models) : null;
-  if (rest) rows.push([context.model, rest]);
+  if (rest) rows.push([context.model, rest, 'rest', usage]);
   const time = turn.time ?? turn.borrowed;
   const first = out.events.length;
   let costed = 0;
   const partial = [];
-  rows.forEach(([model, row], index) => {
+  rows.forEach(([model, row, part, source]) => {
     let tokens;
     try { tokens = grokTokens(row); } catch { out.diagnostics.invalidRecords++; return; }
     if (!total(tokens)) return;
     if (!time) { out.diagnostics.invalidRecords++; return; }
     // A fork or an export copies a turn into another session under the same event.
-    const identity = eventId ? ['event', eventId, row === rest ? 'rest' : index]
-      : turn.time ? ['turn', session, time, row === rest ? 'rest' : index, tokens] : ['turn', session, 'undated', turn.row, index, tokens];
+    const written = FIELDS.map(field => source?.[field] ?? null);
+    const identity = eventId ? ['event', eventId, part]
+      : turn.time ? ['turn', session, time, part, written] : ['turn', session, 'undated', turn.row, part, written];
     // Grok withholds a cost it could not total; where one is written, it is the bill.
     const cost = usage.usageIsIncomplete === true || row === rest ? null : ticks(row);
     const at = out.events.length;

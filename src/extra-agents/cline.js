@@ -61,6 +61,13 @@ function standIns(times, start) {
   return index => times[index] ?? earlier[index] ?? later[index] ?? start;
 }
 
+// What names a record in its file: its own time, else the time of the nearest
+// earlier record that has one. Unlike a stand-in, records added later never change it.
+function anchors(times) {
+  let last = null;
+  return times.map(time => (time === null ? `after ${last}` : (last = time)));
+}
+
 // Cline stores what it worked a request out to cost, in dollars, as a number or
 // as a numeric string. It writes zero when it has no price for the model, so a
 // zero is left to the estimate.
@@ -223,7 +230,17 @@ function buckets(prompt, cacheRead, cacheWrite, output, cacheInside) {
   return { input: cacheInside && cacheRead + cacheWrite <= prompt ? prompt - cacheRead - cacheWrite : prompt, cacheRead, cacheWrite, output };
 }
 
-function addRequest(out, request, scope, seen, prefix = []) {
+// A request is known by Cline's ID for it, else by its anchor, and by its place
+// among the requests of its file that share that. Every request is numbered,
+// counted or not, so one that starts to be counted renumbers no other; and the
+// same task read from another folder gets the same identity.
+function identify(request, anchor, scope, seen, prefix = []) {
+  const id = request.ids.map(word).find(Boolean);
+  const [kind, key] = request.aggregate ? [request.aggregate, anchor] : id ? ['id', id] : ['at', anchor];
+  return [scope, ...prefix, kind, key, position(seen, `${kind} ${key}`)];
+}
+
+function addRequest(out, request, scope, identity) {
   const { metrics, keys } = request;
   // A request that has not finished has no counters yet. One that is missing
   // a counter, or has one that is not a count, still has the rest.
@@ -233,14 +250,8 @@ function addRequest(out, request, scope, seen, prefix = []) {
   if (!Number.isSafeInteger(size(tokens)) || (!size(tokens) && broken)) { out.diagnostics.invalidRecords++; return; }
   if (!size(tokens)) return;
   if (request.time === null) { out.diagnostics.invalidRecords++; return; }
-  const id = request.ids.map(word).find(Boolean);
-  // Every row of a file is a request of its own, so rows that share an ID or a
-  // millisecond are kept apart by their order. Nothing here names the root or
-  // the layout: the same task read from another folder gets the same identity.
-  const [kind, key] = request.aggregate ? [request.aggregate, request.time] : id ? ['id', id] : ['at', request.time];
-  const nth = position(seen, `${kind} ${key}`);
   const usd = dollars(metrics.cost);
-  addUsage(out, { agent: 'cline', session: scope, identity: [scope, ...prefix, kind, key, nth], model: modelName(request.model), time: request.time, tokens },
+  addUsage(out, { agent: 'cline', session: scope, identity, model: modelName(request.model), time: request.time, tokens },
     { ...(usd === null ? {} : { recordedUsd: usd }), ...(request.aggregate ? { aggregate: true } : {}) });
 }
 
@@ -252,7 +263,9 @@ function consumeTask(rows, session, out) {
   read.add(session);
   for (const event of copies.get(session) ?? []) if (out.events.includes(event)) out.events.splice(out.events.indexOf(event), 1);
   copies.delete(session);
-  const placed = standIns(rows.map(row => plain(row) ? millis(row.ts) : null), startOf(session));
+  const times = rows.map(row => plain(row) ? millis(row.ts) : null);
+  const placed = standIns(times, startOf(session));
+  const anchor = anchors(times);
   // A row being streamed is rewritten in place, under the same time, when it is whole.
   const whole = new Set(rows.filter(row => plain(row) && row.partial !== true && TASK_USAGE.includes(word(row.say))).map(row => row.ts));
   // Since 3.78 a file read that waited for approval is logged again when it is
@@ -263,7 +276,7 @@ function consumeTask(rows, session, out) {
     if (word(row.say) === 'api_req_started') readAsked = false;
     const usage = taskUsage(row);
     if (usage) {
-      if (!(usage.partial && whole.has(row.ts))) addRequest(out, { ...usage, time: placed(index) }, scope, seen);
+      if (!(usage.partial && whole.has(row.ts))) addRequest(out, { ...usage, time: placed(index) }, scope, identify(usage, anchor[index], scope, seen));
       continue;
     }
     // Rows have no ID. Their time is set once and never rewritten, so it and
@@ -295,7 +308,9 @@ function tally(used, metrics) {
 // One transcript of a CLI session: the session's own, or one of its sub-agents'
 // or teammates', of which only the usage is read.
 function consumeCli(messages, out, { scope, session, since, start, used, seen, prefix, usageOnly }) {
-  const placed = standIns(messages.map(message => plain(message) ? cliTime(message) : null), start);
+  const times = messages.map(message => plain(message) ? cliTime(message) : null);
+  const placed = standIns(times, start);
+  const anchor = anchors(times);
   // Everything up to the notice was converted from the classic task's files,
   // with the task's whole usage written on the last reply.
   const converted = usageOnly ? 0 : messages.findIndex(message => plain(message) && word(message.role) === 'user' && words(message.content).includes(MIGRATED)) + 1;
@@ -305,16 +320,19 @@ function consumeCli(messages, out, { scope, session, since, start, used, seen, p
     const request = cliRequest(message, placed(index));
     if (index < converted) {
       // The task's own files are counted instead when this scan reads them.
-      if (!request || classic(out).read.has(session)) continue;
+      if (!request) continue;
+      const identity = identify({ ...request, aggregate: 'converted' }, anchor[index], scope, seen);
+      if (classic(out).read.has(session)) continue;
       const before = out.events.length;
-      addRequest(out, { ...request, aggregate: 'converted' }, scope, seen);
+      addRequest(out, { ...request, aggregate: 'converted' }, scope, identity);
       const { copies } = classic(out);
       copies.set(session, [...copies.get(session) ?? [], ...out.events.slice(before)]);
       continue;
     }
+    const identity = request && identify(request, anchor[index], scope, seen, prefix);
     if (since && !(placed(index) >= since)) continue;
     if (inherited(out, message, scope)) continue;
-    if (request) addRequest(out, request, scope, seen, prefix);
+    if (request) addRequest(out, request, scope, identity);
     // Shown in the transcript only, never part of the conversation.
     if (usageOnly || plain(message.metadata)?.displayOnly === true) continue;
     const time = cliTime(message);

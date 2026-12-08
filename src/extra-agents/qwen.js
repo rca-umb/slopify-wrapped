@@ -148,7 +148,8 @@ export function qwenRoots(home, env = {}) {
 }
 
 // A record with no usable time of its own takes the nearest earlier record's in
-// the same file, or failing that the nearest later one.
+// the same file, or failing that the nearest later one. It is told from others
+// by its place in the file and the time before it, which what follows does not change.
 function timeline() {
   const waiting = [];
   const entries = [];
@@ -156,8 +157,26 @@ function timeline() {
   return {
     entries,
     time(at) { last = at; for (const entry of waiting.splice(0)) entry.time = at; },
-    add(entry) { entries.push(entry); if (!entry.time) { if (last) entry.time = last; else waiting.push(entry); } },
+    add(entry) {
+      entry.written = entry.time;
+      if (!entry.time) { entry.place = [entries.length, last]; if (last) entry.time = last; else waiting.push(entry); }
+      entries.push(entry);
+    },
   };
+}
+
+// A total alone is split like the requests of its session before it in its
+// file, which later ones do not change.
+function weigh(entries) {
+  const sums = new Map();
+  for (const entry of entries) {
+    const sum = sums.get(entry.pool) ?? { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+    entry.weights = { ...sum };
+    const tokens = qwenUsage(entry.usage);
+    if (tokens.unsplit || !Number.isSafeInteger(size(tokens))) continue;
+    for (const name of TOKEN_KEYS) sum[name] += bucket(tokens)[name];
+    sums.set(entry.pool, sum);
+  }
 }
 
 async function scanFile(path, context, state, out) {
@@ -169,15 +188,20 @@ async function scanFile(path, context, state, out) {
     if (consume(record, context, file, out)) known = true;
   }
   if (parsed && !known) out.diagnostics.unsupportedLogFiles++;
+  weigh(file.entries);
   for (const entry of file.entries) {
     if (!entry.time) { out.diagnostics.invalidRecords++; continue; }
-    if (entry.kind === 'call') { state.calls.push({ ...entry, id: [entry.id[0], entry.id[1] ?? entry.time] }); continue; }
+    if (entry.kind === 'call') {
+      const [kind, id] = entry.id;
+      state.calls.push({ ...entry, id: id ? entry.id : entry.written ? [kind, entry.written] : [kind, null, ...entry.place] });
+      continue;
+    }
     const tokens = qwenUsage(entry.usage);
-    // A record without a UUID falls back to its moment and counts: an archived
-    // session is a copy of the live file, so the same moment with the same
-    // counts is the same request.
+    // A record without a UUID falls back to its moment and counts as written: an
+    // archived session is a copy of the live file, so the same moment with the
+    // same counts is the same request.
     const identity = entry.uuid ? ['record', entry.uuid]
-      : [entry.pool, entry.time, requestShape(entry.usage)];
+      : [entry.pool, entry.written, requestShape(entry.usage), ...entry.written ? [] : entry.place];
     const key = JSON.stringify(identity);
     const turn = { ...entry, identity, tokens, shape: requestShape(entry.usage) };
     const previous = state.turns.get(key);
@@ -195,15 +219,18 @@ async function scanFile(path, context, state, out) {
 // whether or not the request reached a session file, subagents' and
 // summaries' included.
 async function scanLedger(path, state, out) {
+  const lines = [];
   for await (const line of records(path, out.diagnostics)) {
     if (!object(line) || !hasId(line.sessionId)) { out.diagnostics.invalidRecords++; continue; }
     const time = when(line.timestamp);
     if (!time) { out.diagnostics.invalidRecords++; continue; }
-    state.calls.push({ kind: 'call', pool: line.sessionId, time, model: text(line.model),
+    lines.push({ kind: 'call', pool: line.sessionId, time, model: text(line.model),
       id: hasId(line.executionId) ? ['request', line.executionId] : ['ledger', hasId(line.id) ? line.id : time],
       usage: { promptTokenCount: line.inputTokens, candidatesTokenCount: line.outputTokens,
         cachedContentTokenCount: line.cachedTokens, thoughtsTokenCount: line.thoughtsTokens, totalTokenCount: line.totalTokens } });
   }
+  weigh(lines);
+  state.calls.push(...lines);
 }
 
 const size = tokens => tokens.input + tokens.cacheRead + (tokens.cacheWrite ?? 0) + tokens.output + (tokens.unsplit ?? 0);
@@ -260,21 +287,12 @@ function settle(state, out) {
   const rows = [...turns.map(turn => turn.model === 'unknown' ? { ...turn, model: named.get(`${turn.pool} ${turn.shape}`) ?? 'unknown' } : turn),
     ...extra.sort(order).map(call => ({ ...call, model: call.model ?? 'unknown', tokens: qwenUsage(call.usage) }))]
     .map(row => ({ ...row, model: bareModel(row.model) }));
-  // A total alone is split by the mix of the session's other requests, then the model's, then read as input.
-  const mixes = { pool: new Map(), model: new Map() };
-  for (const row of rows) {
-    if (row.tokens.unsplit || !Number.isSafeInteger(size(row.tokens))) continue;
-    for (const [kind, map] of Object.entries(mixes)) {
-      const sum = map.get(row[kind]) ?? { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
-      for (const name of TOKEN_KEYS) sum[name] += bucket(row.tokens)[name];
-      map.set(row[kind], sum);
-    }
-  }
+  // A total with nothing before it to split it by is read as input.
   for (const row of rows) {
     let tokens = bucket(row.tokens);
     if (row.tokens.unsplit) {
-      const weights = [mixes.pool.get(row.pool), mixes.model.get(row.model)].find(sum => sum && size(sum) > 0 && Number.isSafeInteger(size(sum)));
-      tokens = divide(row.tokens.unsplit, weights ?? { input: 1, cacheRead: 0, cacheWrite: 0, output: 0 });
+      const weights = size(row.weights) > 0 && Number.isSafeInteger(size(row.weights)) ? row.weights : { input: 1, cacheRead: 0, cacheWrite: 0, output: 0 };
+      tokens = divide(row.tokens.unsplit, weights);
     }
     if (size(tokens) > 0) addUsage(out, { agent: AGENT, session: row.pool, identity: row.identity, model: row.model, time: row.time, tokens });
   }

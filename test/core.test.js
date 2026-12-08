@@ -118,7 +118,7 @@ test('untrusted imports reject extra content, invalid counts, IDs and terminal c
     { ...base, tokens: { ...base.tokens, output: Number.MAX_SAFE_INTEGER } },
     { ...base, model: '\u001b[2Jsecret' }, { ...base, timestamp: 'yesterday' },
   ];
-  const file = { schemaVersion: 3, events: [], toolEvents: [], activityEvents: [] };
+  const file = { schemaVersion: 4, events: [], toolEvents: [], activityEvents: [] };
   assert.deepEqual(decodeExport({ ...file, events: [base] }).map(row => row.id), [base.id]);
   for (const entry of invalid) assert.throws(() => decodeExport({ ...file, events: [entry] }));
   assert.throws(() => decodeExport({ schemaVersion: 99, events: [] }));

@@ -70,11 +70,37 @@ const nano = value => (Number.isFinite(value) && value > 0 ? value : 0);
 const requestParts = requests => (Number.isSafeInteger(requests) && requests > 1 && requests <= MAX_REQUESTS ? requests : 1);
 const plainUsage = usage => { try { return copilotTokens(usage); } catch { return null; } };
 
-// Shared across every Copilot log in a scan: which rows stand for calls the
-// log has no per-call record of, the replies of stretches that never reached
-// a summary, and what finished stretches say one request costs.
+// A call's id comes from its session, its time and its counts as Copilot wrote
+// them, which its log and its session database share (the database has no
+// event id). Calls alike in all three are told apart by how many such calls
+// came before, in the order they were written, so a later call does not
+// rename an earlier one; and as alike calls have the same counts, which takes
+// which number never changes a figure. The model is left out: exports show
+// the other fields, so a hidden model name could be recovered by guessing it.
+export function createCallNames() {
+  const names = new Map();
+  const seen = new Map();
+  return (source, sessionId, time, usage) => {
+    if (!names.has(source)) {
+      const signature = hash(sessionId, time, ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'].map(name => field(usage[name])));
+      const occurrence = seen.get(signature) ?? 0;
+      seen.set(signature, occurrence + 1);
+      names.set(source, hash('copilot-cli', 'call', signature, occurrence));
+    }
+    return names.get(source);
+  };
+}
+
+// The row for one reply of a stretch without per-call records: its estimate
+// while the stretch is open, its share of the summary once there is one.
+const replyRow = (reply, tokens) => makeEvent({ agent: 'copilot-cli', session: reply.session, model: reply.model,
+  time: reply.time, tokens, identity: [reply.session, 'reply', reply.id ?? reply.time] });
+
+// Shared across every Copilot log in a scan: the ids of its calls, which rows
+// stand for calls the log has no per-call record of, the replies of stretches
+// that never reached a summary, and what finished stretches say one request costs.
 export function createCopilotLedger() {
-  return { derived: new Set(), compactions: [], stretches: [], requests: new Map() };
+  return { names: createCallNames(), derived: new Set(), compactions: [], stretches: [], requests: new Map() };
 }
 
 function learn(ledger, model, tokens, requests) {
@@ -87,9 +113,14 @@ function learn(ledger, model, tokens, requests) {
 // records existed carry token counts only in those summaries.
 //
 // - Without per-call records each summary covers its own stretch: its request
-//   count matches the stretch's replies, and its output their output. A
-//   summary of N requests becomes N equal records, dated at the shutdown, so
-//   a price that depends on prompt length sees an average request.
+//   count matches the stretch's replies, and its output their output. Its
+//   tokens for a model become a row per reply of that model, under the id the
+//   reply's estimate had while the stretch was open, so the estimate turns
+//   into that row instead of being counted beside it in an earlier export.
+//   The prompt side is shared evenly, so that a price which depends on prompt
+//   length sees an average request; output is each reply's own where those add
+//   up to the summary's. A model with no replies is split by its request
+//   count, dated at the shutdown.
 // - A summary's plain usage leaves out compactions. Each compaction records its
 //   own usage, which is counted from that record, once. The summary's billed
 //   counts do include compactions, of this stretch and of earlier ones carried
@@ -98,7 +129,8 @@ function learn(ledger, model, tokens, requests) {
 // - Once a log has per-call records its summaries are running totals that
 //   include those calls (they carry accounting watermarks for that reason). Only
 //   what a summary holds beyond everything this log has counted for that model
-//   is added, as rows that each stand for many requests.
+//   is added, as rows that each stand for many requests; for a stretch with
+//   replies but no per-call records, as a row per reply like any other summary.
 // - A stretch that ends without a summary (killed, crashed, still running) and
 //   has no per-call records is counted from its replies once the scan has seen
 //   every log: see copilotEstimates.
@@ -133,6 +165,17 @@ export function createCopilotParser(fallbackSession, ledger = createCopilotLedge
   const derive = row => { ledger.derived.add(row.id); return row; };
   const rows = (tokens, pieces, identity, time, name, extra = {}) => split(tokens, pieces).flatMap((part, index) => total(part)
     ? [{ ...makeEvent({ agent: 'copilot-cli', session, model: name, time, tokens: part, identity: [...identity, index] }), ...extra }] : []);
+  // A summary's tokens for a model as a row per reply of that model in this
+  // stretch, or null where it has none.
+  const replyRows = (tokens, name, extra) => {
+    const replies = stretch.replies.filter(reply => modelName(reply.model) === modelName(name));
+    if (!replies.length) return null;
+    const own = replies.reduce((sum, reply) => sum + reply.output, 0) === tokens.output;
+    return split(tokens, replies.length).flatMap((part, index) => {
+      const share = own ? { ...part, output: replies[index].output } : part;
+      return total(share) ? [{ ...replyRow(replies[index], share), ...extra }] : [];
+    });
+  };
 
   function shutdown(record) {
     const metrics = record.data?.modelMetrics;
@@ -152,6 +195,8 @@ export function createCopilotParser(fallbackSession, ledger = createCopilotLedge
         const extra = beyond(claimed, counted.get(label) ?? zero());
         if (!total(extra)) continue;
         count(label, extra);
+        const answers = stretch.calls.length ? null : replyRows(extra, name, pricingFields('copilot-cli', entry.usage));
+        if (answers) { events.push(...answers); continue; }
         // Nothing says when these calls ran: spread them over the days of this
         // stretch's recorded calls, just after the first call of each day.
         const first = new Map();
@@ -163,8 +208,9 @@ export function createCopilotParser(fallbackSession, ledger = createCopilotLedge
         });
         continue;
       }
-      const main = plain && total(plain) ? rows(plain, requestParts(requests),
-        [session, 'shutdown', key, name], time, name, pricingFields('copilot-cli', entry.usage)) : [];
+      const priced = pricingFields('copilot-cli', entry.usage);
+      const main = plain && total(plain) ? replyRows(plain, name, priced)
+        ?? rows(plain, requestParts(requests), [session, 'shutdown', key, name], time, name, priced) : [];
       if (plain) count(label, plain);
       const before = carried.get(label) ?? { tokens: zero(), nano: 0 };
       let excess = [];
@@ -239,8 +285,8 @@ export function createCopilotParser(fallbackSession, ledger = createCopilotLedge
       ? [sourceSession, 'accounting', accounting.sequence]
       : nonempty(record.id) ? [sourceSession, 'event', record.id]
         : [sourceSession, 'fallback', time, usage.model, tokens];
-    const event = { ...makeEvent({ agent: 'copilot-cli', session: sourceSession, identity,
-      model: usage.model, time, tokens }), ...pricingFields('copilot-cli', usage) };
+    const event = makeEvent({ agent: 'copilot-cli', session: sourceSession, identity, model: usage.model, time, tokens });
+    Object.assign(event, { id: ledger.names(event.id, event.sessionId, event.timestamp, usage) }, pricingFields('copilot-cli', usage));
     running = true;
     stretch.calls.push(event.timestamp);
     count(event.model, tokens);
@@ -266,70 +312,46 @@ export function copilotEstimates(ledger) {
     if (stretch.finished || stretch.calls.length) continue;
     for (const reply of stretch.replies) {
       const tokens = { ...average(reply.model), output: reply.output };
-      events.push(makeEvent({ agent: 'copilot-cli', session: reply.session, model: reply.model, time: reply.time, tokens,
-        identity: [reply.session, 'reply', reply.id ?? reply.time] }));
+      events.push(replyRow(reply, tokens));
     }
   }
   return events;
 }
 
-// Give equivalent log and database calls a common identity, without requiring an
-// event ID that SQLite doesn't expose. Distinct identified calls at the exact same
-// instant with identical usage keep separate occurrence numbers.
-export function canonicalizeCopilot(events) {
-  const occurrences = new Map();
-  return mergeEvents(events).map(event => {
-    // Do not hash model names into export IDs: other signature fields are visible
-    // in exports, so a hidden name could otherwise be recovered by guessing it.
-    const signature = hash(event.sessionId, event.timestamp, event.tokens);
-    const occurrence = occurrences.get(signature) ?? 0;
-    occurrences.set(signature, occurrence + 1);
-    return { ...event, id: hash('copilot-cli', 'call', signature, occurrence) };
-  });
-}
-
 // Every Copilot row of a scan: per-call log records, rows from summaries,
 // compactions and estimates, and database calls the logs do not have. A
-// database call shares its identity with the same call in a log, so it counts
-// once. Where the logs count a session's model from anything but per-call
-// records, those rows may stand for the database's calls: only what the
-// database holds beyond them is added, spread over the days of its calls.
+// database call shares its id with the same call in a log, so it counts once.
+// Where the logs count a session's model from anything but per-call records,
+// those rows may stand for some of its database calls: the earliest calls
+// give way to them first, so that a call written later leaves the rows of the
+// calls before it as they were.
 export function copilotUsage(rows, ledger, databaseEvents = [], { machineId, diagnostics } = {}) {
   const duplicate = new Set(ledger.compactions.filter(entry => entry.receipts.has(entry.signature)).map(entry => entry.id));
-  const calls = canonicalizeCopilot(rows.filter(row => !ledger.derived.has(row.id)));
-  const derived = mergeEvents(rows.filter(row => ledger.derived.has(row.id) && !duplicate.has(row.id)),
-    copilotEstimates(ledger).map(event => ({ ...event, machineId })));
+  const calls = mergeEvents(rows.filter(row => !ledger.derived.has(row.id)));
+  const derived = mergeEvents(rows.filter(row => ledger.derived.has(row.id) && !duplicate.has(row.id)));
+  // A reply another copy of the log has a summary for is no longer estimated.
+  const answered = new Set(derived.map(event => event.id));
+  derived.push(...copilotEstimates(ledger).filter(event => !answered.has(event.id)).map(event => ({ ...event, machineId })));
   const known = new Set(calls.map(event => event.id));
   const covered = new Map();
   const key = event => `${event.sessionId} ${event.model}`;
   for (const event of derived) covered.set(key(event), add(covered.get(key(event)) ?? zero(), event.tokens));
-  const missing = new Map();
-  for (const event of mergeEvents(databaseEvents)) {
-    if (known.has(event.id)) continue;
-    if (!missing.has(key(event))) missing.set(key(event), []);
-    missing.get(key(event)).push(event);
-  }
   const added = [];
   const sessions = new Set();
-  for (const [group, events] of missing) {
-    sessions.add(events[0].sessionId);
-    if (!covered.has(group)) { added.push(...events); continue; }
-    const extra = beyond(events.reduce((sum, event) => add(sum, event.tokens), zero()), covered.get(group));
-    const first = new Map();
-    for (const event of events) if (!first.has(day(event.timestamp))) first.set(day(event.timestamp), event);
-    const slots = [...first.values()];
-    split(extra, slots.length).forEach((tokens, index) => {
-      const event = slots[index];
-      const time = new Date(Date.parse(event.timestamp) + 1).toISOString();
-      if (total(tokens)) added.push({ id: hash('copilot-cli', 'database', event.sessionId, event.model, day(time)), sessionId: event.sessionId,
-        agent: 'copilot-cli', model: event.model, timestamp: time, tokens, machineId: event.machineId ?? machineId, aggregate: true });
-    });
+  for (const event of mergeEvents(databaseEvents)) {
+    if (known.has(event.id)) continue;
+    sessions.add(event.sessionId);
+    const left = covered.get(key(event)) ?? zero();
+    if (!total(left)) { added.push(event); continue; }
+    covered.set(key(event), beyond(left, event.tokens));
+    const tokens = beyond(event.tokens, left);
+    if (total(tokens)) added.push({ ...event, tokens });
   }
   if (diagnostics) diagnostics.copilotDatabaseSessions += sessions.size;
   return [...calls, ...derived, ...added];
 }
 
-export function copilotDatabaseEvent(row) {
+export function copilotDatabaseEvent(row, name = createCallNames()) {
   if (!nonempty(row.session_id)) throw new Error('Missing Copilot session identity.');
   // SQLite CURRENT_TIMESTAMP is UTC but omits a timezone suffix.
   let time = row.created_at;
@@ -339,6 +361,8 @@ export function copilotDatabaseEvent(row) {
   const tokens = copilotTokens({ inputTokens: row.input_tokens, outputTokens: row.output_tokens,
     cacheReadTokens: row.cache_read_tokens, cacheWriteTokens: row.cache_write_tokens,
     reasoningTokens: row.reasoning_tokens });
-  return makeEvent({ agent: 'copilot-cli', session: row.session_id,
+  const event = makeEvent({ agent: 'copilot-cli', session: row.session_id,
     identity: [row.session_id, 'sqlite', row.usage_rowid], model: row.model, time, tokens });
+  return { ...event, id: name(event.id, event.sessionId, event.timestamp, { inputTokens: row.input_tokens,
+    outputTokens: row.output_tokens, cacheReadTokens: row.cache_read_tokens, cacheWriteTokens: row.cache_write_tokens }) };
 }

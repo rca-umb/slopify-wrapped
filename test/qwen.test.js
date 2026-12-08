@@ -504,3 +504,68 @@ test('Qwen data folders default to ~/.qwen and follow QWEN_DATA_DIR', () => {
   assert.deepEqual(qwenRoots(home, { QWEN_DATA_DIR: ' ~/first, /backup/qwen, ~/first/., , ~ ,~other' }),
     [join(home, 'first'), '/backup/qwen', home, '~other']);
 });
+
+// A session part-way through, and the same session later: more requests, a total
+// alone, telemetry and ledger lines written after the response, a ledger-only
+// request, and a branch made from it.
+const growing = (() => {
+  const at = second => `2026-05-01T09:00:${String(second).padStart(2, '0')}.000Z`;
+  const reply = (uuid, usage, second, rest = {}) => assistant(usage, { uuid, time: at(second), session: 'src', ...rest });
+  const early = [
+    user('thanks', { uuid: 'u1', time: at(0), session: 'src' }),
+    reply('a1', { promptTokenCount: 1000, candidatesTokenCount: 100, cachedContentTokenCount: 600 }, 1, { message: { role: 'model', parts: [call('c1', 'read_file')] } }),
+    reply('t1', { totalTokenCount: 500 }, 2),
+  ];
+  const later = [...early,
+    telemetry([1000, 100, 600], { at: at(1), execution: 'e1', session: 'src', uuid: 'x1' }),
+    reply('a2', { promptTokenCount: 2000, candidatesTokenCount: 50 }, 3),
+    reply('t2', { totalTokenCount: 300 }, 4),
+  ];
+  const lines = [ledger('src', [1000, 100, 600], { at: at(1), execution: 'e1' }), ledger('src', [2000, 50], { at: at(3), execution: 'e2' }),
+    // A summary no session file records.
+    ledger('src', [4000, 400], { at: at(5), execution: 'e3' })];
+  const branch = [...forked(later, 'br'), assistant({ promptTokenCount: 30, candidatesTokenCount: 3 }, { uuid: 'b1', time: at(6), session: 'br' })];
+  return { early, later, lines, branch };
+})();
+const sums = events => ['input', 'cacheRead', 'cacheWrite', 'output'].map(key => events.reduce((sum, event) => sum + event.tokens[key], 0));
+
+test('Qwen keeps every row\'s ID and counts as a session grows, is branched and its source is deleted', async t => {
+  const root = await tree(t);
+  await chat(root, 'chats/src.jsonl', growing.early);
+  const short = await scan(root);
+  await chat(root, 'chats/src.jsonl', growing.later);
+  await chat(root, 'chats/br.jsonl', growing.branch);
+  await mkdir(join(root, 'usage'));
+  await writeFile(join(root, 'usage', 'token-usage-2026-05.jsonl'), growing.lines.map(line => JSON.stringify(line)).join('\n'));
+  const full = await scan(root);
+  assert.equal(mergeEvents(full.events).length, 6);
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const ids = new Set(full[kind].map(event => event.id));
+    assert.deepEqual(short[kind].filter(event => !ids.has(event.id)), [], kind);
+  }
+  assert.deepEqual(sums(mergeEvents(short.events, full.events)), sums(mergeEvents(full.events)));
+  // With the source deleted, the branch holds its usage under the same IDs.
+  await rm(join(root, 'projects', project, 'chats', 'src.jsonl'));
+  const gone = await scan(root);
+  assert.deepEqual(mergeEvents(gone.events).map(event => event.id).sort(), mergeEvents(full.events).map(event => event.id).sort());
+  assert.deepEqual(sums(mergeEvents(full.events, gone.events)), sums(mergeEvents(full.events)));
+});
+
+test('Qwen row IDs are the ones exports from this version on are merged by', async t => {
+  const root = await tree(t);
+  await chat(root, 'chats/src.jsonl', growing.later);
+  await chat(root, 'chats/br.jsonl', growing.branch);
+  await mkdir(join(root, 'usage'));
+  await writeFile(join(root, 'usage', 'token-usage-2026-05.jsonl'), growing.lines.map(line => JSON.stringify(line)).join('\n'));
+  const { events, toolEvents, activityEvents } = await scan(root);
+  assert.deepEqual([...events, ...toolEvents, ...activityEvents].map(event => event.id), [
+    '2a8ad4bc91c03d9ead83ed42a250f87d1f02d5a3c8aa69504c116266aa65103a',
+    'd6631a58ac5ce2032096340cb24ee9dec923940b6d3909a6a08639d0707d5444',
+    '77e67542de28db9f58aac93eb27126058693aa44085dcabfd2e1ec0e961ccbde',
+    'd98b7a2e87f7b0f9483752cfb0ed3641f472914e51b337b2ba43353ae6d23be9',
+    '997c163b649380175a93c824756024d75e172cad69afe05a426adb1d879ae3b3',
+    'a2da1fe3f34760710e7852d6866f1d2ca6709c5477e358b73381a3d2728e43ed',
+    '846f908854f153c9e0779c8794ff75e45f0d1cc73e9bec3e3c8d6f29b55c8b4b',
+    '2fa8a49a55f5f5448e4b6ee682c97ce11465babea8f2e2af17b2ba8cb5577a8b',
+  ]);
+});

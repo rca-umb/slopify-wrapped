@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { scanExtraAgents } from '../src/extra-agents/index.js';
-import { hash, total } from '../src/core.js';
+import { hash, mergeEvents, total } from '../src/core.js';
 import { estimateUsd } from '../src/pricing.js';
 
 const ms = Date.parse('2026-03-20T10:01:02.000Z');
@@ -142,6 +142,128 @@ test('OpenCode counts a migrated session by its old steps and adds only what its
   assert.deepEqual(events.map(event => [event.tokens.input, event.tokens.output, event.aggregate ?? false])
     .sort((a, b) => a[0] - b[0]), [[9, 1, true], [20, 2, false], [50, 5, false], [100, 10, false], [300, 30, false]]);
   assert.equal(Number(events.find(event => event.aggregate).recordedUsd.toFixed(6)), 0.003);
+});
+
+// OpenCode's stores as a session grows, stage by stage: a reply read as its
+// message only, then with its first step, its second step, its last tokens; a
+// newer session with running totals, a compaction, a second day; then a JSON
+// copy of the older store and a fork.
+async function growth(t, stage, { early = false, lost = false } = {}) {
+  const root = await tree(t);
+  const db = new DatabaseSync(join(root, 'opencode.db'));
+  db.exec(`CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    CREATE TABLE session_v2 (id TEXT, fork_session_id TEXT, fork_boundary TEXT, model TEXT, cost REAL, tokens_input INTEGER,
+      tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_created INTEGER, time_updated INTEGER);
+    CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT)`);
+  const tokens = (input, output) => ({ input, output, reasoning: 0, cache: { read: 0, write: 0 } });
+  const reply = (usage, cost) => ({ role: 'assistant', id: 'msg_1', sessionID: 'a', modelID: 'gpt-5', providerID: 'openai',
+    cost, time: { created: ms }, tokens: usage });
+  const first = stage >= 3 ? reply(tokens(300, 30), 0.03) : reply(tokens(100, 10), 0.01);
+  db.prepare('INSERT INTO message VALUES (?,?,?,?)').run('msg_1', 'a', ms, JSON.stringify(first));
+  const steps = [['prt_1', step(100, 10, 0.01)], ['prt_2', step(300, 30, 0.02)]].slice(0, Math.max(0, stage)).slice(0, lost ? 1 : 2);
+  const part = db.prepare('INSERT INTO part VALUES (?,?,?,?,?)');
+  steps.forEach(([id, data], index) => part.run(id, 'msg_1', 'a', ms + 1000 * (index + 1), JSON.stringify(data)));
+  if (stage >= 1) part.run('prt_3', 'msg_1', 'a', ms, JSON.stringify({ type: 'tool', tool: 'read', callID: 'call_1', state: { time: { start: ms } } }));
+  if (stage >= 4) {
+    const model = JSON.stringify({ id: 'claude-sonnet-4-5', providerID: 'anthropic' });
+    const later = stage >= 5;
+    // Totals: b1 and c1, a title call (9 in, 1 out) and, from the second day, b2.
+    db.prepare('INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('b', null, null, model, later ? 1.4 : 1.3,
+      later ? 149 : 119, later ? 32 : 26, 0, 0, 0, ms, ms + (later ? DAY : 0));
+    const message = db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?)');
+    message.run('b1', 'b', 'assistant', 1, ms, JSON.stringify({ model: { id: 'claude-sonnet-4-5', providerID: 'anthropic' }, cost: 1, tokens: tokens(100, 20) }));
+    message.run('c1', 'b', 'compaction', 2, ms, JSON.stringify({ status: 'failed', cost: 0.2, tokens: tokens(10, 5) }));
+    if (later && !early) message.run('b2', 'b', 'assistant', 3, ms + DAY, JSON.stringify({ model: { id: 'claude-sonnet-4-5', providerID: 'anthropic' }, cost: 0.1, tokens: tokens(30, 6) }));
+    if (stage >= 6) {
+      db.prepare('INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').run('f', 'b', JSON.stringify({ type: 'through', messageID: 'b1' }),
+        model, 0.1, 7, 1, 0, 0, 0, ms + DAY, ms + DAY);
+      message.run('copy', 'f', 'assistant', 1, ms, JSON.stringify({ model: { id: 'claude-sonnet-4-5', providerID: 'anthropic' }, cost: 1, tokens: tokens(100, 20) }));
+      message.run('f1', 'f', 'assistant', 2, ms + DAY, JSON.stringify({ model: { id: 'claude-sonnet-4-5', providerID: 'anthropic' }, cost: 0.1, tokens: tokens(7, 1) }));
+      await put(root, 'storage/message/a/msg_1.json', first);
+      for (const [id, data] of steps) await put(root, `storage/part/msg_1/${id}.json`, { ...data, id, sessionID: 'a', messageID: 'msg_1' });
+      await put(root, 'storage/part/msg_1/prt_3.json', { type: 'tool', tool: 'read', callID: 'call_1', sessionID: 'a', messageID: 'msg_1' });
+    }
+  }
+  db.close();
+  return scan({ opencodeDirs: [root] });
+}
+const sum = rows => rows.reduce((all, event) => all + total(event.tokens), 0);
+function grows(before, after) {
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const later = new Set(after[kind].map(row => row.id));
+    assert.deepEqual(before[kind].filter(row => !later.has(row.id)), [], kind);
+  }
+  return sum(mergeEvents(before.events, after.events)) - sum(after.events);
+}
+
+test('OpenCode keeps every row of a session scanned part-way when the session grows, at no more than its later figures', async t => {
+  const stages = [];
+  for (let stage = 0; stage <= 6; stage++) stages.push(await growth(t, stage));
+  stages.forEach((before, stage) => {
+    // Nothing says on which day b's title call (9 in, 1 out) was made, so it is spread over the days b was
+    // used. Stage 5 adds a second day, and the first day's share falls from 9 in to 5: the merge keeps 9.
+    const fell = stage === 4 ? 4 : 0;
+    assert.equal(grows(before, stages.at(-1)), fell, `stage ${stage}`);
+    if (stage < 6) assert.equal(grows(before, stages[stage + 1]), fell, `stage ${stage} to ${stage + 1}`);
+  });
+  const extra = stages.at(-1).events.filter(event => event.aggregate);
+  assert.deepEqual(extra.map(event => [event.timestamp, event.tokens.input, event.tokens.output]),
+    [['2026-03-20T12:00:00.000Z', 5, 1], ['2026-03-21T12:00:00.000Z', 4, 0]]);
+  assert.equal(sum(stages.at(-1).events), 100 + 10 + 300 + 30 + 120 + 15 + 36 + 10 + 8);
+});
+
+// Exports from this version on are merged by these ids: changing one counts its row twice.
+test('OpenCode row ids stay as exports from this version wrote them', async t => {
+  const { events, toolEvents } = await growth(t, 6);
+  // msg_1 (its first step), its second step, b1, c1, b2, f1 and b's surplus on each of its two days.
+  assert.deepEqual(events.map(event => event.id).sort(), [
+    '1e62392a85fccf203389746fb88f1742e46a5b81d66fc7b89781be6e82a8eddf',
+    '36df02881a8ec0685976628a5471c162fb8c8eb9e51ef5af5c9e5bc2a96e3b9b',
+    '6b495192b55294c1f7840174acb603ecac28b72f6d1f58493b743cca5d937447',
+    'b79ae206162e9a8015630397c4422e3b5ebf9977d222ffc29fe96c58ee035876',
+    'bc154abdc2c969fa8fe0a8851a60280170080dbdf26ba864277afb20d12c9dff',
+    'cb2e87146d4b525bd2e031044777539331da10defd0be2bc293a413d5f5b914b',
+    'e504c8848791a0dd545d62926536f967f107b165a0534b7148dcb34c453267fd',
+    'fade6b740a984747bfcb898a34484695b6f3252af9f7766637c8e1234434e9bc',
+  ]);
+  assert.deepEqual(toolEvents.map(event => event.id), ['a3602788fed29f247e0dabef7a802b0f1baa3d35bf2884622fa97369598d98fb']);
+});
+
+// Where the logs give a figure that later falls, the merge keeps the larger.
+test('OpenCode merges a part-way scan above the later one only where a figure fell', async t => {
+  // Totals that already hold b2 (30 in, 6 out) before its message is written count it in the surplus, on b's
+  // one day, until it is: 36. Then the title call's share of that day also falls from 9 in to 5, as b gains a day: 4.
+  assert.equal(grows(await growth(t, 5, { early: true }), await growth(t, 5)), 40);
+  // msg_1's second step part goes missing: its message still holds that step's 300 in and 30 out, so the
+  // row under msg_1's id counts them, 100 + 200 in and 10 + 20 out, and the step's own row is gone.
+  const whole = await growth(t, 6), lost = await growth(t, 6, { lost: true });
+  assert.equal(sum(whole.events) - sum(lost.events), 110);
+  assert.deepEqual(whole.events.filter(row => !lost.events.some(other => other.id === row.id)).map(row => row.tokens.input), [300]);
+  // The merge keeps both: 330 above the later scan, 220 above the reply's real 440.
+  assert.equal(sum(mergeEvents(whole.events, lost.events)) - sum(lost.events), 330);
+});
+
+test('OpenCode counts what a reply\'s message holds beyond its surviving steps once, beside the session\'s surplus', async t => {
+  const root = await tree(t);
+  const db = new DatabaseSync(join(root, 'opencode.db'));
+  db.exec(`CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    CREATE TABLE session_v2 (id TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+      tokens_cache_read INTEGER, tokens_cache_write INTEGER)`);
+  // Two steps of 100/10 ($0.01) and 300/30 ($0.02); the second step's part is lost.
+  db.prepare('INSERT INTO message VALUES (?,?,?,?)').run('msg_1', 's', ms, JSON.stringify({ role: 'assistant', modelID: 'gpt-5',
+    providerID: 'openai', cost: 0.03, time: { created: ms }, tokens: { input: 300, output: 30, reasoning: 0, cache: { read: 0, write: 0 } } }));
+  db.prepare('INSERT INTO part VALUES (?,?,?,?,?)').run('prt_1', 'msg_1', 's', ms, JSON.stringify(step(100, 10, 0.01)));
+  // The totals hold the message's own 300/30 ($0.03) and a title call of 9/1 ($0.005).
+  db.prepare('INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)').run('s', 0.035, 309, 31, 0, 0, 0);
+  db.close();
+  const { events } = await scan({ opencodeDirs: [root] });
+  // The reply: the larger of its message (300/30) and its steps (100/10). The surplus: 309/31 less the
+  // message's 300/30, so the 200/20 the steps lack is counted once, on the reply.
+  assert.deepEqual(events.map(event => [event.tokens.input, event.tokens.output, Number(event.recordedUsd.toFixed(6)), event.aggregate ?? false]),
+    [[300, 30, 0.03, false], [9, 1, 0.005, true]]);
+  assert.equal(events[0].id, hash('opencode', ['s', 'msg_1']));
 });
 
 test('OpenCode dates a message that has no time by its neighbour in the session', async t => {

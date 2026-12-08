@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import * as zlib from 'node:zlib';
 import { openClawRoots, scanOpenClaw } from '../src/extra-agents/openclaw.js';
-import { hash, mergeEvents, mergeToolEvents } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents, TOKEN_KEYS } from '../src/core.js';
 import { estimateUsd } from '../src/pricing.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
@@ -90,7 +90,7 @@ test('OpenClaw reads odd counters as zero, dates a message by its neighbours, an
     assistant({ input: -4, output: 2.5, cacheRead: '7', cacheWrite: 3 }),
     // A total larger than the buckets holds output they leave out.
     assistant({ input: 10, output: 20, totalTokens: 50 }, { time: start + 1000 }),
-    // A total alone is split by the mix of the session's other messages.
+    // A total alone is split by the mix of the session's earlier messages.
     assistant({ totalTokens: 222 }),
     // Nothing to count: all zeros, no usage, or not the assistant.
     assistant({ input: 0, output: 0 }, { time: null }),
@@ -117,8 +117,8 @@ test('OpenClaw reads odd counters as zero, dates a message by its neighbours, an
   assert.deepEqual(seen(out), [
     ['unknown', '2026-08-17T01:00:00.000Z', one, undefined], ['unknown', '2026-08-17T01:00:00.000Z', one, undefined], ['unknown', '2026-08-17T01:00:00.000Z', one, undefined],
     ['unknown', iso(0), { input: 0, cacheRead: 0, cacheWrite: 3, output: 0 }, undefined],
-    // The rest of the session is 13 input, 3 cache writes and 43 output.
-    ['unknown', iso(0), { input: 48, cacheRead: 0, cacheWrite: 11, output: 163 }, undefined],
+    // The messages before it are 3 input, 3 cache writes and 3 output.
+    ['unknown', iso(0), { input: 74, cacheRead: 0, cacheWrite: 74, output: 74 }, undefined],
     ['unknown', iso(1), { input: 10, cacheRead: 0, cacheWrite: 0, output: 40 }, undefined],
     ['unknown', iso(9), { input: 4, cacheRead: 0, cacheWrite: 0, output: 4 }, undefined],
   ]);
@@ -583,4 +583,106 @@ test('OpenClaw adds what a trajectory log holds beyond the counted messages of i
   assert.equal(out.events.length, 4);
   assert.deepEqual(again.events.map(event => event.id), out.events.map(event => event.id));
   assert.ok(!JSON.stringify(out).includes(privateText));
+});
+
+// Ids are a promise to every export made from this version on: a later scan
+// of the same records gives every row, tool call and message the id pinned here.
+function pinned(result, { events, tools = [], activities = [] }) {
+  for (const [kind, ids] of [['events', events], ['toolEvents', tools], ['activityEvents', activities]]) {
+    assert.deepEqual([...new Set(result[kind].map(event => event.id))].sort(), ids, kind);
+  }
+}
+
+// A scan taken part-way through a session merges exactly with one taken later:
+// every row, tool call and message it had keeps its id, and nothing is counted twice.
+function grows(short, full) {
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const later = new Set(full[kind].map(event => event.id));
+    for (const event of short[kind]) assert.ok(later.has(event.id), `${kind} ${event.id}`);
+  }
+  const sum = rows => Object.fromEntries(TOKEN_KEYS.map(key => [key, rows.reduce((whole, event) => whole + event.tokens[key], 0)]));
+  assert.deepEqual(sum(mergeEvents(short.events, full.events)), sum(mergeEvents(full.events)));
+}
+
+const PINNED_OPENCLAW = {
+  events: [
+    '3d35e883916ce718ae7543aee1503df64c5efb541fee5a29d2b0d23ba0f6aaec',
+    '58dc3f2e5e7301aefa5785e210ca5ce312972af579e4c520f0a5c17028d307e2',
+    '5fb2592e71aae9e2a25cc8faca53f779d419dc3e0ba9215edb95321088761a9f',
+    '6170543f22dbb3b549394ea00d4383f518507d2a22d2890f39e07e16d9ed96f2',
+    '71a20e728e69599f46256868b644d8c4b745755d61d367a396510c7990f101fd',
+    '97a9a659fe3c28c18ac09450cd6aa44692a78b5774270bf8cb3d3be828b741f4',
+    'c5a8ec28907d632b2690da26ef7cc4403af1e24bd9b2c90faa7c2b81f7cc66a2',
+    'c5fb1283ed62a4bb0b4f993c4dbe8c5aae2d5ac4ecfc13ab573b654fed42b421',
+    'f688a631f3f32df10e5266ad47ce157b51266400876b5162fc609d017631703b'],
+  tools: [
+    '64d03585c1473aeb7f1fbb743a63fd61b7adcb6d340190f3e43c46be1b7ea9df',
+    'a2a8af9ab963bb0f2e8cf52fe79f19a10c940cda04425d2da2cbc78bfd496dbf'],
+  activities: [
+    '3556e64999f5cc39c40d86d292b0266a2e7d050f13d01e8a2f76649831022447',
+    '66a7cf87fcd09e8d1d1af214d1fc8ca6f49328ae0e422c13e5953cafaa7cb9c8'],
+};
+
+test('OpenClaw gives its rows, tool calls and thank-yous the ids exports from this version on rely on', async t => {
+  const root = await tree(t);
+  const typed = (time, extra = {}) => ({ type: 'message', message: { role: 'user', content: 'thanks', timestamp: time, provenance: { kind: 'external_user' }, ...extra } });
+  const called = (usage, time) => assistant(usage, { time, extra: { content: [{ type: 'toolCall', id: `call-${time}`, name: 'bash', arguments: { command: privateText } }] } });
+  const session = [{ type: 'session', id: 'abc' }, typed(start),
+    // A total above the buckets, the same counts without one, and a repeat of the second.
+    called({ input: 10, output: 20, totalTokens: 50 }, start + 1000), assistant({ input: 10, output: 20 }, { time: start + 1000 }),
+    assistant({ input: 10, output: 20 }, { time: start + 1000 }),
+    assistant({ input: 3, output: 3 }, { time: null }), assistant({ totalTokens: 70 }, { time: start + 2000 }),
+    called({ input: 5, output: 5, cacheRead: 9 }, start + 3000)];
+  await sessionFile(root, 'agents/main/sessions/abc.jsonl', session);
+  // A checkpoint copies the session before a compaction, with a message the session no longer holds.
+  await sessionFile(root, 'agents/main/sessions/abc.checkpoint.12345678-1234-4234-8234-123456789abc.jsonl', [...session.slice(0, 4), assistant({ input: 44, output: 4 }, { time: start - 5000 })]);
+  await sessionFile(root, 'agents/main/sessions/abc.trajectory.jsonl', [{ type: 'model.completed', ts: start + 4000, data: { usage: { input: 999, output: 99 } }, modelId: 'gpt-5' }]);
+  await agentDb(root, [['s9', assistant({ input: 10, output: 20, totalTokens: 50 }, { id: 'e1', time: start + 1000 })], ['s9', assistant({ input: 4, output: 4 }, { id: 'e2', time: null })],
+    ['s9', typed(start + 7000)]], { agent: 'second' });
+  const result = await scan(root);
+  pinned(result, PINNED_OPENCLAW);
+});
+
+test('OpenClaw rows keep their ids as a session grows, is checkpointed, moves into the database and its trajectory log grows', async t => {
+  const day = 86_400_000;
+  const typed = time => ({ type: 'message', message: { role: 'user', content: 'thanks', timestamp: time, provenance: { kind: 'external_user' } } });
+  const called = (usage, time) => assistant(usage, { time, model: 'gpt-5.2', extra: { content: [{ type: 'toolCall', id: `call-${time}`, name: 'bash', arguments: { command: privateText } }] } });
+  // An undated message: the file dates it by its neighbour, the database by its row.
+  const messages = [typed(start), called({ input: 10, output: 20, totalTokens: 50 }, start + 1000), assistant({ input: 3, output: 3 }, { time: null, model: 'gpt-5.2' }),
+    assistant({ input: 5, output: 5, cacheRead: 100 }, { time: start + 2000, model: 'gpt-5.2' }), typed(start + day),
+    called({ input: 7, output: 1 }, start + day + 1000), assistant({ input: 8, output: 1 }, { time: start + day + 1000, model: 'gpt-5.2' })];
+  // Each message's attempt, the first of them compacting too: 40 input and 19 output no message records.
+  const attempt = (seq, ts, usage) => ({ traceSchema: 'openclaw-trajectory', schemaVersion: 1, traceId: 't1', source: 'runtime', type: 'model.completed',
+    ts: new Date(ts).toISOString(), seq, sessionId: 'chat', runId: `r${seq}`, provider: 'openai', modelId: 'gpt-5.2', data: { usage, assistantTexts: [privateText] } });
+  const attempts = [attempt(1, start + 1000, { input: 50, output: 59 }), attempt(2, start + 1000, { input: 3, output: 3 }),
+    attempt(3, start + 2000, { input: 5, output: 5, cacheRead: 100 }), attempt(4, start + day + 1000, { input: 7, output: 1 }),
+    attempt(5, start + day + 1000, { input: 8, output: 1 })];
+  const scanOf = async (cut, tried, moved) => {
+    const root = await tree(t);
+    const session = [{ type: 'session', id: 'chat' }, ...messages.slice(0, cut)];
+    if (moved) {
+      // The file's messages have moved into the database; a checkpoint copies the session before a compaction.
+      await agentDb(root, session.slice(1).map(row => ['chat', row]));
+      await sessionFile(root, 'agents/main/sessions/chat.checkpoint.12345678-1234-4234-8234-123456789abc.jsonl', session.slice(0, 4));
+    } else await sessionFile(root, 'agents/main/sessions/chat.jsonl', session);
+    await sessionFile(root, 'agents/main/sessions/chat.trajectory.jsonl', attempts.slice(0, tried));
+    return scan(root);
+  };
+  // The first day, read from the database and the checkpoint: the undated message counts once.
+  const firstDay = await scanOf(4, 3, true);
+  assert.equal(firstDay.events.filter(event => event.tokens.input === 3).length, 1);
+  for (const [cut, tried] of [[2, 1], [3, 2], [4, 3]]) grows(await scanOf(cut, tried, false), firstDay);
+  const full = await scanOf(messages.length, attempts.length, true);
+  assert.deepEqual(full.events.filter(event => event.aggregate).map(event => [event.timestamp, event.tokens.input, event.tokens.output]),
+    [[iso(1), 20, 10], [new Date(start + day + 1000).toISOString(), 20, 9]]);
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const later = new Set(full[kind].map(event => event.id));
+    assert.ok(firstDay[kind].every(event => later.has(event.id)), kind);
+  }
+  // The trajectory surplus is spread over the days the session has attempts on.
+  // Reaching a second day moves half of it there, and the earlier export's
+  // larger first-day row keeps the half that moved: 20 input and 9 output twice.
+  const sum = rows => TOKEN_KEYS.map(key => rows.reduce((whole, event) => whole + event.tokens[key], 0));
+  const [merged, alone] = [sum(mergeEvents(firstDay.events, full.events)), sum(mergeEvents(full.events))];
+  assert.deepEqual(merged.map((value, index) => value - alone[index]), [20, 0, 0, 9]);
 });

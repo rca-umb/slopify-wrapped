@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { hermesRoots, scanHermes } from '../src/extra-agents/hermes.js';
-import { hash, mergeEvents, mergeToolEvents, total } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents, TOKEN_KEYS, total } from '../src/core.js';
 import { mergeActivityEvents } from '../src/activity.js';
 import { estimateUsd } from '../src/pricing.js';
 
@@ -618,6 +618,7 @@ async function usageStore(home, sessions, usage, table = MODEL_USAGE) {
 }
 const counted = (input, output, cacheRead = 0, cacheWrite = 0) => ({ input, cacheRead, cacheWrite, output });
 const sessionId = id => hash('hermes', ['session', id]);
+// `model` is the model as Hermes wrote it.
 const auxId = (session, task, model, index = 0) => hash('hermes', ['model-usage', session, task, model, index]);
 // The rows a scan adds beside the session rows.
 const added = (events, ...sessions) => events.filter(event => !sessions.some(id => event.id === sessionId(id)));
@@ -650,8 +651,8 @@ test('Hermes counts auxiliary calls the session totals leave out, each under its
     [auxId('s1', 'compression', 'unknown'), 'unknown', iso(second), counted(5, 0), undefined, hash('hermes', 's1')],
     [auxId('s1', 'title_generation', 'gpt-5-mini'), 'gpt-5-mini', iso(second + 30), counted(80, 10, 0, 4), 0.001, hash('hermes', 's1')],
     // Reasoning is a part of the output, as in the session row; the estimate is never a bill.
-    [auxId('s1', 'vision', 'gemini-2.5-flash'), 'gemini-2.5-flash', iso(second + 10), counted(300, 25), undefined, hash('hermes', 's1')],
-    [auxId('s1', 'vision', 'gemini-2.5-flash', 1), 'gemini-2.5-flash', iso(second + 20), counted(7, 0), undefined, hash('hermes', 's1')],
+    [auxId('s1', 'vision', 'google/gemini-2.5-flash'), 'gemini-2.5-flash', iso(second + 10), counted(300, 25), undefined, hash('hermes', 's1')],
+    [auxId('s1', 'vision', 'gemini-2.5-flash'), 'gemini-2.5-flash', iso(second + 20), counted(7, 0), undefined, hash('hermes', 's1')],
   ]);
   assert.ok(events.every(event => event.aggregate === true));
   // No endpoint is kept, not even as a model name.
@@ -775,4 +776,79 @@ test('Hermes counts a branch and its source each with only their own auxiliary u
     [auxId('branch', 'title_generation', 'gpt-5-mini'), hash('hermes', 'branch'), counted(9, 0)],
     [auxId('source', 'vision', 'gemini-2.5-flash'), hash('hermes', 'source'), counted(30, 0)],
   ]);
+});
+
+// Ids are a promise to every export made from this version on: a later scan
+// of the same records gives every row, tool call and message the id pinned here.
+function pinned(result, { events, tools = [], activities = [] }) {
+  for (const [kind, ids] of [['events', events], ['toolEvents', tools], ['activityEvents', activities]]) {
+    assert.deepEqual([...new Set(result[kind].map(event => event.id))].sort(), ids, kind);
+  }
+}
+
+// A scan taken part-way through a session merges exactly with one taken later:
+// every row, tool call and message it had keeps its id, and nothing is counted twice.
+function grows(short, full) {
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const later = new Set(full[kind].map(event => event.id));
+    for (const event of short[kind]) assert.ok(later.has(event.id), `${kind} ${event.id}`);
+  }
+  const sum = rows => Object.fromEntries(TOKEN_KEYS.map(key => [key, rows.reduce((whole, event) => whole + event.tokens[key], 0)]));
+  assert.deepEqual(sum(mergeEvents(short.events, full.events)), sum(mergeEvents(full.events)));
+}
+
+const PINNED_HERMES = {
+  events: [
+    '3f103b07dee7495680d79583cb0cf6f93a88ac4c86fe71cbd28cb36338da7404',
+    '64c02352c69e1e87ee64c0609a3daff91142f80a98c472176a750678fbad8485',
+    '8ebab135d56e5e3069a10335f7ecd026ebfeeaf838b5c75388d667ca4d461c74',
+    'a3b459b8487613254f3e681a090bf52bb3365926d4da705a140e7e8f8dc4594c',
+    'afc75444b509e0998ed8fa59d0b2ce85be21230babbe13e9a6d35373504ef141',
+    'ddf2b64fb9b2822133bc1b2105881146133ce5fa5c9aaa86bef3d5dae6f0f25f',
+    'e8477ee8f6655b4aa4a982a4c7fe8505a33362808a56751ee3e29b6b94d210b3',
+    'ef91125fcfc48c7ae0336c97878f9827d097e3b342daa08fed09157ae7db5ff5'],
+  tools: [
+    'c15283db932d08a051d747760e563bad0840e60aa9ea834a2b119caed2e9e76a',
+    'd8f35c9fc1224703325f657fb10112962a8f6170de526abec30192ea9d988531'],
+  activities: [
+    '4443ad12844e67723ee380c83388033896170e28f619513cea79d0147dc6a61e'],
+};
+
+test('Hermes gives its rows, tool calls and thank-yous the ids exports from this version on rely on', async t => {
+  const root = await tree(t);
+  await store(join(root, 'main'), [{ id: 's1', cache_read_tokens: 40, actual_cost_usd: 0.2 },
+    // A start in milliseconds, and none at all.
+    { id: 's2', started_at: second * 1000 }, { id: 's3', started_at: 0, ended_at: second + 60 }], [
+    user('s1', 1, thanks),
+    assistant('s1', 2, [call('call_a', 'terminal'), call('call_b', 'mcp__github__create_issue')], { call_a: 'u-a', call_b: 'u-b' }),
+    result('s1', 3, 'call_a', 'terminal', 'u-a')]);
+  // Output below the reasoning it holds.
+  await stateDb(join(root, 'second'), [{ id: 'r1', input_tokens: 10, output_tokens: 20, reasoning_tokens: 50 }]);
+  await store(join(root, 'second', 'profiles', 'work'), [{ id: 'p1' }], []);
+  // Auxiliary calls beyond the session's totals, two of a task and model over two endpoints.
+  await usageStore(join(root, 'third'), [{ id: 'a1', input_tokens: 100, output_tokens: 10 }], [
+    { session_id: 'a1', model: 'gpt-5', input_tokens: 100, output_tokens: 10 },
+    { session_id: 'a1', model: 'google/gemini-2.5-flash', task: 'vision', input_tokens: 30, first_seen: second + 10 },
+    { session_id: 'a1', model: 'google/gemini-2.5-flash', task: 'vision', billing_base_url: `http://${privateText}:8080`, input_tokens: 7, first_seen: second + 20 }]);
+  const scanned = await scan([join(root, 'main'), join(root, 'second'), join(root, 'third')]);
+  pinned(scanned, PINNED_HERMES);
+});
+
+test('Hermes rows keep their ids as a session grows and its auxiliary calls are written', async t => {
+  const messages = [user('s1', 1, thanks), assistant('s1', 2, [call('call_a', 'terminal')], { call_a: 'u-a' }), result('s1', 3, 'call_a', 'terminal', 'u-a'),
+    user('s1', 4, 'thank you so much'), assistant('s1', 5, [call('call_b', 'mcp__github__create_issue')], { call_b: 'u-b' })];
+  const vision = { session_id: 'a1', model: 'google/gemini-2.5-flash', task: 'vision', first_seen: second + 10 };
+  const scanOf = async (step, totals, usage) => {
+    const root = await tree(t);
+    await store(join(root, 'main'), [{ id: 's1', input_tokens: 10 * step, output_tokens: step }], messages.slice(0, step));
+    await usageStore(join(root, 'aux'), [{ id: 'a1', input_tokens: totals[0], output_tokens: totals[1] }],
+      [{ session_id: 'a1', model: 'gpt-5', input_tokens: totals[0], output_tokens: totals[1] }, ...usage]);
+    return scan([join(root, 'main'), join(root, 'aux')]);
+  };
+  const full = await scanOf(5, [300, 30], [{ ...vision, input_tokens: 50, output_tokens: 2 },
+    { session_id: 'a1', model: 'gpt-5-mini', task: 'title_generation', input_tokens: 9, first_seen: second + 30 },
+    { ...vision, billing_base_url: `http://${privateText}:8080`, input_tokens: 7, first_seen: second + 20 }]);
+  grows(await scanOf(1, [100, 10], []), full);
+  grows(await scanOf(3, [200, 20], [{ ...vision, input_tokens: 30 }]), full);
+  grows(await scanOf(4, [250, 25], [{ ...vision, input_tokens: 40, output_tokens: 1 }, { session_id: 'a1', model: 'gpt-5-mini', task: 'title_generation', input_tokens: 9, first_seen: second + 30 }]), full);
 });

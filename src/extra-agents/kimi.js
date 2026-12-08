@@ -59,6 +59,15 @@ function buckets(report, out) {
       cacheWrite: tokens(usage[names.cacheWrite]), output: tokens(usage.output) };
     const stated = names === LEGACY ? tokens(usage.total) : 0;
     const sum = total(counted);
+    // The same report can be written twice, a whole data folder can be copied from
+    // ~/.kimi to ~/.kimi-code, and a fork repeats it in another session. The copies
+    // share the message, the instant and the counts as written, and a copy written
+    // before the output was known has the same total.
+    report.identity = [report.messageId ?? null, counted.input, counted.cacheRead, counted.cacheWrite, Math.max(stated, sum),
+      // A subagent's report is copied to the session's log at another instant, so
+      // its message tells it from others. A report with no time of its own is told
+      // from the others by its place in the log and the time of the record before it.
+      ...report.messageId && report.subagent ? ['subagent'] : report.written ? [report.written] : [null, report.place, report.after]];
     if (!sum) return { counted, stated };
     counted.output = count(counted.output + Math.max(0, stated - sum));
     total(counted);
@@ -66,14 +75,8 @@ function buckets(report, out) {
   } catch { out.diagnostics.invalidRecords++; return null; }
 }
 
-// The same report can be written twice, a whole data folder can be copied from
-// ~/.kimi to ~/.kimi-code, and a fork repeats it in another session. The copies
-// share the message, the instant and the counts.
 function addReport(report, counted, session, out, extra) {
-  const identity = [report.messageId ?? null, report.time, counted.input, counted.output, counted.cacheWrite, counted.cacheRead,
-    // A report dated by its neighbours is told from the others dated so by its place in the log.
-    ...(report.place === undefined ? [] : [report.place])];
-  addUsage(out, { agent: AGENT, session, identity: extra ? ['running total', ...identity] : identity,
+  addUsage(out, { agent: AGENT, session, identity: report.identity,
     model: bareModel(report.model), time: new Date(report.time).toISOString(), tokens: counted }, extra);
 }
 
@@ -82,8 +85,10 @@ function addReport(report, counted, session, out, extra) {
 // then the moment the log was opened.
 function settleWire(file, session, state, out) {
   for (const report of file.waiting) report.time = file.created;
-  // What each model has been counted for in this log so far, for running totals.
+  // What each model has been counted for in this log so far, for running totals,
+  // and all of them together, for totals alone.
   const so = new Map();
+  let mix = zero();
   for (const report of file.reports) {
     if (!report.time) { out.diagnostics.invalidRecords++; continue; }
     const read = buckets(report, out);
@@ -93,8 +98,9 @@ function settleWire(file, session, state, out) {
     // also holds API keys and is therefore never opened.
     report.model ??= DEFAULT_MODEL;
     if (!total(counted)) {
-      // A total alone says nothing of what kind of tokens it was, and is split once every log is read.
-      if (stated) state.unsplit.push({ ...report, session, stated });
+      // A total alone says nothing of what kind of tokens it was. It is split like
+      // the reports before it in its log, which later ones do not change.
+      if (stated) state.unsplit.push({ ...report, session, stated, weights: mix });
       continue;
     }
     const before = so.get(report.model) ?? zero();
@@ -106,7 +112,7 @@ function settleWire(file, session, state, out) {
     const tokens = running ? Object.fromEntries(TOKEN_KEYS.map(key => [key, counted[key] - before[key]])) : counted;
     so.set(report.model, running ? counted : Object.fromEntries(TOKEN_KEYS.map(key => [key, before[key] + counted[key]])));
     state.messages.add(JSON.stringify([session, report.messageId ?? report.time]));
-    if (total(tokens)) state.mix.push({ session, model: report.model, tokens });
+    try { mix = Object.fromEntries(TOKEN_KEYS.map(key => [key, count(mix[key] + tokens[key])])); } catch {}
     if (total(tokens)) addReport(report, tokens, session, out, running ? { aggregate: true } : undefined);
   }
 }
@@ -120,18 +126,13 @@ function divide(amount, weights) {
   return parts;
 }
 
-// A report of a total alone is split by the mix of the session's other reports,
-// then of the model's, then read as input. One that is a copy of a report with
-// its buckets, the same message at the same instant, is that report.
+// A report of a total alone is read as input when nothing comes before it. One
+// that is a copy of a report with its buckets, the same message at the same
+// instant, is that report.
 function settleTotals(state, out) {
-  const mixOf = test => state.mix.filter(test).reduce((sum, row) => {
-    try { return Object.fromEntries(TOKEN_KEYS.map(key => [key, count(sum[key] + row.tokens[key])])); } catch { return sum; }
-  }, zero());
   for (const report of state.unsplit) {
     if (state.messages.has(JSON.stringify([report.session, report.messageId ?? report.time]))) continue;
-    const weights = [mixOf(row => row.session === report.session), mixOf(row => row.model === report.model)].find(sum => total(sum) > 0)
-      ?? { ...zero(), input: 1 };
-    addReport(report, divide(report.stated, weights), report.session, out);
+    addReport(report, divide(report.stated, total(report.weights) > 0 ? report.weights : { ...zero(), input: 1 }), report.session, out);
   }
 }
 
@@ -143,8 +144,10 @@ function addThanks(typed, request, time, session, state, out) {
 
 // A report waits for a time when it has none of its own.
 function report(file, entry) {
+  entry.written = entry.time;
   if (!entry.time) {
     entry.place = file.reports.length;
+    entry.after = file.last ?? file.created;
     if (file.last) entry.time = file.last; else file.waiting.push(entry);
   }
   file.reports.push(entry);
@@ -173,7 +176,7 @@ function readLegacy(record, file, session, state, out) {
   if (!payload || typeof payload !== 'object') return;
 
   if (message.type === 'StatusUpdate') {
-    if (payload.token_usage != null) report(file, { usage: payload.token_usage, names: LEGACY, messageId: text(payload.message_id), time });
+    if (payload.token_usage != null) report(file, { usage: payload.token_usage, names: LEGACY, messageId: text(payload.message_id), time, subagent: !own });
     return;
   }
   // The streamed pieces of a call are merged into this one record before it is written.
@@ -257,7 +260,7 @@ async function scanWire(path, session, typed, subagents, state, out) {
 //            own log in sessions/<group>/<session>/subagents/<agent>/wire.jsonl
 // Kimi Code: sessions/<workspace>/<session>/agents/<agent>/wire.jsonl
 export async function scanKimi(root, out) {
-  const state = { thanked: new Set(), unsplit: [], mix: [], messages: new Set() };
+  const state = { thanked: new Set(), unsplit: [], messages: new Set() };
   const base = join(root, 'sessions');
   const hasWire = entries => entries.some(entry => entry.isFile() && entry.name === WIRE);
   for (const group of await children(base, out.diagnostics)) {

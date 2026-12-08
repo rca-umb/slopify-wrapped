@@ -42,9 +42,11 @@ function call({ usage, model, time, stamp, id, line, aggregate = false }) {
   const declared = whole(usage.totalTokens);
   if (!Number.isSafeInteger(sum + declared)) throw new Error('Invalid token count.');
   if (!sum && !declared) return null;
+  // The counts as Pi wrote them name the call; where Slopify puts a surplus does not.
+  const written = [...Object.values(tokens), declared];
   if (sum) tokens.output += Math.max(0, declared - sum);
   const cost = usage.cost && typeof usage.cost === 'object' ? usage.cost.total : null;
-  return { id, line, time, stamp, model: text(model), tokens, only: sum ? 0 : declared, aggregate,
+  return { id, line, time, stamp, model: text(model), tokens, written, only: sum ? 0 : declared, aggregate,
     // Pi prices each call as it is made. A missing, negative or non-numeric cost is no price at all.
     usd: typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost + 0 : null };
 }
@@ -301,20 +303,15 @@ function copiedCalls(sessions) {
   return copied;
 }
 
-// A call that has only a total takes the token mix of the rest of its
-// session, then of the same model's calls, then is all input.
+// A call that has only a total takes the token mix of the calls before it in
+// its file, else is all input. Calls written later never change its split, so
+// an export taken part-way through a session holds the same row as a later one.
 function splitTotals(sessions) {
-  const byModel = new Map();
   for (const session of sessions) {
-    session.mix = zero();
-    for (const row of session.usage.filter(row => !row.only)) {
-      add(session.mix, row.tokens);
-      byModel.set(row.model, add(byModel.get(row.model) ?? zero(), row.tokens));
-    }
-  }
-  for (const session of sessions) {
-    for (const row of session.usage.filter(row => row.only)) {
-      row.tokens = divide(row.only, [session.mix, byModel.get(row.model)].find(mix => mix && total(mix) > 0) ?? { ...zero(), input: 1 });
+    const mix = zero();
+    for (const row of [...session.usage].sort((a, b) => a.line - b.line)) {
+      if (!row.only) add(mix, row.tokens);
+      else row.tokens = divide(row.only, total(mix) > 0 ? mix : { ...zero(), input: 1 });
     }
   }
 }
@@ -345,7 +342,7 @@ function addCall(out, agent, id, row) {
   // Pi writes zero for a model it has no price for, and a /tan clone zeroes
   // what it inherits. Neither is what the call cost, so a zero is left to the estimate.
   const priced = row.usd > 0;
-  addUsage(out, { agent, session: id, identity: row.id ? [id, 'entry', row.id] : [id, 'call', row.time, row.tokens],
+  addUsage(out, { agent, session: id, identity: row.id ? [id, 'entry', row.id] : [id, 'call', row.time, row.written],
     model: bareModel(row.model ?? 'unknown'), time: row.time, tokens: row.tokens },
   { ...(row.aggregate ? { aggregate: true } : {}), ...(priced ? { recordedUsd: row.usd } : {}) });
 }

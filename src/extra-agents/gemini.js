@@ -11,11 +11,15 @@ const amount = value => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
 
 function consumeMessage(message, session, out, turns) {
   if (!message || typeof message !== 'object' || typeof message.type !== 'string') return;
-  // A message is known by its place in the conversation when it carries no ID.
-  // A full rewrite of the list starts that count again, so its copies line up.
-  const position = turns.position++;
+  // A message with no ID is known by its time and its counts as written, and by
+  // its place among the messages that share both; one without a time, by its
+  // place among those. A rewrite of the list starts those counts again, so its
+  // copies line up even when it leaves out messages a rewind removed.
   const id = hasId(message.id) ? message.id : null;
-  const identity = id ? [session, id] : [session, 'position', position];
+  const key = typeof message.timestamp === 'string' ? JSON.stringify([message.timestamp, message.tokens ?? null]) : 'undated';
+  const nth = turns.places.get(key) ?? 0;
+  turns.places.set(key, nth + 1);
+  const identity = id ? [session, id] : [session, 'at', key, nth];
   const common = { agent: 'gemini-cli', session, time: message.timestamp };
   if (['user', 'gemini'].includes(message.type)) turns.chat = true;
   if (message.type === 'user') {
@@ -65,7 +69,7 @@ export async function scanGemini(root, out) {
     for await (const path of files(dir, out.diagnostics, isSession, 1)) {
       // A file that names no session is a session of its own.
       let session = basename(path).replace(/\.(?:json|jsonl(?:\.(?:gz|zst|zstd))?)$/, '');
-      const turns = { seen: new Set(), automated: false, position: 0, chat: false };
+      const turns = { seen: new Set(), automated: false, places: new Map(), chat: false };
       let parsed = false, named = false;
       for await (const record of records(path, out.diagnostics)) {
         parsed = true;
@@ -73,7 +77,7 @@ export async function scanGemini(root, out) {
         if (hasId(record?.sessionId)) [session, named] = [record.sessionId, true];
         const messages = record?.messages ?? record?.$set?.messages;
         if (Array.isArray(messages)) {
-          turns.position = 0;
+          turns.places.clear();
           for (const message of messages) consumeMessage(message, session, out, turns);
         } else consumeMessage(record, session, out, turns);
         // Rewind and text/result patches change the displayed conversation, not purchased calls.

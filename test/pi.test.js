@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ohMyPiRoots, piRoots, scanPi } from '../src/extra-agents/pi.js';
-import { hash, mergeEvents, mergeToolEvents } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents, TOKEN_KEYS } from '../src/core.js';
 import { estimateUsd } from '../src/pricing.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
@@ -110,7 +110,7 @@ test('Pi counts every call it can size, dating one without a usable time by its 
     // Unusable: counts too large to add, usage that is not an object.
     reply(day(11), { input: 18446744073709551615, output: 1 }),
     reply(day(11), privateText),
-    // A total alone takes the mix of the session's other calls.
+    // A total alone takes the mix of the calls before it in the file.
     reply(day(11), { totalTokens: 333 }),
     // Not usage at all: nothing counted, no usage, a user's message, an entry Pi never gives usage.
     reply(null, { input: 0, output: 0 }),
@@ -129,9 +129,9 @@ test('Pi counts every call it can size, dating one without a usable time by its 
   const { events, diagnostics } = await scan(root);
   const merged = mergeEvents(events);
   assert.deepEqual(merged.map(event => [event.model, event.timestamp, event.tokens.input]).sort(), [['gpt-5', day(10), 100],
-    ['gpt-5', day(10), 1], ['gpt-5', day(10), 2], ['gpt-5', day(10), 3], ['gpt-5', day(11), 175], ['gpt-5-mini', day(12), 8]].sort());
-  // 333 split as the session's 214 input, 60 output, 120 cache reads and 18 cache writes.
-  assert.deepEqual(merged.find(event => event.tokens.input === 175).tokens, { input: 175, cacheRead: 96, cacheWrite: 14, output: 48 });
+    ['gpt-5', day(10), 1], ['gpt-5', day(10), 2], ['gpt-5', day(10), 3], ['gpt-5', day(11), 187], ['gpt-5-mini', day(12), 8]].sort());
+  // 333 split as the earlier calls' 206 input, 50 output, 100 cache reads and 15 cache writes.
+  assert.deepEqual(merged.find(event => event.tokens.input === 187).tokens, { input: 187, cacheRead: 89, cacheWrite: 13, output: 44 });
   assert.equal(diagnostics.invalidRecords, 2);
   assert.equal(diagnostics.malformedLines, 1);
   assert.equal(diagnostics.unsupportedLogFiles, 1);
@@ -322,12 +322,13 @@ test('Pi counts the model calls it keeps beside the conversation', async t => {
   assert.equal(diagnostics.invalidRecords, 0);
 });
 
-test('Pi dates a call by its message stamp, and splits a total alone by the model\'s other calls, else as input', async t => {
+test('Pi dates a call by its message stamp, and reads a total alone with no call before it as input', async t => {
   const root = await tree(t);
   const at = Date.parse(day(10)) + 1234;
   // The entry's own time is unusable; the message's stamp in milliseconds is the call's time.
   await write(root, 'p/one.jsonl', [header('one', day(9)), stamped(reply(privateText, counts(1), { id: 'a1' }), at)]);
-  // A call with only a total and no other call in its session takes the mix of its model's calls elsewhere.
+  // A call with only a total and no call before it is all input, whatever its model's calls elsewhere hold:
+  // those grow, and the call's split would change with them.
   await write(root, 'p/two.jsonl', [header('two', day(9)), reply(day(11), { totalTokens: 70 }, { model: 'gpt-5-mini' })]);
   await write(root, 'p/other.jsonl', [header('other', day(9)), reply(day(12), { input: 30, output: 10, cacheRead: 30, cacheWrite: 0 }, { model: 'gpt-5-mini' })]);
   // No other call anywhere for this model, and a file whose only time is its header.
@@ -335,7 +336,7 @@ test('Pi dates a call by its message stamp, and splits a total alone by the mode
   const { events, diagnostics } = await scan(root);
   const of = name => events.find(event => event.sessionId === hash('pi', name));
   assert.equal(of('one').timestamp, new Date(at).toISOString());
-  assert.deepEqual(of('two').tokens, { input: 30, cacheRead: 30, cacheWrite: 0, output: 10 });
+  assert.deepEqual(of('two').tokens, { input: 70, cacheRead: 0, cacheWrite: 0, output: 0 });
   assert.deepEqual([of('three').tokens, of('three').timestamp], [{ input: 9, cacheRead: 0, cacheWrite: 0, output: 0 }, day(9)]);
   assert.equal(diagnostics.invalidRecords, 0);
 });
@@ -557,4 +558,99 @@ test('Pi and oh-my-pi roots', () => {
     ['/data/pi/sessions', join(home, 'archive', 'sessions'), home]);
   assert.deepEqual(piRoots(home, { PI_AGENT_DIR: ' , ,' }), [join(home, '.pi', 'agent', 'sessions')]);
   assert.deepEqual(ohMyPiRoots(home, { PI_AGENT_DIR: '/data/pi/sessions' }), [join(home, '.omp', 'agent', 'sessions')]);
+});
+
+// Ids are a promise to every export made from this version on: a later scan
+// of the same records gives every row, tool call and message the id pinned here.
+function pinned(result, { events, tools = [], activities = [] }) {
+  for (const [kind, ids] of [['events', events], ['toolEvents', tools], ['activityEvents', activities]]) {
+    assert.deepEqual([...new Set(result[kind].map(event => event.id))].sort(), ids, kind);
+  }
+}
+
+// A scan taken part-way through a session merges exactly with one taken later:
+// every row, tool call and message it had keeps its id, and nothing is counted twice.
+function grows(short, full) {
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const later = new Set(full[kind].map(event => event.id));
+    for (const event of short[kind]) assert.ok(later.has(event.id), `${kind} ${event.id}`);
+  }
+  const sum = rows => Object.fromEntries(TOKEN_KEYS.map(key => [key, rows.reduce((whole, event) => whole + event.tokens[key], 0)]));
+  assert.deepEqual(sum(mergeEvents(short.events, full.events)), sum(mergeEvents(full.events)));
+}
+
+const PINNED_PI = {
+  events: [
+    '1a131a406be205ef3e694f5a6df3e176a88abfed7982e2b6d4a33d408cb345a7',
+    '320ff5a3f05d24e081fc4df2a2c63557093419a58acbafca31ced9070fd91f9d',
+    '486ab0ca8c7556b25edf5d1779efd0f3f2c0574f602b87d4292658f97fe87b6b',
+    '4ec5079bdb05cf15c1032602585c85a15c9772a4f47c47e362ea3a2275c4c896',
+    '566d73a81df640bf1fcb99ff0f04d7d8c726a09be20cdadcb4fe47c516b202d4',
+    '5f5a8cd835182a47962336709ee39725666efb75e6276b9789d1cd2afd581e5a',
+    '6bff5c314e2a8dca9e721500a7c08d3361626b35a7c431e6e17d6122d392c63e',
+    '6e82df05fdb31732e4f51b2a9ec27def717b35a3d9ae8072a30cd28260f449b9',
+    '7d541d2c95010a4c69eec1518c5e37ce34a9c67920062c00d3565e81556d3bd4',
+    '93a75f95988497075d966851c7098c9a5bdd3dc578bf60e7909d86a2b846fa9e',
+    'a7558d7b12112f6bd9c97d1b495f8b05da6659df1ca187cdff4b93970bc5fd91',
+    'bc86ba8caa17dae9507f3eeabddc3dbb00e1a4b0a98da1a16c1339770f5cbba7',
+    'bdf3c71bb051f8f8fdfbb54d54330f295cd7626f60448d151c1fcb4d5190e53d',
+    'd40d65c4631c16e1ba47d286256ffc61dfd9e6a1fd216c8f3a51505f5172f73b',
+    'ea1491045761d690493d204cf20a89768b047017d2d775cd4681c1558787e52e'],
+  tools: [
+    '16725ba5ed45cb5198ff8ebf4e654a8abae1991c8ecb6be8ba1c8d0681e5b063',
+    '673bf4d0d6c010eb0e3be6fa3aa4bca08787da981049952a5311aa2599a12773',
+    '79a1c615241809201561f0d0ca44938eb41618f0da037e3afddcbc2f97af01f5',
+    '9520b8d91c6de1aff693ade8a81f8f938d3429066654e9566f528a7171c01e51',
+    '9ca20b62e3b5c5864a99a8743d6f271e423364c11cfc84a9d31075cffc7f427a',
+    'abb81bbcd1273d7fa1348b656c39df9aa6f65ce12b3836ad139cf24440150bc1',
+    'c0248dcb61940a4bef6c526504df4119168cf1d7959d52ffbd0319925c1e3a8b',
+    'dcccc25478653e5bda0c7a6e9327a3908ee0d5a6d71f284a032726d25b846393',
+    'eeb29f9fe3034272e1ca05d78c606cd204064107baf429d5a0f71d05b8266507'],
+  activities: [
+    '4fd5c3cfa0c94298c22c40cbd2c11188ab81f449a38ba9c3bbe4dd2aafd9f738',
+    '54d81212d52cefa9f0e74b9d2da509b6a1fbebb1618d47e12f298ad3d0a8d493',
+    '8ae6a4b8625ac6b5fce2048db8a0303714fa38a3a696334848bdb567a8c2a5a1',
+    'cd95b18bc66fc4b2eccecc02272de3c427668fb9f470cd9f28ac9f2f44baf2d1'],
+};
+
+test('Pi gives its rows, tool calls and thank-yous the ids exports from this version on rely on', async t => {
+  const root = await tree(t);
+  const over = (input, extra) => ({ ...counts(input), totalTokens: counts(input).totalTokens + extra });
+  const history = [said('u1', null, day(9), 'thanks, please'), reply(day(10), counts(100), { id: 'a1', parent: 'u1' }),
+    { type: 'message', id: 't1', parentId: 'a1', timestamp: day(10), message: { role: 'toolResult', toolCallId: 'call-1', content: privateText, usage: { input: 7, output: 1 } } },
+    // A declared total above the four counts, with and without an ID.
+    reply(day(11), over(200, 50), { id: 'a2', parent: 't1' })];
+  await write(root, `${project}/2026-01-02T09-00-00-000Z_p.jsonl`, [header('p', day(9)), ...history,
+    { type: 'compaction', id: 'k1', parentId: 'a2', timestamp: day(12), usage: { input: 30, output: 5 } },
+    { ...reply(day(13), over(300, 7)), parentId: 'k1' }, reply(null, counts(400), { id: 'a4', parent: 'a2' }),
+    { type: 'usage', id: 'w1', timestamp: day(14), usage: { input: 9, output: 1 }, model: 'gpt-5' },
+    // A total alone, and the same line twice.
+    reply(day(15), { totalTokens: 90 }), reply(day(16), counts(500)), reply(day(16), counts(500))]);
+  // A fork copies the history before its own calls.
+  await write(root, `${project}/2026-01-02T17-00-00-000Z_f.jsonl`, [header('f', day(17), 'p'), ...history,
+    reply(day(18), counts(600), { id: 'b1', parent: 'a2' }), reply(day(19), over(700, 5))]);
+  await write(root, `${project}/subagent-artifacts/run_1.jsonl`, [reply(day(20), counts(800))]);
+  const result = await scan(root);
+  pinned(result, PINNED_PI);
+});
+
+test('Pi rows keep their ids as a session grows, compacts, is forked and its subagent transcript appears', async t => {
+  const over = (input, extra) => ({ ...counts(input), totalTokens: counts(input).totalTokens + extra });
+  const lines = [header('p', day(9)), said('u1', null, day(9), 'thanks, please'), reply(day(10), counts(100), { id: 'a1', parent: 'u1' }),
+    reply(day(11), over(200, 50), { id: 'a2', parent: 'a1' }), reply(null, counts(400)), reply(day(11), { totalTokens: 90 }),
+    { type: 'compaction', id: 'k1', parentId: 'a2', timestamp: day(12), usage: { input: 30, output: 5 } },
+    { ...reply(day(13), over(300, 7)), parentId: 'k1' }, reply(day(13), counts(5, 1, 0, 0)), reply(day(14), { totalTokens: 40 }),
+    said('u2', 'a2', day(15), 'thank you'), reply(day(16), counts(600), { id: 'a3', parent: 'u2' })];
+  const scanOf = async (cut, more) => {
+    const root = await tree(t);
+    await write(root, `${project}/2026-01-02T09-00-00-000Z_p.jsonl`, lines.slice(0, cut));
+    if (more) {
+      await write(root, `${project}/2026-01-02T17-00-00-000Z_f.jsonl`, [header('f', day(17), 'p'), ...lines.slice(1, 4),
+        reply(day(18), counts(700), { id: 'b1', parent: 'a2' })]);
+      await write(root, `${project}/subagent-artifacts/run_1.jsonl`, [reply(day(20), counts(800))]);
+    }
+    return scan(root);
+  };
+  const full = await scanOf(lines.length, true);
+  for (let cut = 2; cut < lines.length; cut++) grows(await scanOf(cut, false), full);
 });

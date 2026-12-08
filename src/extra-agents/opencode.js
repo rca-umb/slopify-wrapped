@@ -77,7 +77,11 @@ function finish(state, out) {
   }
   const add = (info, identity, row, time = info.time) => addUsage(out, { agent: 'opencode', session: info.session,
     identity, model: info.model, time, tokens: row.tokens }, priceFields(info.model, info.provider, row.usd));
+  const own = new Map();
   for (const row of state.messages) {
+    const seen = own.get(row.at);
+    own.set(row.at, seen ? { tokens: Object.fromEntries(TOKEN_KEYS.map(name => [name, Math.max(seen.tokens[name], row.tokens[name])])),
+      usd: seen.usd === null ? row.usd : row.usd === null ? seen.usd : Math.max(seen.usd, row.usd) } : row);
     // Where the steps survive, they are the record; the message holds only the last of them.
     if (state.skipped.has(row.at) || [...state.steps.get(row.at)?.values() ?? []].some(Boolean)) continue;
     const info = state.info.get(row.at);
@@ -87,9 +91,27 @@ function finish(state, out) {
     if (state.skipped.has(at)) continue;
     const [session, message] = at.split('\n');
     const info = state.info.get(at) ?? { session, id: message };
-    for (const [id, step] of steps) if (step) add(info, [session, message, 'step', id], step, step.time ?? info.time);
+    // The first step carries the message's id: a message read before any of its
+    // steps holds at most the first one's tokens, and later steps add rows.
+    const found = [...steps].filter(([, step]) => step).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    if (found.length && own.has(at)) found[0][1] = withShortfall(found, own.get(at));
+    found.forEach(([id, step], index) => add(info, index ? [session, message, 'step', id] : [session, message], step, step.time ?? info.time));
   }
   addTotals(state, sessions, out);
+}
+
+// OpenCode writes each step's tokens to its step-finish part, then over the
+// message's. A message holding more of a kind than its steps add up to has lost
+// a step's part: the reply counts the larger figure, the difference on the row
+// that carries the message's id, with the cost the message holds beyond its steps.
+function withShortfall(steps, message) {
+  const first = steps[0][1];
+  const short = Object.fromEntries(TOKEN_KEYS.map(name =>
+    [name, Math.max(0, message.tokens[name] - steps.reduce((sum, [, step]) => sum + step.tokens[name], 0))]));
+  if (!TOKEN_KEYS.some(name => short[name])) return first;
+  const paid = steps.every(([, step]) => step.usd !== null) ? steps.reduce((sum, [, step]) => sum + step.usd, 0) : null;
+  const usd = paid !== null && message.usd > paid ? first.usd + message.usd - paid : first.usd;
+  return { ...first, tokens: Object.fromEntries(TOKEN_KEYS.map(name => [name, first.tokens[name] + short[name]])), usd };
 }
 
 function consumePart(part, out) {

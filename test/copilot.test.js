@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createCopilotParser, canonicalizeCopilot, copilotTokens } from '../src/adapters/copilot.js';
+import { createCopilotParser, copilotTokens } from '../src/adapters/copilot.js';
 import { scan } from '../src/scan.js';
 import { hash, mergeEvents, summarize, total } from '../src/core.js';
 import { encodeExport, decodeExport } from '../src/storage.js';
@@ -53,7 +53,7 @@ test('Copilot session identity comes from session.start or directory; repeated r
   parse({ type: 'session.start', data: { sessionId: 'actual-session' } });
   const event = parse(usageRecord());
   assert.equal(event.sessionId, hash('copilot-cli', 'actual-session'));
-  assert.equal(canonicalizeCopilot([event, parse(usageRecord())]).length, 1);
+  assert.equal(mergeEvents([event, parse(usageRecord())]).length, 1);
   assert.notEqual(createCopilotParser('another-folder')(usageRecord()).sessionId, event.sessionId);
 });
 
@@ -61,7 +61,7 @@ test('Copilot accounting deduplicates replayed calls across different session fi
   const usage = { accounting: { sourceSessionId: 'origin', sequence: 1 } };
   const a = createCopilotParser('session-a')(usageRecord({ id: 'copy-a', usage }));
   const b = createCopilotParser('session-b')(usageRecord({ id: 'copy-b', usage }));
-  assert.equal(canonicalizeCopilot([a, b]).length, 1);
+  assert.equal(mergeEvents([a, b]).length, 1);
   assert.equal(a.sessionId, hash('copilot-cli', 'origin'));
 });
 
@@ -69,16 +69,15 @@ test('distinct Copilot calls with identical timestamps/usage stay distinct when 
   const parse = createCopilotParser('session');
   const one = parse(usageRecord({ id: 'one' }));
   const two = parse(usageRecord({ id: 'two' }));
-  assert.equal(canonicalizeCopilot([one, two, one]).length, 2);
-  const anonymous = parse(usageRecord({ id: undefined }));
-  assert.equal(canonicalizeCopilot([anonymous, anonymous]).length, 1);
+  assert.equal(mergeEvents([one, two, parse(usageRecord({ id: 'one' }))]).length, 2);
+  const anonymous = parse(usageRecord({ id: undefined, time: '2026-03-14T12:01:00Z' }));
+  assert.equal(mergeEvents([anonymous, parse(usageRecord({ id: undefined, time: '2026-03-14T12:01:00Z' }))]).length, 1);
 });
 
 test('Copilot portable IDs do not encode an excluded model name', () => {
-  const parse = createCopilotParser('session');
-  const original = parse(usageRecord());
-  const renamed = { ...original, model: 'another-private-model' };
-  assert.equal(canonicalizeCopilot([original])[0].id, canonicalizeCopilot([renamed])[0].id);
+  const original = createCopilotParser('session')(usageRecord());
+  const renamed = createCopilotParser('session')(usageRecord({ usage: { model: 'another-private-model' } }));
+  assert.equal(original.id, renamed.id);
 });
 
 async function fixture(t) {

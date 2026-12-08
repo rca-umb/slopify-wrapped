@@ -201,7 +201,7 @@ test('Kimi keeps one copy of a repeated report, the one with the most output', a
     status({ ...same, input_cache_read: 1 }, { id: 'm1' }),
     // A total above the buckets holds output they leave out.
     status({ ...same, total: 170 }, { id: 'm1' }),
-    // A total alone is split by the mix of the session's other reports.
+    // A total alone is split by the mix of the reports before it in its log.
     status({ total: 432 }, { id: 'm3' }),
     // A copy of a report with its buckets adds nothing.
     status({ total: 150 }, { id: 'm1' }),
@@ -215,7 +215,7 @@ test('Kimi keeps one copy of a repeated report, the one with the most output', a
   const merged = mergeEvents(events);
   assert.equal(merged.length, 9);
   assert.deepEqual(merged.map(event => event.tokens.output).sort((a, b) => a - b), [15, 50, 50, 50, 50, 50, 50, 70, 149]);
-  // The rest of the session read 630 input and 1 cache read and wrote 335 output.
+  // The reports before it read 700 input and 1 cache read and wrote 370 output.
   assert.deepEqual(merged.find(event => event.tokens.output === 149).tokens, { input: 283, cacheRead: 0, cacheWrite: 0, output: 149 });
   assert.equal(diagnostics.invalidRecords, 0);
 
@@ -548,4 +548,83 @@ test('Kimi leaves out what Kimi Code\'s importer rebuilt from a Kimi CLI session
   assert.deepEqual(out.activityEvents.map(event => [event.timestamp, event.sessionId]),
     [[iso(0), hash('kimi-cli', uuid)], [iso(8), hash('kimi-cli', `ses_${uuid}`)]]);
   assert.equal(out.events.length, 1);
+});
+
+// A session part-way through, and the same session later.
+const growing = (() => {
+  const at = 1795098852000;
+  const cli = [
+    wire('TurnBegin', { user_input: 'thanks' }, second),
+    call('Shell:0', 'Shell', second + 1),
+    // Written before the output was known.
+    status({ input_other: 100, input_cache_read: 400, total: 550 }, { at: second + 2, id: 'm1' }),
+    // A report with no time of its own, and a subagent's report copied to the session.
+    status({ input_other: 5, output: 1 }, { at: null, id: 'm2' }),
+    relayed(status({ input_other: 20, output: 2 }, { at: second + 3, id: 'sub-1' }), { agent: 'helper', at: second + 3.001 }),
+  ];
+  const code = [
+    { type: 'metadata', protocol_version: '1.5', created_at: at },
+    // A first record with no time of its own is dated by the next record, or else when the log was opened.
+    record({ inputOther: 7, output: 1 }, { at: null }),
+  ];
+  const short = { cli, code, sub: null };
+  const full = {
+    cli: [...cli,
+      // The same report once its output was known, more requests, and a total alone.
+      status({ input_other: 100, input_cache_read: 400, output: 50, total: 550 }, { at: second + 2, id: 'm1' }),
+      status({ input_other: 30, output: 3, input_cache_read: 300 }, { at: second + 4, id: 'm3' }),
+      status({ total: 90 }, { at: second + 5, id: 'm4' }),
+      wire('TurnEnd', {}, second + 6)],
+    code: [...code,
+      record({ inputOther: 100, output: 10, inputCacheRead: 1000 }, { at: at + 10 }),
+      // A compaction, then a running total of the session.
+      record({ inputOther: 1200, output: 100 }, { at: at + 20, scope: 'session' }),
+      record({ inputOther: 1400, output: 120, inputCacheRead: 1500 }, { at: at + 30, scope: 'session' })],
+    // The subagent's own log, read instead of the copies.
+    sub: [status({ input_other: 20, output: 2 }, { at: second + 3, id: 'sub-1' })],
+  };
+  return { short, full };
+})();
+async function grow(root, { cli, code, sub }) {
+  await put(root, 'sessions/group/session-a/wire.jsonl', cli);
+  if (sub) await put(root, 'sessions/group/session-a/subagents/helper/wire.jsonl', sub);
+  await put(root, 'sessions/ws/session-b/agents/main/wire.jsonl', code);
+}
+const sums = events => ['input', 'cacheRead', 'cacheWrite', 'output'].map(key => events.reduce((sum, event) => sum + event.tokens[key], 0));
+
+test('Kimi keeps every row\'s ID and counts as a session grows, is forked and gains a subagent\'s own log', async t => {
+  const root = await tree(t);
+  await grow(root, growing.short);
+  const short = await scan(root);
+  await grow(root, growing.full);
+  // A fork made later copies the whole log and goes on.
+  await put(root, 'sessions/ws/session-c/agents/main/wire.jsonl', [...growing.full.code, { type: 'forked', agentId: 'main', time: 1795098853000 },
+    record({ inputOther: 9, output: 9 }, { at: 1795098853010 })]);
+  const full = await scan(root);
+  assert.equal(mergeEvents(full.events).length, 10);
+  for (const kind of ['events', 'toolEvents', 'activityEvents']) {
+    const ids = new Set(full[kind].map(event => event.id));
+    assert.deepEqual(short[kind].filter(event => !ids.has(event.id)), [], kind);
+  }
+  assert.deepEqual(sums(mergeEvents(short.events, full.events)), sums(mergeEvents(full.events)));
+});
+
+test('Kimi row IDs are the ones exports from this version on are merged by', async t => {
+  const root = await tree(t);
+  await grow(root, growing.full);
+  const { events, toolEvents, activityEvents } = await scan(root);
+  assert.deepEqual([...events, ...toolEvents, ...activityEvents].map(event => event.id), [
+    '061555e2835f692a9d918addf8b7546448af3a3b89b85ca5b5ebbda38368304f',
+    '26ffcb2cc203569c5505df86af8fc836653e92cfd65c9123d6bbb496eaa70011',
+    '061555e2835f692a9d918addf8b7546448af3a3b89b85ca5b5ebbda38368304f',
+    '914add349ed070cb0ae9a0fb14b423599935b522a86540920ae759c71d5f7fe2',
+    '5932632bb4bd0c8eacfcdf5d25eed9d104a241e57d5a193915267a4ef9280625',
+    'c97104f6e06059a65a4a1a956648f8b133e28915bbed53c28097f7566e64a68e',
+    '6d329fdfb53089ce7bb2a38d4c796b443804c0926c3a5493054faff12cf636ba',
+    'a0ed31a77761bcaf712436f6c55f96454f5a41085eaf70dce8ce25fccf5a99e6',
+    '2b0e4c255386d2f07d6395c9760814541853a1705777ad8178b04bf3d784db1c',
+    '24eadbbe772db8d2be1646b3fe909b888e72b43a432f82521874b376e5caabc5',
+    '6289bca56fc06cc6e46f17f66a8a97f76b5ae4b7f4e7a85601e718bd2a555d26',
+    'a9a8a0dc925be282d75921e7d0c7415b637cbab56ec6712c022426bff552f968',
+  ]);
 });

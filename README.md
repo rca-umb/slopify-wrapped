@@ -101,9 +101,9 @@ Slopify can only count what your agents left on this machine, so its totals are 
 - **Usage will likely not match the numbers shown on the Stats tab of Claude Code's `/usage`.** There are multiple things that could contribute to this, but the most significant is [a known bug](https://github.com/anthropics/claude-code/issues/91775) which causes the count to show 2-3 times higher than it really is.
 - **Some Claude Code requests never reach the transcript**, such as permission checks, titles and compaction. Slopify recovers them from the running totals Claude Code saves in a session, and spreads them evenly over that session's days. Sessions with no saved total can't be recovered this way.
 - **Copilot Chat in VS Code saves a token count for at most the latest model call of each request, and often for none.** Slopify counts every model call. A call with no count is taken to be the average recorded call of the same model, then of all models, then 25,000 input and 1,800 output tokens. Its prompt counts don't say what was cached, so they are priced as fresh input.
-- **Some usage is known only from a running total**, with no record of the requests behind it: a Codex thread's counter, a Copilot CLI shutdown summary, an OpenCode or Cline session total, an OpenClaw trajectory log. What a total holds beyond the requests Slopify can see is spread evenly over the days of that session.
+- **Some usage is known only from a running total**, with no record of the requests behind it: a Codex thread's counter, an OpenCode or Cline session total, an OpenClaw trajectory log. What a total holds beyond the requests Slopify can see is spread evenly over the days of that session. A Copilot CLI shutdown summary covers one stretch of a session, and its prompt tokens are shared evenly over that stretch's replies.
 - **Records with gaps are filled in, not dropped.**
-  - A request that recorded only a total token count is split between input, output and cache the way the rest of its session is.
+  - A request that recorded only a total token count is split between input, output and cache the way the requests before it in its session are. With none before it, it counts as input.
   - A request with no usable time takes the nearest time recorded beside it in the same log.
   - A Copilot CLI session that ended without a shutdown summary is counted from each reply's output, with the prompt side taken from that model's average request in your other logs.
 - **Some stores are not read.**
@@ -111,6 +111,7 @@ Slopify can only count what your agents left on this machine, so its totals are 
   - Hermes's `backups/` archives.
   - Cline sessions imported from another agent when their manifest doesn't say when the import happened.
 - **Amp and Antigravity were not be checked against real logs or their own source code.** Both are closed source and neither was installed where Slopify was built. Their readers follow what other open-source readers worked out, and are tested on made-up files only.
+- **Two exports of the same machine don't always merge exactly.** Requests an agent recorded one by one keep their identity and are never counted twice. Usage that Slopify estimates, or takes from a running total, can be placed differently by a later scan: a session gains a day, an open session finishes, or a second record of the same usage turns up. Importing an export from before and one from after can then count part of that usage twice. A single machine is never affected, because every run reads its logs afresh.
 - **Costs are estimates** at public API prices.
 - **Cursor (RIP) is not supported** as it doesn't keep any token counts on disk.
 
