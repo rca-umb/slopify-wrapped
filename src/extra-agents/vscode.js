@@ -1,17 +1,30 @@
 import { basename, join } from 'node:path';
-import { count } from '../core.js';
 import { manners } from '../activity.js';
 import { addActivity, addUsage, addTool, children, files, hasId, records } from './io.js';
 
+// The size of a Copilot call when no call on the machine has a token figure.
+// Agent mode sends its instructions and every tool's schema with each call:
+// 16 recorded calls on one developer's machine averaged 25,140 prompt and
+// 1,845 output tokens, and most single-round prompts ran 15,000 to 32,000.
+export const TYPICAL_COPILOT_CALL = { input: 25_000, output: 1_800 };
+
+// Stable, Insiders and VSCodium keep chats in the same layout under their own
+// folder. A window with no folder open keeps its chats in global storage.
+export const vscodeStores = base => ['Code', 'Code - Insiders', 'VSCodium'].flatMap(app => [
+  join(base, app, 'User', 'workspaceStorage'), join(base, app, 'User', 'globalStorage', 'emptyWindowChatSessions')]);
+
 const atom = true;
 const extensionSchema = { value: atom };
+const usageSchema = { prompt_tokens: atom, completion_tokens: atom, prompt_tokens_details: { cached_tokens: atom } };
 const requestSchema = {
   requestId: atom, modelId: atom, timestamp: atom, responseTimestamp: atom,
   agent: { id: atom, extensionId: extensionSchema },
   message: { text: manners }, modeInfo: { permissionLevel: atom },
   result: { metadata: { promptTokens: atom, outputTokens: atom, resolvedModel: atom, modelMessageId: atom,
-    toolCallRounds: [{ toolCalls: [{ id: atom, name: atom }], timestamp: atom }] } },
-  promptTokens: atom, completionTokens: atom,
+    toolCallRounds: [{ id: atom, modelId: atom, phaseModelId: atom, toolCalls: [{ id: atom, name: atom }], timestamp: atom }],
+    summaries: [{ toolCallRoundId: atom, model: atom, usage: usageSchema }],
+    summary: { toolCallRoundId: atom, model: atom, usage: usageSchema } } },
+  promptTokens: atom, completionTokens: atom, lastCallCompletionTokens: atom,
   modelTotals: [{ model: atom, inputTokens: atom, cachedTokens: atom, outputTokens: atom }],
   response: [{ kind: atom, toolId: atom, toolCallId: atom }],
 };
@@ -68,9 +81,53 @@ function isCopilot(request, responder, transcript) {
     || hasId(request.result?.metadata?.modelMessageId) || transcript;
 }
 
-function consume(session, request, responder, out, transcriptTools) {
+const agent = 'vscode-copilot';
+const figure = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined);
+// The picker's ID carries a vendor prefix (copilot/gpt-5); the model is what follows it.
+const modelOf = name => (typeof name === 'string' ? name.replace(/^copilot\//i, '') : undefined);
+// Rounds name the model bare (gpt-5.4), the result with its release date (gpt-5.4-2026-03-05).
+const family = model => model?.replace(/-\d{4}-\d{2}-\d{2}$/, '') ?? '';
+// OpenAI-style prompt counts include the cached part. A cache larger than the
+// prompt means this record counts them apart.
+function promptTokens(prompt, cached, output) {
+  const [all, read] = [figure(prompt) ?? 0, figure(cached) ?? 0];
+  return { input: read <= all ? all - read : all, cacheRead: read, cacheWrite: 0, output: figure(output) ?? 0 };
+}
+
+// Every model call a request made. Copilot's tool-calling loop makes one call
+// per tool-call round. The result's promptTokens/outputTokens pair (and the
+// request's promptTokens) is the latest call's usage; the request's
+// completionTokens is the output of all its calls added up. Fields left
+// undefined have no figure and are estimated once every request is read.
+function modelCalls(session, request) {
+  const meta = request.result?.metadata;
+  const model = modelOf(meta?.resolvedModel ?? request.modelId);
+  const rounds = meta?.toolCallRounds ?? [];
+  const prompt = figure(meta?.promptTokens) ?? figure(request.promptTokens);
+  let last = figure(meta?.outputTokens) ?? figure(request.lastCallCompletionTokens);
+  const whole = figure(request.completionTokens);
+  const n = rounds.length || ((prompt ?? last ?? whole) === undefined ? 0 : 1);
+  if (n === 1 && whole !== undefined) last = Math.max(last ?? 0, whole);
+  // Output not owed to the latest call belongs to the others, split evenly.
+  // A total no larger than the latest call's says nothing about the others.
+  const shared = last === undefined ? n : n - 1;
+  const rest = shared && whole !== undefined && !(whole <= last) ? whole - (last ?? 0) : undefined;
+  // A round without a time of its own took place after the one before it.
+  let time = request.timestamp ?? request.responseTimestamp;
+  const times = rounds.map(round => (time = (figure(round?.timestamp) > 0 ? round.timestamp : time)));
+  const first = times.find(at => at !== undefined);
+  return Array.from({ length: n }, (_, i) => {
+    const round = rounds[i], latest = i === n - 1;
+    const output = latest && last !== undefined ? last
+      : rest === undefined ? undefined : Math.floor(rest / shared) + (i < rest % shared ? 1 : 0);
+    return { session, identity: [session, request.requestId, 'call', hasId(round?.id) ? round.id : i],
+      model: modelOf(round?.modelId ?? round?.phaseModelId) ?? model, time: times[i] ?? first ?? time,
+      input: latest ? prompt : undefined, output, recorded: latest && last !== undefined };
+  });
+}
+
+function consume(session, request, responder, out, transcriptTools, calls) {
   if (!hasId(request?.requestId) || !isCopilot(request, responder, transcriptTools.has(session))) return;
-  const agent = 'vscode-copilot';
   const time = request.timestamp ?? request.responseTimestamp;
   const common = { agent, session, time };
   const mode = request.modeInfo?.permissionLevel;
@@ -91,30 +148,61 @@ function consume(session, request, responder, out, transcriptTools) {
       }
     }
   }
-  // Current whole-turn model totals take precedence over the older single-pair fallback.
-  const hasTotals = (request.modelTotals?.length ?? 0) > 0;
-  const fallback = meta?.promptTokens != null && meta?.outputTokens != null
-    ? { inputTokens: meta.promptTokens, outputTokens: meta.outputTokens } : {
-      inputTokens: request.promptTokens, outputTokens: request.completionTokens,
-    };
-  // The picker's ID carries a vendor prefix (copilot/gpt-5); the model is what follows it.
-  const picked = meta?.resolvedModel ?? request.modelId;
-  const rows = hasTotals ? request.modelTotals : [{ ...fallback, model: typeof picked === 'string' ? picked.replace(/^copilot\//i, '') : picked }];
-  for (const row of rows) {
-    if (row?.inputTokens == null || row.outputTokens == null) continue;
-    try {
-      const cached = count(row.cachedTokens);
-      const tokens = { input: count(count(row.inputTokens) - cached), cacheRead: cached,
-        cacheWrite: 0, output: count(row.outputTokens) };
-      addUsage(out, { ...common, identity: [session, request.requestId, row.model ?? 'unknown'], model: row.model, tokens });
-    } catch { out.diagnostics.invalidRecords++; }
+  // Whole-turn totals per model are complete: nothing is estimated beside them.
+  if (request.modelTotals?.length) {
+    for (const row of request.modelTotals) {
+      addUsage(out, { ...common, identity: [session, request.requestId, row?.model ?? 'unknown'], model: row?.model,
+        tokens: promptTokens(row?.inputTokens, row?.cachedTokens, row?.outputTokens) });
+    }
+    return;
+  }
+  calls.push(...modelCalls(session, request));
+  // Compacting a long chat is a call of its own, outside the rounds. One
+  // compaction can be listed on more than one request.
+  for (const summary of [...meta?.summaries ?? [], meta?.summary]) {
+    const usage = summary?.usage;
+    if (!usage) continue;
+    const round = meta.toolCallRounds?.find(item => hasId(item?.id) && item.id === summary.toolCallRoundId);
+    addUsage(out, { ...common, time: figure(round?.timestamp) > 0 ? round.timestamp : time,
+      identity: [session, 'summary', hasId(summary.toolCallRoundId) ? summary.toolCallRoundId : request.requestId],
+      model: modelOf(summary.model ?? meta.resolvedModel ?? request.modelId),
+      tokens: promptTokens(usage.prompt_tokens, usage.prompt_tokens_details?.cached_tokens, usage.completion_tokens) });
   }
 }
 
-export async function scanVsCode(root, out) {
-  const transcriptDirs = [];
-  const directories = basename(root) === 'chatSessions' ? [root] : [];
-  if (!directories.length) {
+// Calls with no figure take the average recorded call of the same model, then
+// of every model, then TYPICAL_COPILOT_CALL.
+function addCalls(out, calls) {
+  const samples = new Map(), all = { input: [], output: [] };
+  const seen = new Set();
+  for (const call of calls) {
+    const key = JSON.stringify(call.identity);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const mine = samples.get(family(call.model)) ?? { input: [], output: [] };
+    samples.set(family(call.model), mine);
+    if (call.input !== undefined) mine.input.push(call.input), all.input.push(call.input);
+    if (call.recorded) mine.output.push(call.output), all.output.push(call.output);
+  }
+  const mean = list => Math.round(list.reduce((sum, value) => sum + value, 0) / list.length);
+  const typical = (model, kind) => {
+    const list = [samples.get(family(model))?.[kind], all[kind]].find(values => values?.length);
+    return list ? mean(list) : TYPICAL_COPILOT_CALL[kind];
+  };
+  for (const call of calls) {
+    const tokens = { input: call.input ?? typical(call.model, 'input'), cacheRead: 0, cacheWrite: 0,
+      output: call.output ?? typical(call.model, 'output') };
+    addUsage(out, { agent, session: call.session, identity: call.identity, model: call.model, time: call.time, tokens });
+  }
+}
+
+// Every store is read before any estimate is made, so calls with no figure are
+// measured against all the recorded ones.
+export async function scanVsCode(roots, out) {
+  const transcriptDirs = [], directories = [];
+  for (const root of new Set([roots].flat())) {
+    // A chatSessions or emptyWindowChatSessions folder holds the chats themselves.
+    if (/chatSessions$/i.test(basename(root))) { directories.push(root); continue; }
     for (const workspace of await children(root, out.diagnostics)) {
       if (workspace.isDirectory()) {
         directories.push(join(root, workspace.name, 'chatSessions'));
@@ -137,12 +225,13 @@ export async function scanVsCode(root, out) {
         const time = record.occurredAt ?? record.timestamp;
         const id = record.data.toolCallId ?? record.id ?? ['start', ordinal++, time];
         const before = out.toolEvents.length;
-        addTool(out, { agent: 'vscode-copilot', session, time, identity: [session, id], name: record.data.toolName,
+        addTool(out, { agent, session, time, identity: [session, id], name: record.data.toolName,
           mcpServer: record.data.mcpConfigServerName ?? record.data.mcpServerName });
         if (out.toolEvents.length > before) transcriptTools.add(session);
       }
     }
   }
+  const calls = [];
   for (const dir of directories) {
     for await (const path of files(dir, out.diagnostics, name => /\.jsonl(?:\.(?:gz|zst|zstd))?$|\.json$/.test(name))) {
       let state;
@@ -154,7 +243,8 @@ export async function scanVsCode(root, out) {
       }
       if (parsed && !recognized) out.diagnostics.unsupportedLogFiles++;
       const session = state?.sessionId ?? sessionName(path);
-      for (const req of state?.requests ?? []) consume(session, req, state.responderUsername, out, transcriptTools);
+      for (const req of state?.requests ?? []) consume(session, req, state.responderUsername, out, transcriptTools, calls);
     }
   }
+  addCalls(out, calls);
 }

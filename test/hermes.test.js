@@ -69,6 +69,8 @@ test('Hermes reads one usage record per session row from state.db', async t => {
     ['claude-sonnet-4-20250514', '2025-06-15T15:06:40.250Z', { input: 1200, cacheRead: 50, cacheWrite: 20, output: 300 }, 0.34],
     ['gpt-5.5', iso(second + 60), { input: 244_075, cacheRead: 3_339_776, cacheWrite: 0, output: 10_019 }, undefined],
   ]);
+  // A session's totals stand for many calls.
+  assert.ok(events.every(event => event.aggregate === true));
   assert.deepEqual(events.map(event => [event.agent, event.sessionId, event.id, event.machineId]), [
     ['hermes', hash('hermes', 's1'), hash('hermes', ['session', 's1']), 'local-machine'],
     ['hermes', hash('hermes', 's2'), hash('hermes', ['session', 's2']), 'local-machine'],
@@ -84,11 +86,13 @@ test('Hermes reasoning tokens are already inside the output and are not added ag
   const home = await tree(t);
   await stateDb(home, [
     { id: 's1', input_tokens: 1_000_000, output_tokens: 500_000, reasoning_tokens: 300_000 },
-    // Reasoning alone, with nothing in the four buckets, is not usage.
+    // Reasoning is a part of the output, so an output below it is at least the reasoning.
     { id: 's2', reasoning_tokens: 300 },
+    { id: 's3', input_tokens: 10, output_tokens: 20, reasoning_tokens: 50 },
   ]);
   const { events, diagnostics } = await scan(home);
-  assert.deepEqual(events.map(event => event.tokens), [{ input: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 500_000 }]);
+  assert.deepEqual(events.map(event => event.tokens), [{ input: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 500_000 },
+    { input: 0, cacheRead: 0, cacheWrite: 0, output: 300 }, { input: 10, cacheRead: 0, cacheWrite: 0, output: 50 }]);
   assert.equal(total(events[0].tokens), 1_500_000);
   assert.equal(diagnostics.invalidRecords, 0);
 });
@@ -104,7 +108,7 @@ test('Hermes takes only a positive actual cost as the bill, never the estimate',
     { id: 'negative', ...usage, actual_cost_usd: -1 },
     { id: 'infinite', ...usage, estimated_cost_usd: Infinity, actual_cost_usd: Infinity },
     { id: 'text', ...usage, actual_cost_usd: privateText },
-    // A cost with no tokens beside it is not a usage record.
+    // A cost with no tokens beside it says nothing about which tokens it paid for, so it is no usage record.
     { id: 'cost-only', actual_cost_usd: 3 },
   ]);
   const { events, diagnostics } = await scan(home);
@@ -122,29 +126,36 @@ test('Hermes takes only a positive actual cost as the bill, never the estimate',
   assert.equal(diagnostics.invalidRecords, 0);
 });
 
-test('Hermes start times are seconds, and a row with no usable time is counted and skipped', async t => {
+test('Hermes start times are seconds or milliseconds, and a session with no usable start takes another of its times', async t => {
   const home = await tree(t);
   const usage = { input_tokens: 100, output_tokens: 50 };
   await stateDb(home, [
     { id: 'whole', ...usage, started_at: second },
     { id: 'fraction', ...usage, started_at: second + 0.5 },
     { id: 'numeric-text', ...usage, started_at: String(second + 2) },
-    // Never milliseconds, however large: this is the year 2286.
+    // As seconds this is the year 2286, which is still a date.
     { id: 'far', ...usage, started_at: 10_000_000_000.125 },
-    { id: 'text', ...usage, started_at: privateText },
-    { id: 'missing', ...usage, started_at: null },
-    { id: 'zero', ...usage, started_at: 0 },
-    { id: 'negative', ...usage, started_at: -5 },
-    { id: 'milliseconds', ...usage, started_at: second * 1000 },
+    // As seconds these would be past the year 9999, so they were written in milliseconds.
+    { id: 'milliseconds', ...usage, started_at: second * 1000 + 3 },
     { id: 'beyond', ...usage, started_at: 1_000_000_000_001 },
+    // No usable start: the end, then the first message, then the last activity.
+    { id: 'ended', ...usage, started_at: privateText, ended_at: second + 10 },
+    { id: 's1', ...usage, started_at: null },
+    { id: 'active', ...usage, started_at: 0, ended_at: -5, last_activity_at: (second + 30) * 1000 },
+    // Nothing usable at all.
+    { id: 'negative', ...usage, started_at: -5 },
     { id: 'infinite', ...usage, started_at: Infinity },
+    { id: 'too-late', ...usage, started_at: 1e18 },
     // No usage: skipped without a diagnostic, whatever else is wrong with it.
     { id: 'empty', started_at: privateText },
-  ]);
+  ], `${SESSIONS.replace('started_at REAL,', 'started_at REAL, ended_at REAL, last_activity_at REAL,')}; ${MESSAGES}`);
   const { events, diagnostics } = await scan(home);
-  assert.deepEqual(events.map(event => event.timestamp).sort(),
-    [iso(second), iso(second + 0.5), iso(second + 2), '2286-11-20T17:46:40.125Z']);
-  assert.equal(diagnostics.invalidRecords, 7);
+  const at = Object.fromEntries(events.map(event => [event.sessionId, event.timestamp]));
+  assert.deepEqual(['whole', 'fraction', 'numeric-text', 'far', 'milliseconds', 'beyond', 'ended', 's1', 'active']
+    .map(id => at[hash('hermes', id)]), [iso(second), iso(second + 0.5), iso(second + 2), '2286-11-20T17:46:40.125Z',
+    '2025-06-15T15:06:40.003Z', '2001-09-09T01:46:40.001Z', iso(second + 10), iso(second), iso(second + 30)]);
+  assert.equal(events.length, 9);
+  assert.equal(diagnostics.invalidRecords, 3);
 });
 
 test('Hermes model names lose a known vendor prefix and a missing one is unknown', async t => {
@@ -205,6 +216,27 @@ test('Hermes counts a session once across copied homes and repeated scans', asyn
     ]);
     assert.equal(merged[0].id, hash('hermes', ['session', 's1']));
   }
+});
+
+test('Hermes reads every profile and the state.db copies its snapshots keep, and counts a session in several of them once', async t => {
+  const home = join(await tree(t), '.hermes');
+  await stateDb(home, [{ id: 'main', input_tokens: 1000, output_tokens: 100 }]);
+  // A snapshot taken earlier, when main was smaller, still holds a session pruned since.
+  await stateDb(join(home, 'state-snapshots', '20261120-101500-pre-update'), [{ id: 'main', input_tokens: 400, output_tokens: 40 },
+    { id: 'pruned', input_tokens: 70, output_tokens: 7 }]);
+  // A snapshot still being written is hidden behind a dot.
+  await stateDb(join(home, 'state-snapshots', '.20261121-101500.4242.partial'), [{ id: 'partial', input_tokens: 5, output_tokens: 5 }]);
+  await stateDb(join(home, 'profiles', 'coder'), [{ id: 'coder-1', input_tokens: 300, output_tokens: 30 }]);
+  await stateDb(join(home, 'profiles', 'coder', 'state-snapshots', '20261120-101500'), [{ id: 'coder-gone', input_tokens: 9, output_tokens: 1 }]);
+  // A profile with no store of its own, and the folder deleted profiles are marked in.
+  await mkdir(join(home, 'profiles', 'empty'), { recursive: true });
+  await stateDb(join(home, 'profiles', '.deleted', 'old'), [{ id: 'hidden', input_tokens: 5, output_tokens: 5 }]);
+  // The same profile named again in HERMES_HOME is read again and merged.
+  const { events, diagnostics } = await scan([home, join(home, 'profiles', 'coder')]);
+  const merged = mergeEvents(events);
+  assert.deepEqual(merged.map(event => [event.sessionId, event.tokens.input]).sort(), [['main', 1000], ['pruned', 70], ['coder-1', 300],
+    ['coder-gone', 9]].map(([id, input]) => [hash('hermes', id), input]).sort());
+  assert.equal(diagnostics.files, 6);
 });
 
 test('Hermes reads an older sessions table that has no cache or cost columns', async t => {
@@ -554,4 +586,193 @@ test('Hermes keeps reading usage from a store whose messages table it cannot use
   const { events, toolEvents, activityEvents, diagnostics } = await scan(Object.keys(stores).map(name => join(root, name)));
   assert.deepEqual([events.length, toolEvents, activityEvents], [4, [], []]);
   assert.deepEqual([diagnostics.files, diagnostics.unsupportedLogFiles, diagnostics.unreadableFiles, diagnostics.invalidRecords], [4, 0, 0, 0]);
+});
+
+// session_model_usage as Hermes creates it at schema version 34, and the first layout it shipped (no task, mode or bill).
+const MODEL_USAGE = `CREATE TABLE session_model_usage (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  model TEXT NOT NULL, billing_provider TEXT NOT NULL DEFAULT '', billing_base_url TEXT NOT NULL DEFAULT '',
+  billing_mode TEXT NOT NULL DEFAULT '', task TEXT NOT NULL DEFAULT '', api_call_count INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0, reasoning_tokens INTEGER NOT NULL DEFAULT 0, estimated_cost_usd REAL NOT NULL DEFAULT 0,
+  actual_cost_usd REAL NOT NULL DEFAULT 0, cost_status TEXT, cost_source TEXT, first_seen REAL, last_seen REAL,
+  PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task))`;
+const FIRST_MODEL_USAGE = `CREATE TABLE session_model_usage (session_id TEXT NOT NULL, model TEXT NOT NULL,
+  billing_provider TEXT NOT NULL DEFAULT '', billing_base_url TEXT NOT NULL DEFAULT '', api_call_count INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0, reasoning_tokens INTEGER NOT NULL DEFAULT 0, estimated_cost_usd REAL NOT NULL DEFAULT 0,
+  first_seen REAL, last_seen REAL, PRIMARY KEY (session_id, model, billing_provider, billing_base_url))`;
+
+// Sessions as in store(), then session_model_usage rows. Every row's endpoint is private.
+async function usageStore(home, sessions, usage, table = MODEL_USAGE) {
+  await store(home, sessions, [], `${STORE}; ${table}`);
+  const db = new DatabaseSync(join(home, 'state.db'));
+  db.exec('PRAGMA foreign_keys=OFF');
+  const columns = new Set(db.prepare("SELECT name FROM pragma_table_info('session_model_usage')").all().map(row => row.name));
+  for (const given of usage) {
+    const row = { billing_provider: 'openrouter', billing_base_url: `https://${privateText}.example/v1`, api_call_count: 1,
+      first_seen: second, last_seen: second + 5, ...given };
+    const names = Object.keys(row).filter(name => columns.has(name));
+    db.prepare(`INSERT INTO session_model_usage (${names.join(',')}) VALUES (${names.map(() => '?').join(',')})`).run(...names.map(name => row[name]));
+  }
+  db.close();
+}
+const counted = (input, output, cacheRead = 0, cacheWrite = 0) => ({ input, cacheRead, cacheWrite, output });
+const sessionId = id => hash('hermes', ['session', id]);
+const auxId = (session, task, model, index = 0) => hash('hermes', ['model-usage', session, task, model, index]);
+// The rows a scan adds beside the session rows.
+const added = (events, ...sessions) => events.filter(event => !sessions.some(id => event.id === sessionId(id)));
+
+test('Hermes counts auxiliary calls the session totals leave out, each under its own model', async t => {
+  const home = await tree(t);
+  const main = { input_tokens: 1000, output_tokens: 200, cache_read_tokens: 50, reasoning_tokens: 30 };
+  await usageStore(home, [{ id: 's1', ...main, actual_cost_usd: 0.4 },
+    // A placeholder record_auxiliary_usage wrote for a session it had not seen yet.
+    { id: 'aux-only', source: 'unknown', input_tokens: 0, output_tokens: 0, started_at: second + 100 }], [
+    // The main loop's rows add up to the session's totals.
+    { session_id: 's1', model: 'gpt-5', ...main, input_tokens: 600, actual_cost_usd: 0.3 },
+    { session_id: 's1', model: 'gpt-5.5', input_tokens: 400, first_seen: second + 1 },
+    { session_id: 's1', model: 'google/gemini-2.5-flash', task: 'vision', input_tokens: 300, output_tokens: 20, reasoning_tokens: 25,
+      estimated_cost_usd: 9, first_seen: second + 10, last_seen: second + 50 },
+    // The same model and task over a second endpoint is another row.
+    { session_id: 's1', model: 'gemini-2.5-flash', task: 'vision', billing_base_url: `http://${privateText}:8080`, input_tokens: 7,
+      first_seen: second + 20 },
+    { session_id: 's1', model: 'gpt-5-mini', task: 'title_generation', input_tokens: 80, output_tokens: 10, cache_write_tokens: 4,
+      actual_cost_usd: 0.001, first_seen: null, last_seen: second + 30 },
+    { session_id: 's1', model: 'unknown', task: 'compression', input_tokens: 5, first_seen: null, last_seen: null },
+    { session_id: 'aux-only', model: 'gpt-5-mini', task: 'background_review', input_tokens: 70, output_tokens: 7, first_seen: second + 101 },
+  ]);
+  const { events, diagnostics } = await scan(home);
+  // The session row is untouched.
+  assert.deepEqual(events.filter(event => event.id === sessionId('s1')).map(shape), [['gpt-5', iso(second), counted(1000, 200, 50), 0.4]]);
+  assert.deepEqual(added(events, 's1').map(event => [event.id, ...shape(event), event.sessionId]), [
+    [auxId('aux-only', 'background_review', 'gpt-5-mini'), 'gpt-5-mini', iso(second + 101), counted(70, 7), undefined, hash('hermes', 'aux-only')],
+    // With no first_seen the last_seen dates a row, and with neither the session's start.
+    [auxId('s1', 'compression', 'unknown'), 'unknown', iso(second), counted(5, 0), undefined, hash('hermes', 's1')],
+    [auxId('s1', 'title_generation', 'gpt-5-mini'), 'gpt-5-mini', iso(second + 30), counted(80, 10, 0, 4), 0.001, hash('hermes', 's1')],
+    // Reasoning is a part of the output, as in the session row; the estimate is never a bill.
+    [auxId('s1', 'vision', 'gemini-2.5-flash'), 'gemini-2.5-flash', iso(second + 10), counted(300, 25), undefined, hash('hermes', 's1')],
+    [auxId('s1', 'vision', 'gemini-2.5-flash', 1), 'gemini-2.5-flash', iso(second + 20), counted(7, 0), undefined, hash('hermes', 's1')],
+  ]);
+  assert.ok(events.every(event => event.aggregate === true));
+  // No endpoint is kept, not even as a model name.
+  assert.doesNotMatch(JSON.stringify(events), /example|8080|openrouter|https?:/);
+  assert.equal(diagnostics.invalidRecords, 0);
+});
+
+test('Hermes adds nothing for task rows already inside the session totals, and shares a smaller excess by size', async t => {
+  const home = await tree(t);
+  await usageStore(home, [
+    // Voice turns run the main loop under the voice_chat route, so the totals hold them.
+    { id: 'voice', input_tokens: 1200, output_tokens: 300 },
+    { id: 'mixed', input_tokens: 1200, output_tokens: 300 },
+  ], [
+    { session_id: 'voice', model: 'gpt-5', input_tokens: 1000, output_tokens: 250 },
+    { session_id: 'voice', model: 'gpt-4.1-nano', task: 'voice_chat', input_tokens: 200, output_tokens: 50, actual_cost_usd: 0.2 },
+    // The same, plus a vision call the totals never saw: 100 input and 10 output beyond them.
+    { session_id: 'mixed', model: 'gpt-5', input_tokens: 1000, output_tokens: 250 },
+    { session_id: 'mixed', model: 'gpt-4.1-nano', task: 'voice_chat', input_tokens: 200, output_tokens: 50, actual_cost_usd: 0.2 },
+    { session_id: 'mixed', model: 'gemini-2.5-flash', task: 'vision', input_tokens: 100, output_tokens: 10, first_seen: second + 9 },
+  ]);
+  const { events } = await scan(home);
+  // Nothing says which task rows the totals hold, so the excess is shared in proportion to each row's own
+  // count, and a bill for a whole row is not kept for a part of it.
+  const extra = added(events, 'voice', 'mixed');
+  assert.deepEqual(extra.map(event => [event.id, event.tokens, event.recordedUsd]), [
+    [auxId('mixed', 'voice_chat', 'gpt-4.1-nano'), counted(66, 8), undefined],
+    [auxId('mixed', 'vision', 'gemini-2.5-flash'), counted(34, 2), undefined],
+  ]);
+  assert.equal(extra.reduce((sum, event) => sum + total(event.tokens), 0), 110);
+});
+
+test('Hermes adds nothing when the usage table holds less than the session totals, and the rest when its main rows hold more', async t => {
+  const home = await tree(t);
+  await usageStore(home, [
+    // Absolute updates of the totals are not split into the table.
+    { id: 'short', input_tokens: 1000, output_tokens: 100 },
+    // Totals an older gateway overwrote with a smaller figure.
+    { id: 'overwritten', input_tokens: 100, output_tokens: 10 },
+  ], [
+    { session_id: 'short', model: 'gpt-5', input_tokens: 400, output_tokens: 40 },
+    { session_id: 'short', model: 'gemini-2.5-flash', task: 'vision', input_tokens: 100, output_tokens: 10 },
+    { session_id: 'overwritten', model: 'gpt-5', input_tokens: 400, output_tokens: 40 },
+    { session_id: 'overwritten', model: 'gemini-2.5-flash', task: 'vision', input_tokens: 50, output_tokens: 5 },
+    // A row whose session the store no longer lists has no totals to measure against.
+    { session_id: 'gone', model: 'gemini-2.5-flash', task: 'vision', input_tokens: 50, output_tokens: 5 },
+  ]);
+  const { events, diagnostics } = await scan(home);
+  assert.deepEqual(added(events, 'short', 'overwritten').map(event => [event.id, event.tokens]), [
+    [auxId('overwritten', '', 'gpt-5'), counted(300, 30)],
+    [auxId('overwritten', 'vision', 'gemini-2.5-flash'), counted(50, 5)],
+  ]);
+  assert.equal(diagnostics.invalidRecords, 0);
+});
+
+test('Hermes reads the first usage table layout, and a store without one', async t => {
+  const root = await tree(t);
+  const sessions = [{ id: 's1', input_tokens: 500, output_tokens: 50 }];
+  // Schema 20 seeded the table from the totals; before schema 22 every row is the main loop.
+  await usageStore(join(root, 'first'), sessions, [{ session_id: 's1', model: 'gpt-5', input_tokens: 500, output_tokens: 50 }], FIRST_MODEL_USAGE);
+  await usageStore(join(root, 'none'), sessions, [], '');
+  await usageStore(join(root, 'empty'), sessions, []);
+  const { events, diagnostics } = await scan(['first', 'none', 'empty'].map(name => join(root, name)));
+  assert.deepEqual(events.map(event => [event.id, event.tokens]), Array(3).fill([sessionId('s1'), counted(500, 50)]));
+  assert.deepEqual([diagnostics.files, diagnostics.unsupportedLogFiles, diagnostics.invalidRecords], [3, 0, 0]);
+
+  // Main rows beyond the totals still count in the first layout, which has no bill to keep.
+  await usageStore(join(root, 'grown'), sessions, [{ session_id: 's1', model: 'gpt-5', input_tokens: 700, output_tokens: 50 }], FIRST_MODEL_USAGE);
+  const grown = await scan(join(root, 'grown'));
+  assert.deepEqual(grown.events.map(event => [event.id, event.tokens, event.recordedUsd]), [
+    [sessionId('s1'), counted(500, 50), undefined], [auxId('s1', '', 'gpt-5'), counted(200, 0), undefined]]);
+});
+
+test('Hermes counts auxiliary usage once across profiles, snapshots and repeated scans', async t => {
+  const home = join(await tree(t), '.hermes');
+  const live = [
+    { session_id: 's1', model: 'gpt-5', input_tokens: 1000, output_tokens: 100 },
+    { session_id: 's1', model: 'gemini-2.5-flash', task: 'vision', input_tokens: 300, output_tokens: 30, first_seen: second + 10 },
+    { session_id: 's1', model: 'gemini-2.5-flash', task: 'vision', billing_base_url: privateText, input_tokens: 20, first_seen: second + 40 },
+    { session_id: 's1', model: 'gpt-5-mini', task: 'title_generation', input_tokens: 50, output_tokens: 5, first_seen: second + 30 },
+  ];
+  await usageStore(home, [{ id: 's1', input_tokens: 1000, output_tokens: 100 }], live);
+  // A snapshot taken earlier, before the second endpoint and the title were used.
+  await usageStore(join(home, 'state-snapshots', '20261120-101500'), [{ id: 's1', input_tokens: 400, output_tokens: 40 }], [
+    { session_id: 's1', model: 'gpt-5', input_tokens: 400, output_tokens: 40 },
+    { session_id: 's1', model: 'gemini-2.5-flash', task: 'vision', input_tokens: 100, output_tokens: 10, first_seen: second + 10 },
+  ]);
+  // A profile repair copied the session into another profile.
+  await usageStore(join(home, 'profiles', 'coder'), [{ id: 's1', input_tokens: 1000, output_tokens: 100 }], live);
+  const expected = [
+    [sessionId('s1'), counted(1000, 100)],
+    [auxId('s1', 'vision', 'gemini-2.5-flash'), counted(300, 30)],
+    [auxId('s1', 'title_generation', 'gpt-5-mini'), counted(50, 5)],
+    [auxId('s1', 'vision', 'gemini-2.5-flash', 1), counted(20, 0)],
+  ];
+  const first = await scan(home);
+  assert.equal(first.diagnostics.files, 3);
+  assert.deepEqual(mergeEvents(first.events).map(event => [event.id, event.tokens]), expected);
+  const again = await scan([home, join(home, 'profiles', 'coder')]);
+  assert.deepEqual(new Set(again.events.map(event => event.id)), new Set(first.events.map(event => event.id)));
+  assert.deepEqual(mergeEvents(again.events, first.events).map(event => [event.id, event.tokens]), expected);
+});
+
+test('Hermes counts a branch and its source each with only their own auxiliary usage', async t => {
+  const home = await tree(t);
+  await usageStore(home, [
+    { id: 'source', input_tokens: 100, output_tokens: 10, ended_at: second + 50, end_reason: 'branched' },
+    // A /branch copies the transcript but starts with no usage of its own.
+    { id: 'branch', parent_session_id: 'source', started_at: second + 60, input_tokens: 20, output_tokens: 2,
+      model_config: { _branched_from: 'source' } },
+  ], [
+    { session_id: 'source', model: 'gpt-5', input_tokens: 100, output_tokens: 10 },
+    { session_id: 'source', model: 'gemini-2.5-flash', task: 'vision', input_tokens: 30 },
+    { session_id: 'branch', model: 'gpt-5', input_tokens: 20, output_tokens: 2, first_seen: second + 61 },
+    { session_id: 'branch', model: 'gpt-5-mini', task: 'title_generation', input_tokens: 9, first_seen: second + 62 },
+  ]);
+  const { events } = await scan(home);
+  assert.deepEqual(events.map(event => [event.id, event.sessionId, event.tokens]), [
+    [sessionId('source'), hash('hermes', 'source'), counted(100, 10)],
+    [sessionId('branch'), hash('hermes', 'branch'), counted(20, 2)],
+    [auxId('branch', 'title_generation', 'gpt-5-mini'), hash('hermes', 'branch'), counted(9, 0)],
+    [auxId('source', 'vision', 'gemini-2.5-flash'), hash('hermes', 'source'), counted(30, 0)],
+  ]);
 });

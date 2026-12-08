@@ -1,11 +1,14 @@
 // Amp is closed source. The format follows ccusage's reader (https://github.com/ryoppippi/ccusage at c415dd4)
 // and has not been checked against a real thread file. Tool calls and typed messages are not read.
-import { join } from 'node:path';
-import { count, timestamp, total } from '../core.js';
+import { basename, join } from 'node:path';
+import { TOKEN_KEYS, add, timestamp, total, zero } from '../core.js';
 import { addUsage, bareModel, files, records } from './io.js';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = value => typeof value === 'string' && value.trim() ? value.trim() : null;
+// A message number, written as a number or as text.
+const messageKey = value => Number.isSafeInteger(value) ? String(value) : text(value);
+const LAST_TIME = Date.parse('9999-12-31T23:59:59.999Z');
 
 // AMP_DATA_DIR may list several folders, separated by commas.
 export function ampRoots(home, env = {}) {
@@ -19,82 +22,158 @@ export function ampRoots(home, env = {}) {
 // Amp bills in credits, its own unit, and writes no dollar amount. The credits
 // are left unread: cost is estimated from the tokens like any unpriced agent.
 
+// An ISO time with a zone, or milliseconds since 1970.
+function when(value) {
+  if (Number.isSafeInteger(value)) return value > 0 && value <= LAST_TIME ? new Date(value).toISOString() : null;
+  try { return timestamp(text(value)); } catch { return null; }
+}
+
 // Older threads keep a ledger with one entry per model call. An entry counts
 // fresh input and output only; what was read from and written to the cache is
 // on the reply the entry points at.
-function ledgerRow(event, replies) {
-  if (!isObject(event?.tokens)) return null;
-  const reply = replies.get(event.toMessageId);
-  return { key: text(event.id) && ['event', text(event.id)], model: event.model, times: [event.timestamp], declared: event.tokens.total,
-    counts: [event.tokens.input, reply?.cacheReadInputTokens, reply?.cacheCreationInputTokens, event.tokens.output] };
+function ledgerRow(event, reply) {
+  return { kind: 'event', id: text(event.id), model: event.model, time: when(event.timestamp), declared: event.tokens.total,
+    counts: [event.tokens.input, reply?.cacheReadInputTokens, reply?.cacheCreationInputTokens, event.tokens.output], cacheKnown: Boolean(reply) };
 }
 
 // Newer threads have no ledger: each reply carries its own usage.
 function messageRow(message) {
-  const usage = message?.usage;
-  if (message?.role !== 'assistant' || !isObject(usage)) return null;
-  const id = Number.isSafeInteger(message.messageId) ? String(message.messageId) : text(message.messageId);
-  return { key: id && ['message', id], model: text(usage.model) ?? message.model, times: [usage.timestamp, message.timestamp], declared: usage.totalTokens,
-    counts: [usage.inputTokens, usage.cacheReadInputTokens, usage.cacheCreationInputTokens, usage.outputTokens] };
+  const { usage } = message;
+  return { kind: 'message', id: messageKey(message.messageId), model: text(usage.model) ?? message.model,
+    time: when(usage.timestamp) ?? when(message.timestamp), declared: usage.totalTokens,
+    counts: [usage.inputTokens, usage.cacheReadInputTokens, usage.cacheCreationInputTokens, usage.outputTokens],
+    cacheKnown: usage.cacheReadInputTokens != null || usage.cacheCreationInputTokens != null };
 }
 
-function when(times) {
-  for (const time of times) {
-    try { return timestamp(text(time)); } catch { /* the next one may be usable */ }
-  }
-  return null;
+// A count that is not a whole number of tokens is read as none.
+const tokens = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const broken = value => value != null && tokens(value) !== value;
+
+// Weights are plain sums, which may outgrow a count.
+const size = weights => TOKEN_KEYS.reduce((sum, key) => sum + weights[key], 0);
+const plus = (left, right) => Object.fromEntries(TOKEN_KEYS.map(key => [key, left[key] + right[key]]));
+
+// Split a whole number of tokens by weight. The parts sum to `amount`.
+function divide(amount, weights) {
+  const [largest] = TOKEN_KEYS.toSorted((a, b) => weights[b] - weights[a]);
+  const parts = Object.fromEntries(TOKEN_KEYS.map(key => [key, key === largest ? 0 : Math.floor(amount * (weights[key] / size(weights)))]));
+  parts[largest] = Math.max(0, amount - size(parts));
+  return parts;
 }
 
-function consume(thread, out) {
-  if (!isObject(thread)) { out.diagnostics.unsupportedLogFiles++; return; }
-  const messages = Array.isArray(thread.messages) ? thread.messages : [];
-  const events = thread.usageLedger?.events;
-  let rows;
-  // A ledger and the replies beside it describe the same calls, so only one of them is read.
-  if (Array.isArray(events) && events.length) {
-    const replies = new Map();
-    for (const message of messages) {
-      if (message?.role === 'assistant' && Number.isSafeInteger(message.messageId)) replies.set(message.messageId, message.usage);
-    }
-    rows = events.map(event => ledgerRow(event, replies));
-  } else rows = messages.map(messageRow);
-
-  const session = text(thread.id);
-  const found = [];
-  let invalid = 0;
-  for (const row of rows) {
-    if (!row) continue;
-    let tokens;
-    try {
-      // The four counts are already separate: input is uncached, and nothing is kept apart from output.
-      const [input, cacheRead, cacheWrite, output] = row.counts.map(value => count(value ?? 0));
-      tokens = { input, cacheRead, cacheWrite, output };
-      if (!total(tokens)) {
-        // A record with only a grand total cannot be split into input and output.
-        if (Number.isSafeInteger(row.declared) && row.declared > 0) invalid++;
-        continue;
-      }
-    } catch { invalid++; continue; }
-    const time = when(row.times);
-    if (!time) { invalid++; continue; }
-    found.push({ row, tokens, time });
-  }
-  // Without the thread's own ID its usage has no session to belong to.
-  if (!session) {
-    if (found.length || invalid) out.diagnostics.unsupportedLogFiles++;
-    return;
-  }
-  out.diagnostics.invalidRecords += invalid;
-  for (const { row, tokens, time } of found) {
-    // Message numbers and ledger IDs are only known to be unique inside their thread.
-    addUsage(out, { agent: 'amp', session, identity: [session, ...(row.key || ['at', time])],
-      model: bareModel(text(row.model) ?? 'unknown'), time, tokens });
+// A record without a usable time takes the nearest earlier one in its list,
+// then the nearest later one. Records that carry no usage still lend theirs.
+function placeTimes(rows) {
+  for (const list of [rows, rows.toReversed()]) {
+    let last = null;
+    for (const row of list) row.time ? last = row.time : row.time = last;
   }
 }
 
-// threads/T-<uuid>.json, one whole conversation per file.
+function read(thread, path) {
+  const messages = (Array.isArray(thread.messages) ? thread.messages : []).filter(isObject);
+  const events = (Array.isArray(thread.usageLedger?.events) ? thread.usageLedger.events : []).filter(isObject);
+  const replies = new Map();
+  for (const message of messages) {
+    const key = messageKey(message.messageId);
+    if (message.role === 'assistant' && key && !replies.has(key)) replies.set(key, message);
+  }
+  // A reply's cache counts go to the first entry that points at it.
+  const claimed = new Set();
+  const loose = [];
+  const ledger = events.map(event => {
+    if (!isObject(event.tokens)) return { time: when(event.timestamp), skip: true };
+    const key = messageKey(event.toMessageId);
+    const reply = key && !claimed.has(key) ? replies.get(key) : undefined;
+    if (reply) claimed.add(key);
+    else if (tokens(event.tokens.input) + tokens(event.tokens.output)) loose.push(`${tokens(event.tokens.input)} ${tokens(event.tokens.output)}`);
+    return ledgerRow(event, reply && (isObject(reply.usage) ? reply.usage : {}));
+  });
+  // Replies the ledger does not cover are calls of their own, unless an entry
+  // that points at no reply has the same fresh counts: that is the same call.
+  const own = messages.map(message => {
+    const time = when(message.usage?.timestamp) ?? when(message.timestamp);
+    if (message.role !== 'assistant' || !isObject(message.usage) || claimed.has(messageKey(message.messageId))) return { time, skip: true };
+    const twin = loose.indexOf(`${tokens(message.usage.inputTokens)} ${tokens(message.usage.outputTokens)}`);
+    if (twin >= 0) { loose.splice(twin, 1); return { time, skip: true }; }
+    return messageRow(message);
+  });
+  placeTimes(ledger);
+  placeTimes(own);
+  // A thread file is named for the thread's ID.
+  const named = /^T-[\w-]+\.json$/.test(basename(path)) ? basename(path).slice(0, -'.json'.length) : null;
+  return { session: text(thread.id) ?? named, rows: [...ledger, ...own].filter(row => !row.skip).map(measure) };
+}
+
+// The four counts are already separate: input is uncached, and nothing is kept apart from output.
+function measure(row) {
+  const [input, cacheRead, cacheWrite, output] = row.counts.map(tokens);
+  const named = { input, cacheRead, cacheWrite, output };
+  // Counts too large to add up are no counts.
+  if (!Number.isSafeInteger(size(named))) return { ...row, tokens: zero(), extra: 0, broken: true };
+  const extra = Math.max(0, tokens(row.declared) - size(named));
+  // A grand total with no fresh input or output beside it is split like the rest of its thread.
+  return { ...row, tokens: named, extra, totalOnly: extra > 0 && input + output === 0,
+    broken: row.counts.some(broken) || broken(row.declared) };
+}
+
+// The part of a total that its record does not name. Cache counts are named
+// on the record, or on the reply it points at; where they are not, the total
+// may hold them.
+function unnamed(row, mix) {
+  const weights = row.cacheKnown ? { ...mix, cacheRead: 0, cacheWrite: 0 } : mix;
+  if (row.totalOnly) return divide(row.extra, size(weights) > 0 ? weights : { ...zero(), input: 1 });
+  // Fresh input and output are both stated, so the rest is cache the record
+  // does not list, or else output it does not list, such as reasoning.
+  if (row.cacheKnown) return { ...zero(), output: row.extra };
+  const cache = { ...zero(), cacheRead: mix.cacheRead, cacheWrite: mix.cacheWrite };
+  return divide(row.extra, size(cache) > 0 ? cache : { ...zero(), cacheRead: 1 });
+}
+
+const sum = rows => rows.reduce((whole, row) => plus(whole, row.tokens), zero());
+const stated = rows => rows.filter(row => !row.totalOnly);
+const modelOf = row => text(row.model) ?? 'unknown';
+
+// threads/T-<uuid>.json, one whole conversation per file. A bare total is
+// split like its thread's other records, else like its model's in the folder.
 export async function scanAmp(root, out) {
+  const threads = [];
   for await (const path of files(join(root, 'threads'), out.diagnostics, name => name.endsWith('.json'), 3)) {
-    for await (const thread of records(path, out.diagnostics)) consume(thread, out);
+    for await (const thread of records(path, out.diagnostics)) {
+      if (isObject(thread)) threads.push(read(thread, path));
+      else out.diagnostics.unsupportedLogFiles++;
+    }
+  }
+  const models = new Map();
+  for (const row of threads.flatMap(({ rows }) => stated(rows))) models.set(modelOf(row), plus(models.get(modelOf(row)) ?? zero(), row.tokens));
+  for (const { session, rows } of threads) {
+    const thread = sum(stated(rows));
+    const found = [];
+    let invalid = 0;
+    for (const row of rows) {
+      const counted = row.extra ? add(row.tokens, unnamed(row, size(thread) > 0 ? thread : models.get(modelOf(row)) ?? zero())) : row.tokens;
+      if (!total(counted)) { if (row.broken) invalid++; continue; }
+      if (!row.time) { invalid++; continue; }
+      found.push({ ...row, tokens: counted });
+    }
+    // Without an ID, its own or its file's, the usage has no session to belong to.
+    if (!session) {
+      if (found.length || invalid) out.diagnostics.unsupportedLogFiles++;
+      continue;
+    }
+    out.diagnostics.invalidRecords += invalid;
+    const seen = new Map();
+    for (const row of found) {
+      // Message numbers and ledger IDs are only known to be unique inside their
+      // thread. A record with neither is named by its time and its place among
+      // the records of that moment.
+      let key = [row.kind, row.id];
+      if (!row.id) {
+        const nth = seen.get(`${row.kind} ${row.time}`) ?? 0;
+        seen.set(`${row.kind} ${row.time}`, nth + 1);
+        key = [`${row.kind} at`, row.time, nth];
+      }
+      addUsage(out, { agent: 'amp', session, identity: [session, ...key], model: bareModel(modelOf(row)), time: row.time, tokens: row.tokens });
+    }
   }
 }

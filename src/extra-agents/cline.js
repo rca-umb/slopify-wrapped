@@ -1,7 +1,8 @@
-// Log format checked against the agent's own source: https://github.com/cline/cline at fa6a345 (SDK and CLI, 4.1.28) and e1bdeef (classic extension, 3.89.2).
+// Log format checked against the agent's own source: https://github.com/cline/cline at fa6a345 (SDK and CLI, 4.1.28) and e1bdeef (classic extension, 3.89.2);
+// sub-agent transcripts, the session's running total, and the rows that total many requests at 1abc0b8.
 import { lstat } from 'node:fs/promises';
 import { join, posix, win32 } from 'node:path';
-import { count, total } from '../core.js';
+import { TOKEN_KEYS } from '../core.js';
 import { manners } from '../activity.js';
 import { addActivity, addTool, addUsage, bareModel, children, records } from './io.js';
 
@@ -43,8 +44,22 @@ const LAYOUTS = [
 
 const plain = value => value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 const word = value => typeof value === 'string' && value.trim() ? value.trim() : null;
-const millis = value => Number.isSafeInteger(value) && value > 0 ? value : null;
+const LAST_TIME = Date.parse('9999-12-31T23:59:59.999Z');
+const millis = value => Number.isSafeInteger(value) && value > 0 && value <= LAST_TIME ? value : null;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?(?:Z|[+-]\d{2}:\d{2})$/;
+const isoMillis = value => word(value) && ISO_TIME.test(word(value)) ? millis(Date.parse(word(value))) : null;
+// A classic task is named for the moment it began, and a CLI session's name starts with it.
+const startOf = session => millis(Number(/^(\d{13})(?:_|$)/.exec(session)?.[1]));
+
+// The time a record without a usable one of its own stands in with: the
+// nearest earlier record's in the same file, then the nearest later one's,
+// then the session's start.
+function standIns(times, start) {
+  const earlier = [], later = [];
+  for (let index = 0, last = null; index < times.length; index++) { earlier[index] = last; last = times[index] ?? last; }
+  for (let index = times.length - 1, last = null; index >= 0; index--) { later[index] = last; last = times[index] ?? last; }
+  return index => times[index] ?? earlier[index] ?? later[index] ?? start;
+}
 
 // Cline stores what it worked a request out to cost, in dollars, as a number or
 // as a numeric string. It writes zero when it has no price for the model, so a
@@ -55,18 +70,21 @@ function dollars(value) {
   return Number.isFinite(usd) && usd > 0 ? usd : null;
 }
 
-// One request in a task: its counters are a JSON string that also holds the
-// prompt, so only the named numbers are taken from it. Totals for deleted
-// requests and for subagents are separate rows, and are left alone.
-function taskRequest(message) {
-  if (word(message.type) !== 'say' || word(message.say) !== 'api_req_started') return null;
-  if (message.partial === true || typeof message.text !== 'string') return null;
+// One request in a task, or a row that totals many: the requests a checkpoint
+// restore deleted from the task, and each batch of subagents. Cline's own total
+// is the sum of all three kinds; a later deletion that takes an earlier total
+// with it folds that total into its own. The counters are a JSON string that
+// also holds the prompt, so only the named numbers are taken from it.
+const TASK_USAGE = ['api_req_started', 'deleted_api_reqs', 'subagent_usage'];
+function taskUsage(message) {
+  const kind = word(message.say);
+  if (word(message.type) !== 'say' || !TASK_USAGE.includes(kind) || typeof message.text !== 'string') return null;
   let metrics;
   try { metrics = plain(JSON.parse(message.text)); } catch { return null; }
   if (!metrics) return null;
-  return { metrics, keys: ['tokensIn', 'cacheReads', 'cacheWrites', 'tokensOut'], cacheInside: false,
-    time: millis(message.ts), model: plain(message.modelInfo)?.modelId,
-    ids: [metrics.requestId, metrics.id, message.requestId, message.id] };
+  const many = kind !== 'api_req_started';
+  return { metrics, keys: ['tokensIn', 'cacheReads', 'cacheWrites', 'tokensOut'], cacheInside: false, partial: message.partial === true,
+    model: plain(message.modelInfo)?.modelId, aggregate: many && kind, ids: many ? [] : [metrics.requestId, metrics.id, message.requestId, message.id] };
 }
 
 // The extension has no tool-call record of its own: a call is the row that
@@ -96,20 +114,15 @@ function taskTool(row) {
   return MCP_WRAPPERS.includes(detail?.type) ? { name: detail.type, mcpServer: word(detail.serverName) } : null;
 }
 
-// The time of a CLI message. An ISO time stands in only where `ts` is absent,
-// never for a broken one.
-function cliTime(message) {
-  const written = word(message.timestamp);
-  return Object.hasOwn(message, 'ts') ? millis(message.ts)
-    : written && ISO_TIME.test(written) ? millis(Date.parse(written)) : null;
-}
+// The time of a CLI message: its `ts`, or else the ISO time older transcripts wrote.
+const cliTime = message => millis(message.ts) ?? isoMillis(message.timestamp);
 
 // One assistant message in a CLI transcript.
+const CLI_KEYS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'];
 function cliRequest(message, time) {
   const metrics = plain(message.metrics);
   if (word(message.role) !== 'assistant' || !metrics) return null;
-  return { metrics, keys: ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'], cacheInside: true,
-    time, model: plain(message.modelInfo)?.id, ids: [message.requestId, message.id, message.messageId] };
+  return { metrics, keys: CLI_KEYS, cacheInside: true, time, model: plain(message.modelInfo)?.id, ids: [message.requestId, message.id, message.messageId] };
 }
 
 // The calls of one assistant message: its `tool_use` blocks, and the calls a
@@ -169,6 +182,15 @@ function typed(message) {
 // Written after the history of a classic task that the SDK extension resumed.
 const MIGRATED = 'Warning: this is a legacy conversation, which means tool names may have changed.';
 
+// The classic tasks this scan has read, and the rows counted so far from the
+// converted copies of tasks it had not read yet. Roots are read one by one, so
+// a task may turn up after its copy.
+const CLASSIC = new WeakMap();
+function classic(out) {
+  if (!CLASSIC.has(out)) CLASSIC.set(out, { read: new Set(), copies: new Map() });
+  return CLASSIC.get(out);
+}
+
 // A fork, a restore or a restart seeds a new session with the messages of
 // another, each under its own ID and time. They belong to the session that is
 // read first.
@@ -190,42 +212,60 @@ function position(seen, key) {
   return nth;
 }
 
-function addRequest(out, request, scope, seen) {
+const counter = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const modelName = value => word(value) && word(value).toLowerCase() !== 'unknown' ? bareModel(word(value)) : 'unknown';
+const size = tokens => TOKEN_KEYS.reduce((sum, key) => sum + tokens[key], 0);
+
+// The CLI counts both cache buckets inside its input, and the extension does
+// not. Some of the CLI's sources leave the cache out of the input too, which a
+// cache larger than the input gives away.
+function buckets(prompt, cacheRead, cacheWrite, output, cacheInside) {
+  return { input: cacheInside && cacheRead + cacheWrite <= prompt ? prompt - cacheRead - cacheWrite : prompt, cacheRead, cacheWrite, output };
+}
+
+function addRequest(out, request, scope, seen, prefix = []) {
   const { metrics, keys } = request;
-  // A request that has not finished has no counters yet.
-  if (keys.some(key => metrics[key] == null)) return;
-  let tokens;
-  try {
-    const [prompt, cacheRead, cacheWrite, output] = keys.map(key => count(metrics[key]));
-    // The CLI counts both cache buckets inside its input; the extension does not.
-    // A cache larger than the input it belongs to is a broken row, not a zero.
-    tokens = { input: request.cacheInside ? count(prompt - cacheRead - cacheWrite) : prompt, cacheRead, cacheWrite, output };
-    if (!total(tokens)) return;
-  } catch { out.diagnostics.invalidRecords++; return; }
+  // A request that has not finished has no counters yet. One that is missing
+  // a counter, or has one that is not a count, still has the rest.
+  if (keys.every(key => metrics[key] == null)) return;
+  const tokens = buckets(...keys.map(key => counter(metrics[key])), request.cacheInside);
+  const broken = keys.some(key => metrics[key] != null && counter(metrics[key]) !== metrics[key]);
+  if (!Number.isSafeInteger(size(tokens)) || (!size(tokens) && broken)) { out.diagnostics.invalidRecords++; return; }
+  if (!size(tokens)) return;
   if (request.time === null) { out.diagnostics.invalidRecords++; return; }
   const id = request.ids.map(word).find(Boolean);
-  const name = word(request.model);
   // Every row of a file is a request of its own, so rows that share an ID or a
   // millisecond are kept apart by their order. Nothing here names the root or
   // the layout: the same task read from another folder gets the same identity.
-  const nth = position(seen, id ? `id ${id}` : `at ${request.time}`);
+  const [kind, key] = request.aggregate ? [request.aggregate, request.time] : id ? ['id', id] : ['at', request.time];
+  const nth = position(seen, `${kind} ${key}`);
   const usd = dollars(metrics.cost);
-  addUsage(out, { agent: 'cline', session: scope, identity: [scope, id ? 'id' : 'at', id ?? request.time, nth],
-    model: name && name.toLowerCase() !== 'unknown' ? bareModel(name) : 'unknown', time: request.time, tokens },
-  usd === null ? {} : { recordedUsd: usd });
+  addUsage(out, { agent: 'cline', session: scope, identity: [scope, ...prefix, kind, key, nth], model: modelName(request.model), time: request.time, tokens },
+    { ...(usd === null ? {} : { recordedUsd: usd }), ...(request.aggregate ? { aggregate: true } : {}) });
 }
 
 function consumeTask(rows, session, out) {
   const scope = `task:${session}`;
   const seen = new Map();
+  // A task read now stands for any converted copy of it already counted.
+  const { read, copies } = classic(out);
+  read.add(session);
+  for (const event of copies.get(session) ?? []) if (out.events.includes(event)) out.events.splice(out.events.indexOf(event), 1);
+  copies.delete(session);
+  const placed = standIns(rows.map(row => plain(row) ? millis(row.ts) : null), startOf(session));
+  // A row being streamed is rewritten in place, under the same time, when it is whole.
+  const whole = new Set(rows.filter(row => plain(row) && row.partial !== true && TASK_USAGE.includes(word(row.say))).map(row => row.ts));
   // Since 3.78 a file read that waited for approval is logged again when it is
   // done, as a `say` straight after its `ask`.
   let readAsked = false;
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     if (!plain(row)) continue;
     if (word(row.say) === 'api_req_started') readAsked = false;
-    const request = taskRequest(row);
-    if (request) { addRequest(out, request, scope, seen); continue; }
+    const usage = taskUsage(row);
+    if (usage) {
+      if (!(usage.partial && whole.has(row.ts))) addRequest(out, { ...usage, time: placed(index) }, scope, seen);
+      continue;
+    }
     // Rows have no ID. Their time is set once and never rewritten, so it and
     // the order of rows that share it name a row wherever the task is read.
     const time = millis(row.ts);
@@ -247,21 +287,37 @@ function consumeTask(rows, session, out) {
   }
 }
 
-function consumeCli(messages, session, out, since) {
-  const scope = `cli:${session}`;
-  const seen = new Map();
+// Every counter of every message as written, the way Cline adds up its own total.
+function tally(used, metrics) {
+  if (plain(metrics)) for (const key of CLI_KEYS) used[key] += Number.isFinite(metrics[key]) ? Math.max(0, metrics[key]) : 0;
+}
+
+// One transcript of a CLI session: the session's own, or one of its sub-agents'
+// or teammates', of which only the usage is read.
+function consumeCli(messages, out, { scope, session, since, start, used, seen, prefix, usageOnly }) {
+  const placed = standIns(messages.map(message => plain(message) ? cliTime(message) : null), start);
   // Everything up to the notice was converted from the classic task's files,
   // with the task's whole usage written on the last reply.
-  const own = messages.findIndex(message => plain(message) && word(message.role) === 'user' && words(message.content).includes(MIGRATED)) + 1;
-  for (const message of messages.slice(own)) {
+  const converted = usageOnly ? 0 : messages.findIndex(message => plain(message) && word(message.role) === 'user' && words(message.content).includes(MIGRATED)) + 1;
+  for (const [index, message] of messages.entries()) {
     if (!plain(message)) continue;
-    const time = cliTime(message);
-    if (since && !(time >= since)) continue;
+    tally(used, message.metrics);
+    const request = cliRequest(message, placed(index));
+    if (index < converted) {
+      // The task's own files are counted instead when this scan reads them.
+      if (!request || classic(out).read.has(session)) continue;
+      const before = out.events.length;
+      addRequest(out, { ...request, aggregate: 'converted' }, scope, seen);
+      const { copies } = classic(out);
+      copies.set(session, [...copies.get(session) ?? [], ...out.events.slice(before)]);
+      continue;
+    }
+    if (since && !(placed(index) >= since)) continue;
     if (inherited(out, message, scope)) continue;
-    const request = cliRequest(message, time);
-    if (request) addRequest(out, request, scope, seen);
+    if (request) addRequest(out, request, scope, seen, prefix);
     // Shown in the transcript only, never part of the conversation.
-    if (plain(message.metadata)?.displayOnly === true) continue;
+    if (usageOnly || plain(message.metadata)?.displayOnly === true) continue;
+    const time = cliTime(message);
     const role = word(message.role);
     if (role === 'assistant') {
       cliTools(message).forEach(([call, name], index) => {
@@ -279,19 +335,60 @@ function consumeCli(messages, session, out, since) {
   }
 }
 
-// A transcript imported from Claude Code, Codex or OpenCode is that agent's
-// history. Only what was added after the import, whose time is in the session's
-// manifest, is Cline's.
-async function importedAt(document, dir, session, listing, out) {
-  if (word(plain(document.origin)?.mode) !== 'import') return 0;
-  let at = Infinity;
+// Cline keeps the session's running total, sub-agents and teammates included,
+// in its manifest, and never lowers it. What it holds beyond every transcript
+// in the folder is usage whose messages are gone. Nothing says when that was,
+// so it is spread evenly over the days the session has usage on.
+const RUNNING_TOTAL = [...CLI_KEYS, 'totalCost'];
+function addBeyond(out, scope, manifest, used, days) {
+  const metadata = plain(manifest.metadata);
+  const totals = [metadata?.aggregateUsage, metadata?.usage].map(plain).filter(usage => usage && RUNNING_TOTAL.every(key => Number.isFinite(usage[key])));
+  if (!totals.length || !days.length) return;
+  const beyond = CLI_KEYS.map(key => Math.round(Math.max(0, Math.max(...totals.map(usage => usage[key])) - used[key])));
+  if (!beyond.every(Number.isSafeInteger)) return;
+  // Read the way each message is.
+  const tokens = buckets(...beyond, true);
+  days.forEach((date, index) => {
+    const part = Object.fromEntries(TOKEN_KEYS.map(key => [key, Math.floor(tokens[key] / days.length) + (index < tokens[key] % days.length ? 1 : 0)]));
+    if (size(part)) {
+      addUsage(out, { agent: 'cline', session: scope, identity: [scope, 'beyond', date], model: modelName(manifest.model),
+        time: `${date}T12:00:00.000Z`, tokens: part }, { aggregate: true });
+    }
+  });
+}
+
+const empty = path => lstat(path).then(stats => stats.size === 0, () => false);
+const messagesIn = document => Array.isArray(document) ? document : plain(document)?.messages;
+const TRANSCRIPT = '.messages.json';
+
+async function consumeSession(document, messages, dir, session, listing, out) {
+  let manifest = null;
   if (listing.some(file => file.isFile() && file.name === `${session}.json`)) {
-    for await (const manifest of records(join(dir, `${session}.json`), out.diagnostics)) {
-      const written = word(plain(plain(plain(manifest)?.metadata)?.importedFrom)?.importedAt);
-      if (written && ISO_TIME.test(written)) at = millis(Date.parse(written)) ?? Infinity;
+    for await (const value of records(join(dir, `${session}.json`), out.diagnostics)) manifest = plain(value);
+  }
+  // A transcript imported from Claude Code, Codex or OpenCode is that agent's
+  // history. Only what was added after the import, whose time is in the
+  // session's manifest, is Cline's.
+  const imported = word(plain(plain(document)?.origin)?.mode) === 'import';
+  const since = imported ? isoMillis(plain(plain(manifest?.metadata)?.importedFrom)?.importedAt) ?? Infinity : 0;
+  const start = isoMillis(manifest?.started_at) ?? startOf(session);
+  const options = { scope: `cli:${session}`, session, since, start, used: Object.fromEntries(CLI_KEYS.map(key => [key, 0])) };
+  const before = out.events.length;
+  consumeCli(messages, out, { ...options, seen: new Map(), prefix: [] });
+  // Each sub-agent and teammate keeps a transcript of its own beside the session's.
+  for (const file of listing) {
+    if (!file.isFile() || !file.name.endsWith(TRANSCRIPT) || file.name === `${session}${TRANSCRIPT}`) continue;
+    const path = join(dir, file.name);
+    if (await empty(path)) continue;
+    for await (const transcript of records(path, out.diagnostics)) {
+      const list = messagesIn(transcript);
+      if (!Array.isArray(list)) out.diagnostics.unsupportedLogFiles++;
+      else consumeCli(list, out, { ...options, seen: new Map(), prefix: ['agent', file.name.slice(0, -TRANSCRIPT.length)], usageOnly: true });
     }
   }
-  return at;
+  const days = new Set(out.events.slice(before).map(event => event.timestamp.slice(0, 10)));
+  if (!days.size && start) days.add(new Date(start).toISOString().slice(0, 10));
+  if (manifest) addBeyond(out, options.scope, manifest, options.used, [...days].sort());
 }
 
 export async function scanCline(root, out) {
@@ -305,12 +402,12 @@ export async function scanCline(root, out) {
       if (!listing.some(file => file.isFile() && file.name === name)) continue;
       const path = join(dir, name);
       // Cline rewrites the whole file in place; one caught empty is not yet written.
-      if (await lstat(path).then(stats => stats.size === 0, () => false)) continue;
+      if (await empty(path)) continue;
       for await (const document of records(path, out.diagnostics)) {
-        const messages = kind === 'task' ? document : document?.messages;
+        const messages = kind === 'task' ? document : messagesIn(document);
         if (!Array.isArray(messages)) out.diagnostics.unsupportedLogFiles++;
         else if (kind === 'task') consumeTask(messages, entry.name, out);
-        else consumeCli(messages, entry.name, out, await importedAt(document, dir, entry.name, listing, out));
+        else await consumeSession(document, messages, dir, entry.name, listing, out);
       }
     }
   }

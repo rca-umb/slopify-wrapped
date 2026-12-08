@@ -40,7 +40,7 @@ Run `slopify-wrapped --help` for every option.
 | Claude Code | `~/.claude/projects` |
 | Codex | `~/.codex/sessions` |
 | GitHub Copilot CLI | `~/.copilot` |
-| Copilot Chat in VS Code | VS Code's `workspaceStorage` |
+| Copilot Chat in VS Code | VS Code's `workspaceStorage` and empty-window chats (VS Code, Insiders and VSCodium) |
 | Gemini CLI | `~/.gemini/tmp` |
 | Antigravity | `~/.gemini/antigravity*` |
 | Grok Build | `~/.grok` |
@@ -96,8 +96,21 @@ Slopify can only count what your agents left on this machine, so its totals are 
 
 - **Usage that is not on the machine is missing.** Cloud sessions and anything that was deleted can not be counted.
   - For example, **Claude Code deletes transcripts after 30 days by default.** Claude's transcripts are its best source of usage data. To counter this, Slopify falls back on the totals in Claude Code's own stats cache (`~/.claude/stats-cache.json`). That cache overcounts your token usage (see below), so Slopify divides its figures by the ratio it measures in your surviving transcripts, model by model (or by 2 when none survive). Those days have a model and a total only: the split between input, output and cache tokens follows your surviving usage, each day counts as one session, and they have no time of day. Therefore, usage which comes from this stats cache cannot be used to track MCP/tool calls, permission mode data, or polite/rude word counts.
+  - **Gemini CLI also deletes chats after 30 days by default** and keeps no other record of token usage, so its older usage can not be counted.
+  - **OpenClaw keeps usage counters for each session, but they hold only the latest run**, so they can not stand in for a deleted transcript.
 - **Usage will likely not match the numbers shown on the Stats tab of Claude Code's `/usage`.** There are multiple things that could contribute to this, but the most significant is [a known bug](https://github.com/anthropics/claude-code/issues/91775) which causes the count to show 2-3 times higher than it really is.
 - **Some Claude Code requests never reach the transcript**, such as permission checks, titles and compaction. Slopify recovers them from the running totals Claude Code saves in a session, and spreads them evenly over that session's days. Sessions with no saved total can't be recovered this way.
+- **Copilot Chat in VS Code saves a token count for at most the latest model call of each request, and often for none.** Slopify counts every model call. A call with no count is taken to be the average recorded call of the same model, then of all models, then 25,000 input and 1,800 output tokens. Its prompt counts don't say what was cached, so they are priced as fresh input.
+- **Some usage is known only from a running total**, with no record of the requests behind it: a Codex thread's counter, a Copilot CLI shutdown summary, an OpenCode or Cline session total, an OpenClaw trajectory log. What a total holds beyond the requests Slopify can see is spread evenly over the days of that session.
+- **Records with gaps are filled in, not dropped.**
+  - A request that recorded only a total token count is split between input, output and cache the way the rest of its session is.
+  - A request with no usable time takes the nearest time recorded beside it in the same log.
+  - A Copilot CLI session that ended without a shutdown summary is counted from each reply's output, with the prompt side taken from that model's average request in your other logs.
+- **Some stores are not read.**
+  - Antigravity's encrypted `.pb` conversation files (its `.db` conversations are read).
+  - Hermes's `backups/` archives.
+  - Cline sessions imported from another agent when their manifest doesn't say when the import happened.
+- **Amp and Antigravity were not be checked against real logs or their own source code.** Both are closed source and neither was installed where Slopify was built. Their readers follow what other open-source readers worked out, and are tested on made-up files only.
 - **Costs are estimates** at public API prices.
 - **Cursor (RIP) is not supported** as it doesn't keep any token counts on disk.
 

@@ -1,6 +1,6 @@
-// Log format checked against the agent's own source: https://github.com/MoonshotAI/kimi-cli at 9ab1286 and https://github.com/MoonshotAI/kimi-code at 827dc5f.
+// Log format checked against the agent's own source: https://github.com/MoonshotAI/kimi-cli at 9ab1286 and https://github.com/MoonshotAI/kimi-code at 827dc5f, 842e699 and aa25c2e.
 import { join } from 'node:path';
-import { count, total } from '../core.js';
+import { TOKEN_KEYS, count, timestamp, total } from '../core.js';
 import { manners } from '../activity.js';
 import { addActivity, addTool, addUsage, bareModel, children, hasId, records } from './io.js';
 
@@ -13,11 +13,20 @@ const DEFAULT_MODEL = 'kimi-for-coding';
 // is subtracted. Neither counts thinking apart from the output.
 const LEGACY = { input: 'input_other', cacheRead: 'input_cache_read', cacheWrite: 'input_cache_creation' };
 const TURN = { input: 'inputOther', cacheRead: 'inputCacheRead', cacheWrite: 'inputCacheCreation' };
+// The last millisecond of the year 9999. A larger number is not a time.
+const LAST_INSTANT = 253_402_300_799_999;
 
 const text = value => typeof value === 'string' && value.trim() ? value.trim() : null;
-const millis = value => Number.isSafeInteger(value) && value > 0 ? value : null;
+// A clock reading as milliseconds: a number in the log's own unit, fraction and all, or a written time with a zone.
+function clock(value, unit) {
+  let at = NaN;
+  if (typeof value === 'number') at = Math.trunc(value * unit);
+  else if (typeof value === 'string') try { at = Date.parse(timestamp(value.trim())); } catch {}
+  return Number.isSafeInteger(at) && at > 0 && at <= LAST_INSTANT ? at : null;
+}
 // A count that is missing or is not a whole number reads as zero. One too large to add up is an error.
 const tokens = value => Number.isInteger(value) && value >= 0 ? count(value) : 0;
+const zero = () => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
 
 // KIMI_DATA_DIR is one directory or a comma-separated list. Kimi CLI keeps its
 // data in ~/.kimi and Kimi Code in ~/.kimi-code.
@@ -39,32 +48,91 @@ function repeated(state, request) {
   return state.thanked.has(key) || !state.thanked.add(key);
 }
 
-async function addReport(row, session, state, out) {
-  const { usage, names } = row;
-  let counted;
-  let remainder = 0;
+// The four buckets of a report, or null if it cannot be read. Thinking is in the
+// output. An old record may state a total larger than its buckets, on a copy
+// written before the output was known, and the surplus is that output.
+function buckets(report, out) {
+  const { usage, names } = report;
   try {
-    if (typeof usage !== 'object' || Array.isArray(usage)) throw new Error('Invalid usage.');
-    counted = { input: tokens(usage[names.input]), cacheRead: tokens(usage[names.cacheRead]),
+    if (typeof usage !== 'object' || usage === null || Array.isArray(usage)) throw new Error('Invalid usage.');
+    const counted = { input: tokens(usage[names.input]), cacheRead: tokens(usage[names.cacheRead]),
       cacheWrite: tokens(usage[names.cacheWrite]), output: tokens(usage.output) };
+    const stated = names === LEGACY ? tokens(usage.total) : 0;
     const sum = total(counted);
-    // An old record may state a total larger than its buckets, on a copy written
-    // before the output was known. The surplus is not counted as usage; it only
-    // helps to recognise the complete copy of the same report.
-    if (names === LEGACY) remainder = Math.max(0, tokens(usage.total) - sum);
-    if (!sum) return;
-  } catch { out.diagnostics.invalidRecords++; return; }
-  if (!row.time) { out.diagnostics.invalidRecords++; return; }
-  // The same report can be written twice, a whole data folder can be copied from
-  // ~/.kimi to ~/.kimi-code, and a fork repeats it in another session. The copies
-  // share the message, the instant and the counts; a copy without output stands its
-  // surplus in for it, so that merging keeps the copy with the most output.
-  const identity = [row.messageId ?? null, row.time, counted.input, counted.output || remainder,
-    counted.cacheWrite, counted.cacheRead, counted.output ? remainder : 0];
-  // Old logs never name the model. It is set in Kimi's configuration file, which
-  // also holds API keys and is therefore never opened.
-  const model = row.model ?? DEFAULT_MODEL;
-  addUsage(out, { agent: AGENT, session, identity, model: bareModel(model), time: row.time, tokens: counted });
+    if (!sum) return { counted, stated };
+    counted.output = count(counted.output + Math.max(0, stated - sum));
+    total(counted);
+    return { counted, stated: 0 };
+  } catch { out.diagnostics.invalidRecords++; return null; }
+}
+
+// The same report can be written twice, a whole data folder can be copied from
+// ~/.kimi to ~/.kimi-code, and a fork repeats it in another session. The copies
+// share the message, the instant and the counts.
+function addReport(report, counted, session, out, extra) {
+  const identity = [report.messageId ?? null, report.time, counted.input, counted.output, counted.cacheWrite, counted.cacheRead,
+    // A report dated by its neighbours is told from the others dated so by its place in the log.
+    ...(report.place === undefined ? [] : [report.place])];
+  addUsage(out, { agent: AGENT, session, identity: extra ? ['running total', ...identity] : identity,
+    model: bareModel(report.model), time: new Date(report.time).toISOString(), tokens: counted }, extra);
+}
+
+// Reports are settled once the whole log is read: one with no usable time of
+// its own takes the nearest earlier record's, then the nearest later one's,
+// then the moment the log was opened.
+function settleWire(file, session, state, out) {
+  for (const report of file.waiting) report.time = file.created;
+  // What each model has been counted for in this log so far, for running totals.
+  const so = new Map();
+  for (const report of file.reports) {
+    if (!report.time) { out.diagnostics.invalidRecords++; continue; }
+    const read = buckets(report, out);
+    if (!read) continue;
+    const { counted, stated } = read;
+    // Old logs never name the model. It is set in Kimi's configuration file, which
+    // also holds API keys and is therefore never opened.
+    report.model ??= DEFAULT_MODEL;
+    if (!total(counted)) {
+      // A total alone says nothing of what kind of tokens it was, and is split once every log is read.
+      if (stated) state.unsplit.push({ ...report, session, stated });
+      continue;
+    }
+    const before = so.get(report.model) ?? zero();
+    // Every Kimi Code build writes one request to a record, whatever its scope:
+    // its own replay adds them all up. A record outside a turn that holds at least
+    // everything counted before it would be a running total of the session, so it
+    // adds only what it holds beyond that.
+    const running = report.scope !== 'turn' && report.names === TURN && total(before) > 0 && TOKEN_KEYS.every(key => counted[key] >= before[key]);
+    const tokens = running ? Object.fromEntries(TOKEN_KEYS.map(key => [key, counted[key] - before[key]])) : counted;
+    so.set(report.model, running ? counted : Object.fromEntries(TOKEN_KEYS.map(key => [key, before[key] + counted[key]])));
+    state.messages.add(JSON.stringify([session, report.messageId ?? report.time]));
+    if (total(tokens)) state.mix.push({ session, model: report.model, tokens });
+    if (total(tokens)) addReport(report, tokens, session, out, running ? { aggregate: true } : undefined);
+  }
+}
+
+// Split a whole number of tokens by the mix of `weights`. The parts sum to `amount`.
+function divide(amount, weights) {
+  const sum = total(weights);
+  const [largest] = TOKEN_KEYS.toSorted((a, b) => weights[b] - weights[a]);
+  const parts = Object.fromEntries(TOKEN_KEYS.map(key => [key, key === largest ? 0 : Math.floor(amount * weights[key] / sum)]));
+  parts[largest] = amount - total(parts);
+  return parts;
+}
+
+// A report of a total alone is split by the mix of the session's other reports,
+// then of the model's, then read as input. One that is a copy of a report with
+// its buckets, the same message at the same instant, is that report.
+function settleTotals(state, out) {
+  const mixOf = test => state.mix.filter(test).reduce((sum, row) => {
+    try { return Object.fromEntries(TOKEN_KEYS.map(key => [key, count(sum[key] + row.tokens[key])])); } catch { return sum; }
+  }, zero());
+  for (const report of state.unsplit) {
+    if (state.messages.has(JSON.stringify([report.session, report.messageId ?? report.time]))) continue;
+    const weights = [mixOf(row => row.session === report.session), mixOf(row => row.model === report.model)].find(sum => total(sum) > 0)
+      ?? { ...zero(), input: 1 };
+    addReport(report, divide(report.stated, weights), report.session, out);
+  }
 }
 
 function addThanks(typed, request, time, session, state, out) {
@@ -73,25 +141,39 @@ function addThanks(typed, request, time, session, state, out) {
   for (const kind of kinds) addActivity(out, { agent: AGENT, session, time, kind, requestId: request });
 }
 
+// A report waits for a time when it has none of its own.
+function report(file, entry) {
+  if (!entry.time) {
+    entry.place = file.reports.length;
+    if (file.last) entry.time = file.last; else file.waiting.push(entry);
+  }
+  file.reports.push(entry);
+}
+function seen(file, time) {
+  if (!time) return;
+  file.last = time;
+  for (const entry of file.waiting.splice(0)) entry.time = time;
+}
+
 // Kimi CLI: { timestamp, message: { type, payload } }, with a clock in seconds and a fraction.
-async function readLegacy(record, file, session, state, out) {
+function readLegacy(record, file, session, state, out) {
   let message = record.message;
   let own = file.typed;
+  const time = clock(record.timestamp, 1000);
+  seen(file, time);
   // A subagent's events are repeated in the session's log inside a wrapper. Since
-  // wire 1.6 the wrapper names the agent, and that agent's own log is read instead.
+  // wire 1.6 the wrapper names the agent, and that agent's own log is read instead
+  // when it is there.
   while (message?.type === 'SubagentEvent') {
-    if (hasId(message.payload?.agent_id)) return;
+    if (hasId(message.payload?.agent_id) && file.subagents.has(message.payload.agent_id)) return;
     own = false;
     message = message.payload?.event;
   }
   const payload = message?.payload;
   if (!payload || typeof payload !== 'object') return;
-  const time = Number.isFinite(record.timestamp) ? millis(Math.trunc(record.timestamp * 1000)) : null;
 
   if (message.type === 'StatusUpdate') {
-    if (payload.token_usage != null) {
-      await addReport({ usage: payload.token_usage, names: LEGACY, messageId: text(payload.message_id), time }, session, state, out);
-    }
+    if (payload.token_usage != null) report(file, { usage: payload.token_usage, names: LEGACY, messageId: text(payload.message_id), time });
     return;
   }
   // The streamed pieces of a call are merged into this one record before it is written.
@@ -113,16 +195,16 @@ const typedParts = parts => Array.isArray(parts)
   ? parts.filter(part => part?.type === 'text' && typeof part.text === 'string' && part.meta == null) : parts;
 
 // Kimi Code: { type, time, ... }, with a clock in milliseconds.
-async function readCode(record, file, session, state, out) {
-  const time = millis(record.time);
-  if (record.type === 'metadata') { file.created = record.created_at; return; }
+function readCode(record, file, session, state, out) {
+  const time = clock(record.time, 1);
+  seen(file, time);
+  if (record.type === 'metadata') { file.created = clock(record.created_at, 1); file.stamp = record.created_at; return; }
   if (record.type === 'usage.record') {
-    // Kimi Code now gives the other scopes to requests made outside a turn (compaction,
-    // prompt prediction), but ccusage found earlier builds writing the session's running
-    // total there, and the record does not say which it is. Only turn records are read.
-    if (record.usageScope !== 'turn' || record.usage == null) return;
-    await addReport({ usage: record.usage, names: TURN, time,
-      model: (text(record.model) ?? DEFAULT_MODEL).replace(/^kimi-code\//, '') }, session, state, out);
+    // A turn's requests are "turn"; compaction and other operations are
+    // "session", and next-prompt prediction "prediction". Each is a request.
+    if (record.usage == null) return;
+    report(file, { usage: record.usage, names: TURN, time, scope: record.usageScope,
+      model: (text(record.model) ?? DEFAULT_MODEL).replace(/^kimi-code\//, '') });
     return;
   }
   if (record.type === 'context.append_loop_event') {
@@ -142,7 +224,7 @@ async function readCode(record, file, session, state, out) {
     const id = hasId(record.promptId) ? record.promptId : hasId(record.messageId) ? record.messageId : record.promptIds?.[0];
     // A session imported from Kimi CLI is rebuilt from what the model was shown,
     // every record stamped with the one instant the log itself is dated.
-    if (!hasId(id) && record.turnId === undefined && record.time === file.created) return;
+    if (!hasId(id) && record.turnId === undefined && record.time === file.stamp) return;
     addThanks(typedParts(record.input), hasId(id) ? id : time, time, session, state, out);
     return;
   }
@@ -153,28 +235,29 @@ async function readCode(record, file, session, state, out) {
   }
 }
 
-async function scanWire(path, session, typed, state, out) {
+async function scanWire(path, session, typed, subagents, state, out) {
   let parsed = false;
   let recognised = false;
-  const file = { typed, turns: 0, created: undefined };
+  const file = { typed, subagents, turns: 0, created: null, stamp: undefined, last: null, reports: [], waiting: [] };
   for await (const record of records(path, out.diagnostics)) {
     parsed = true;
     if (typeof record?.type === 'string') {
       recognised = true;
-      await readCode(record, file, session, state, out);
+      readCode(record, file, session, state, out);
     } else if (typeof record?.message?.type === 'string') {
       recognised = true;
-      await readLegacy(record, file, session, state, out);
+      readLegacy(record, file, session, state, out);
     }
   }
   if (parsed && !recognised) out.diagnostics.unsupportedLogFiles++;
+  settleWire(file, session, state, out);
 }
 
 // Kimi CLI:  sessions/<group>/<session>/wire.jsonl, and since 1.25 each subagent's
 //            own log in sessions/<group>/<session>/subagents/<agent>/wire.jsonl
 // Kimi Code: sessions/<workspace>/<session>/agents/<agent>/wire.jsonl
 export async function scanKimi(root, out) {
-  const state = { thanked: new Set() };
+  const state = { thanked: new Set(), unsplit: [], mix: [], messages: new Set() };
   const base = join(root, 'sessions');
   const hasWire = entries => entries.some(entry => entry.isFile() && entry.name === WIRE);
   for (const group of await children(base, out.diagnostics)) {
@@ -185,14 +268,18 @@ export async function scanKimi(root, out) {
       const entries = await children(dir, out.diagnostics);
       // What a subagent of Kimi CLI is told comes from the model, never from the person.
       const wires = hasWire(entries) ? [[join(dir, WIRE), true]] : [];
+      const subagents = new Set();
       for (const [folder, typed] of [['agents', true], ['subagents', false]]) {
         if (!entries.some(entry => entry.isDirectory() && entry.name === folder)) continue;
         for (const agent of await children(join(dir, folder), out.diagnostics)) {
           const path = join(dir, folder, agent.name);
-          if (agent.isDirectory() && hasWire(await children(path, out.diagnostics))) wires.push([join(path, WIRE), typed]);
+          if (!agent.isDirectory() || !hasWire(await children(path, out.diagnostics))) continue;
+          wires.push([join(path, WIRE), typed]);
+          if (folder === 'subagents') subagents.add(agent.name);
         }
       }
-      for (const [path, typed] of wires) await scanWire(path, session.name, typed, state, out);
+      for (const [path, typed] of wires) await scanWire(path, session.name, typed, subagents, state, out);
     }
   }
+  settleTotals(state, out);
 }

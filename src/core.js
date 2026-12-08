@@ -32,12 +32,13 @@ export function claudeTokens(usage) {
   };
 }
 
+// Codex input normally includes its caches. A record whose caches exceed it
+// keeps them as separate buckets; a malformed count reads as zero.
 export function codexTokens(usage) {
-  const input = count(usage.input_tokens);
-  const cacheRead = count(usage.cached_input_tokens);
-  const cacheWrite = count(usage.cache_write_input_tokens);
-  if (cacheRead + cacheWrite > input) throw new Error('Invalid cache counts.');
-  return { input: input - cacheRead - cacheWrite, cacheRead, cacheWrite, output: count(usage.output_tokens) };
+  const read = value => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
+  const [input, cacheRead, cacheWrite, output] = [usage.input_tokens, usage.cached_input_tokens,
+    usage.cache_write_input_tokens, usage.output_tokens].map(read);
+  return { input: cacheRead + cacheWrite <= input ? input - cacheRead - cacheWrite : input, cacheRead, cacheWrite, output };
 }
 
 function publicName(value, maxLength) {
