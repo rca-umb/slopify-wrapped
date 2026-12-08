@@ -1,0 +1,141 @@
+Slopify Wrapped: instructions for AI agents
+============================================
+
+You are reading this because someone asked you to set up Slopify Wrapped for
+them or to make their Wrapped. This page tells you how to do both from a shell.
+
+What it is
+----------
+Slopify Wrapped is a command-line tool, `slopify-wrapped`, published on npm. It
+reads the usage logs that coding agents (Claude Code, Codex, Copilot, Gemini
+CLI, OpenCode and others) already keep on this machine, and turns the numbers
+into a year-in-review: total tokens, top agents and models, what the usage
+would have cost at API prices, and more, as a set of cards.
+
+It works offline and has no dependencies. It opens the logs read-only and
+keeps counts, dates and the names of models and tools. It never keeps prompts,
+replies, file paths or tool arguments, and it sends nothing anywhere.
+
+Before you start
+----------------
+It needs Node.js 22.13 or later. Check with:
+
+    node --version
+
+If Node is missing or older, tell the person and ask how they want to install
+or update it. Do not change their Node installation without asking.
+
+Install
+-------
+Either run it without installing:
+
+    npx slopify-wrapped --version
+
+or install the command for the person to use again later:
+
+    npm install --global slopify-wrapped
+
+Every command below is written as `slopify-wrapped ...`. If you did not
+install it, write `npx slopify-wrapped ...` instead.
+
+To see it work before touching any real logs, `slopify-wrapped demo` shows a
+Wrapped made from made-up data. It takes the same options as the real one.
+
+Make the Wrapped
+----------------
+The Wrapped is meant to be watched in a browser, as animated cards. Run by a
+person in their own terminal, plain `slopify-wrapped` scans the logs, opens the
+page in their browser and keeps serving it until they press Ctrl+C.
+
+Your shell is probably not an interactive terminal, and there the same command
+prints a text recap instead of opening the page. So choose what the person
+asked for:
+
+1. They want to watch their Wrapped. Start the page yourself:
+
+       slopify-wrapped --port 4173
+
+   Giving a port makes it serve the page from any shell, and it opens the
+   person's browser. The command does not exit: it serves the page until it is
+   stopped. Run it as a background process, read the address it prints (it
+   looks like http://127.0.0.1:4173/<random>/ and works on this machine only),
+   give that address to the person, and stop the process when they are done.
+   Add `--no-open` if you should not launch a browser, and pick another port if
+   4173 is taken. Or simply tell the person to run `slopify-wrapped` in their
+   own terminal, which needs none of this.
+
+2. They want the numbers in the conversation. Print the recap as text:
+
+       slopify-wrapped --terminal --no-animation
+
+   This prints every card's figures and exits. Without `--no-animation` it
+   pauses between cards, which only slows you down.
+
+3. They want an image to share. Save one card as an SVG file:
+
+       slopify-wrapped --share wrapped.svg --no-animation
+       slopify-wrapped --share cost.svg --card cost --no-animation
+
+   The default card is `summary`. The others are: tokens, agents, models,
+   cost, weekend, late-night, polite, rude, early-adopter, legacy-model, tools,
+   mcp, permissions, intro. It will not overwrite a file, so pick a name that
+   does not exist yet. The command also prints the text recap.
+
+4. They want the raw numbers. Write them as JSON:
+
+       slopify-wrapped export
+
+   This prints one JSON document to standard output; `slopify-wrapped export
+   stats.json` writes it to a new file instead. It holds usage records (agent,
+   model, time, token counts), tool-call records and activity records. It
+   holds no conversation text.
+
+Scanning years of logs can take a minute or more. Let it finish.
+
+Useful options
+--------------
+    --year 2026            The year to show. The default is the current year.
+    --timezone <IANA zone> The calendar to use, such as Europe/Berlin.
+                           The default is the system's.
+    --no-models            Hide model names (also --no-tools and --no-mcp for
+                           tool and MCP server names). Use these if the person
+                           wants to share a card without revealing them.
+
+If an agent keeps its logs somewhere unusual, point at them with its flag, for
+example `--claude-dir <path>` or `--codex-dir <path>`. `slopify-wrapped --help`
+lists every flag and the default locations are in the README (link below).
+Agents the person does not use are skipped without an error.
+
+More than one machine
+---------------------
+To combine machines, export on one and import on the other:
+
+    slopify-wrapped export work.json    (on the other machine)
+    slopify-wrapped import work.json    (on the machine where they view it)
+
+`slopify-wrapped reset --yes` removes everything that was imported. Run it only
+if the person asks, since it deletes the imported numbers.
+
+If something goes wrong
+-----------------------
+Errors are one line on standard error, starting with `slopify-wrapped:`, and
+the exit code is 1. Lines on standard error that do not start that way are
+warnings about log files it could not read; the Wrapped is still made from the
+rest. If the recap shows no usage, check the year, and check whether the
+person's agents keep their logs in a non-default place.
+
+Please keep to these
+--------------------
+- Do not read the agents' log files yourself to "help". They contain the
+  person's conversations. Slopify takes only the numbers out of them, and that
+  is the point of using it.
+- Do not upload, post or send the export, the recap or a card anywhere unless
+  the person asks you to. Sharing is their decision.
+- The totals are a floor: Slopify can only count what is still on the machine.
+  The README's "Known limitations" section says what may be missing. If the
+  person asks why a number looks low, point them there instead of guessing.
+
+More
+----
+Source, README and issues: https://github.com/rca-umb/slopify-wrapped
+Package: https://www.npmjs.com/package/slopify-wrapped

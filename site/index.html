@@ -33,9 +33,17 @@ main,footer{position:relative;z-index:2}
 main{padding:clamp(56px,9vw,120px) 0 0}
 .lede{margin:0 auto;max-width:min(700px,76vw);font-weight:900;font-size:clamp(32px,6vw,72px);line-height:1.04;letter-spacing:-.015em}
 .sub{margin:22px auto 0;max-width:min(560px,74vw);font-weight:700;font-size:clamp(16px,2.3vw,22px);line-height:1.32}
-.install{display:inline-flex;align-items:center;gap:16px;margin-top:clamp(34px,5vw,54px);padding:9px 9px 9px 28px;border:2px solid color-mix(in srgb,#cdec74 55%,transparent);border-radius:999px;background:#171717}
+.how{display:flex;gap:4px;width:max-content;margin:clamp(34px,5vw,54px) auto 0;padding:4px;border-radius:999px;background:#171717}
+.how input{position:absolute;opacity:0;pointer-events:none}
+.how label{height:36px;padding:0 18px;border-radius:999px;font-weight:700;font-size:15px;line-height:36px;cursor:pointer}
+.how input:checked+label{background:#cdec74;color:#121212}
+.how input:focus-visible+label{outline:3px solid #fff;outline-offset:3px}
+.install{display:inline-flex;align-items:center;gap:16px;margin-top:16px;padding:9px 9px 9px 28px;border:2px solid color-mix(in srgb,#cdec74 55%,transparent);border-radius:999px;background:#171717}
 .install code{font:600 clamp(15px,2.1vw,20px) ui-monospace,'SF Mono',Menlo,Consolas,monospace;white-space:nowrap}
 .install code::before{content:'$ ';opacity:.5}
+.install .ask{font:600 clamp(15px,2.1vw,20px)/1.2 ui-monospace,'SF Mono',Menlo,Consolas,monospace;white-space:nowrap;text-align:left}
+.ask,.fine.agent,main:has(#by-agent:checked) :is(.install code,.fine.hand){display:none}
+main:has(#by-agent:checked) :is(.ask,.fine.agent){display:block}
 button{font:inherit;font-weight:700;font-size:16px;border:0;border-radius:999px;padding:0 24px;height:48px;min-width:104px;cursor:pointer;color:#121212;background:#fff;transition:transform .15s}
 button:hover{transform:scale(1.05)}
 .fine{margin:18px auto 0;max-width:86vw;font-weight:500;font-size:15px;line-height:1.5;opacity:.8}
@@ -55,7 +63,7 @@ footer .links{display:flex;gap:22px;font-weight:800;letter-spacing:.04em;text-tr
 footer .links a{text-decoration:none}
 footer .links a:hover{text-decoration:underline}
 footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
-@media (max-width:520px){.install{flex-direction:column;gap:14px;padding:20px 18px 18px;border-radius:26px;width:calc(100% - 32px)}.install button{width:100%}.chip span{display:none}.chip .logo{margin:0 -6px}}
+@media (max-width:520px){.install{flex-direction:column;gap:14px;padding:20px 18px 18px;border-radius:26px;width:calc(100% - 32px)}.install button{width:100%}.install .ask{white-space:normal;text-align:center;overflow-wrap:anywhere}.chip span{display:none}.chip .logo{margin:0 -6px}}
 @media (prefers-reduced-motion:reduce){.hero .blob{animation:none}button,.chip{transition:none}}
 </style>
 </head>
@@ -86,8 +94,10 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
 <main>
 <p class="lede wide">Your AI coding year, wrapped.</p>
 <p class="sub wide">Slopify reads the logs your coding agents already keep and turns the year into cards you can share.</p>
-<div class="install"><code id="command">npm install -g slopify-wrapped</code><button type="button" id="copy">Copy</button></div>
-<p class="fine">Then run <code>slopify-wrapped</code>. Needs Node.js 22.13 or later.<br>Just looking? <code>npx slopify-wrapped demo</code> plays a made-up year.</p>
+<div class="how" role="radiogroup" aria-label="Who installs it"><input type="radio" name="how" id="by-hand" checked><label for="by-hand">Terminal</label><input type="radio" name="how" id="by-agent"><label for="by-agent">Agent</label></div>
+<div class="install"><code id="command">npm install -g slopify-wrapped</code><span class="ask" id="ask" data-copy="Read https://slopifywrapped.dev/agents.txt and make my Slopify Wrapped.">Read slopifywrapped.dev/agents.txt<br>and make my Wrapped</span><button type="button" id="copy">Copy</button></div>
+<p class="fine hand">Then run <code>slopify-wrapped</code>. Needs Node.js 22.13 or later.<br>Just looking? <code>npx slopify-wrapped demo</code> plays a made-up year.</p>
+<p class="fine agent">Paste this into your coding agent and it will do the rest.<br>It follows <a href="/agents.txt">agents.txt</a>, which you can read too.</p>
 <dl class="stats">
 <div><dt>Coding agents</dt><dd class="wide">17</dd></div>
 <div><dt>Network calls</dt><dd class="wide">0</dd></div>
@@ -264,13 +274,14 @@ footer small{flex-basis:100%;font-size:13px;font-weight:500;opacity:.7}
     .observe(heat.nextElementSibling);
 
   const button = document.getElementById('copy');
-  const command = document.getElementById('command');
   button.addEventListener('click', async () => {
+    // Whichever the switch is showing: the command, or the words to give an agent.
+    const shown = document.getElementById(document.getElementById('by-agent').checked ? 'ask' : 'command');
     try {
-      await navigator.clipboard.writeText(command.textContent);
+      await navigator.clipboard.writeText(shown.dataset.copy ?? shown.textContent);
       button.textContent = 'Copied';
     } catch {
-      getSelection().selectAllChildren(command);
+      getSelection().selectAllChildren(shown);
       button.textContent = 'Selected';
     }
     setTimeout(() => { button.textContent = 'Copy'; }, 1600);
