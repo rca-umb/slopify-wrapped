@@ -7,7 +7,7 @@ import { addActivity, addUsage, addTool, children, files, hasId, records } from 
 // Agent mode sends its instructions and every tool's schema with each call:
 // 16 recorded calls on one developer's machine averaged 25,140 prompt and
 // 1,845 output tokens, and most single-round prompts ran 15,000 to 32,000.
-export const TYPICAL_COPILOT_CALL = { input: 25_000, output: 1_800 };
+const TYPICAL_COPILOT_CALL = { input: 25_000, output: 1_800 };
 
 // Stable, Insiders and VSCodium keep chats in the same layout under their own
 // folder. A window with no folder open keeps its chats in global storage.

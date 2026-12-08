@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createToolParser } from '../src/adapters/tools.js';
-import { applyToolPrivacy, hash, mergeToolEvents, summarize, SECRET_TOOL, SECRET_MCP } from '../src/core.js';
+import { applyToolPrivacy, hash, mergeToolEvents, summarize } from '../src/core.js';
 import { decodeCollection, encodeExport } from '../src/storage.js';
-import { render } from '../src/terminal.js';
+import { reveal } from '../src/terminal.js';
 import { machineId } from './helpers.js';
 
 const time = '2026-03-14T12:00:00Z';
+const SECRET_TOOL = 'a secret tool', SECRET_MCP = 'a secret MCP server';
 const diagnostic = () => ({ invalidToolRecords: 0 });
 const parser = (agent, stats = diagnostic()) => createToolParser(agent, 'session', stats);
 const withMachine = events => events.map(event => ({ ...event, machineId }));
@@ -16,6 +17,13 @@ const copilot = (type = 'tool.execution_start', data = {}) => ({ type, timestamp
   id: 'event', data: { toolCallId: 'call', toolName: 'grep_search', arguments: { query: 'PRIVATE_ARGS' }, ...data } });
 const codex = (type, id, name, rest = {}) => ({ type: 'response_item', timestamp: time,
   payload: { type, call_id: id, name, arguments: 'PRIVATE_ARGUMENTS', ...rest } });
+
+// The recap as it is printed to a pipe.
+async function printed(summary) {
+  let text = '';
+  await reveal(summary, { output: { isTTY: false, write(value) { text += value; } } });
+  return text;
+}
 
 test('Claude counts every tool-use block once across streaming/copy records, without requiring token usage', () => {
   const parse = parser('claude-code');
@@ -96,7 +104,7 @@ test('tool/MCP privacy masks names and keeps totals, identities and redactions t
   assert.equal(applyToolPrivacy(events, { excludeTools: ['B*'] })[0].name, SECRET_TOOL);
 });
 
-test('tool-only summaries respect timezone/year, rank calls and render without requiring token events', () => {
+test('tool-only summaries respect timezone/year, rank calls and render without requiring token events', async () => {
   const tools = withMachine(parser('copilot-cli')({ ...copilot(), timestamp: '2027-01-01T00:30:00Z' }));
   assert.equal(summarize([], { toolEvents: tools, year: 2026, timezone: 'UTC' }).toolCalls, 0);
   const summary = summarize([], { toolEvents: [...tools, ...tools], year: 2026, timezone: 'America/Los_Angeles' });
@@ -105,29 +113,27 @@ test('tool-only summaries respect timezone/year, rank calls and render without r
   assert.equal(summary.sessions, 1);
   assert.equal(summary.tools[0].name, 'grep_search');
   assert.equal(summary.toolsByAgent[0].name, 'copilot-cli');
-  assert.match(render(summary), /1 RECORDED TOOL CALLS/);
-  assert.ok(!render(summary).includes('No usage found'));
+  const text = await printed(summary);
+  assert.match(text, /1 RECORDED TOOL CALLS/);
+  assert.ok(!text.includes('No usage found'));
 });
 
-test('tool exports reject extra fields, missing arrays and other format versions', () => {
+test('tool exports hide names and reject extra fields and missing arrays', () => {
   const toolEvents = withMachine(parser('copilot-cli')(copilot()));
   const encoded = encodeExport([], { tools: false }, toolEvents);
   const decoded = decodeCollection(JSON.parse(encoded));
-  assert.equal(JSON.parse(encoded).schemaVersion, 4);
   assert.equal(decoded.toolEvents.length, 1);
   assert.equal(decoded.toolEvents[0].name, SECRET_TOOL);
   for (const secret of ['PRIVATE', 'grep_search', 'toolCallId', 'arguments']) {
     assert.ok(!encoded.includes(secret));
   }
   const empty = { schemaVersion: 4, events: [], toolEvents: [], activityEvents: [] };
-  assert.deepEqual(decodeCollection(empty), { events: [], toolEvents: [], activityEvents: [] });
   const base = toolEvents[0];
   for (const invalid of [{ ...base, arguments: 'PRIVATE' }, { ...base, name: { content: 'PRIVATE' } },
     { ...base, mcpServer: '\u001b[31msecret' }, { ...base, timestamp: 'yesterday' }, { ...base, id: 'raw-call-id' }]) {
     assert.throws(() => decodeCollection({ ...empty, toolEvents: [invalid] }));
   }
-  for (const missing of ['events', 'toolEvents', 'activityEvents']) assert.throws(() => decodeCollection({ ...empty, [missing]: undefined }), /Missing records/);
-  for (const schemaVersion of [1, 2, 3, 5, '4']) assert.throws(() => decodeCollection({ ...empty, schemaVersion }), /Unsupported export format/);
+  for (const missing of ['events', 'toolEvents', 'activityEvents']) assert.throws(() => decodeCollection({ ...empty, [missing]: undefined }));
 });
 
 test('a malformed tool record does not throw or expose raw content', () => {

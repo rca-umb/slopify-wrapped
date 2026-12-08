@@ -30,7 +30,7 @@ const zero = () => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
 
 // KIMI_DATA_DIR is one directory or a comma-separated list. Kimi CLI keeps its
 // data in ~/.kimi and Kimi Code in ~/.kimi-code.
-export function kimiRoots(home, env = {}) {
+export function kimiRoots(home, env) {
   const configured = (typeof env.KIMI_DATA_DIR === 'string' ? env.KIMI_DATA_DIR : '').split(',')
     .map(path => path.trim()).filter(Boolean)
     .map(path => path === '~' ? home : path.startsWith('~/') ? join(home, path.slice(2)) : path);

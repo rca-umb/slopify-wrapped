@@ -35,7 +35,7 @@ export function createCodexLineage() {
         const child = file.rows.slice(0, file.ownStart);
         const parent = byId.get(file.parent);
         if (!parent) {
-          if (child.length || file.auxiliary.size) diagnostics.unresolvedForks = (diagnostics.unresolvedForks ?? 0) + 1;
+          if (child.length || file.auxiliary.size) diagnostics.unresolvedForks++;
           continue;
         }
         // Native call and turn IDs survive replay even when timestamps change.
@@ -75,7 +75,7 @@ export function createCodexLineage() {
         // remove it when its timestamp also matches the source or the fork instant.
         if (length === 1 && child[0].time !== file.forkedAt
           && child[0].time !== source.time && !(child[0].response && child[0].response === source.response)) {
-          diagnostics.unresolvedForks = (diagnostics.unresolvedForks ?? 0) + 1;
+          diagnostics.unresolvedForks++;
           continue;
         }
         for (const row of child.slice(0, length)) inherited.add(row.id);
@@ -117,7 +117,7 @@ const delta = (cumulative, previous) => Object.fromEntries(TOKEN_KEYS.map(key =>
 export function createCodexParser(fallbackSession, diagnostics, lineage) {
   const file = { id: fallbackSession, name: fallbackSession, rows: [], auxiliary: new Map(), ownStart: Infinity,
     foreign: [], counter: 0, produced: 0 };
-  lineage?.register(file);
+  lineage.register(file);
   let model;
   let tier;
   let previous = zero();
@@ -182,7 +182,7 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
           file.foreign.push({ owner, event: { ...makeEvent({ agent: 'codex', session: owner, model: info.model ?? model, time, tokens,
             identity: callIdentity(owner, responseId, time, rawTotal, rawLast) }),
           ...pricingFields('codex', last ? rawLast : {}, { service_tier: info.service_tier ?? tier }) } });
-        } catch { diagnostics.invalidRecords = (diagnostics.invalidRecords ?? 0) + 1; }
+        } catch { diagnostics.invalidRecords++; }
       }
       if (cumulative) previous = cumulative;
       foreignMirror = foreign ? { last, cumulative } : null;
@@ -222,7 +222,7 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
     const event = makeEvent({ agent: 'codex', session: file.id, identity: callIdentity(file.id, responseId, time, rawTotal, rawLast),
       model: info.model ?? model, time, tokens });
     file.produced += total(tokens);
-    if (lineage) file.rows.push({ key: hash(last ?? tokens), response: responseId || null, time: event.timestamp, id: event.id });
+    file.rows.push({ key: hash(last ?? tokens), response: responseId || null, time: event.timestamp, id: event.id });
     const matched = last && sameTokens(last, tokens);
     const pricingUsage = matched ? rawLast : {};
     const serviceTier = !matched && tokens.cacheWrite > 0 ? 'unknown' : info.service_tier ?? info.serviceTier ?? tier;
@@ -231,7 +231,6 @@ export function createCodexParser(fallbackSession, diagnostics, lineage) {
 
   let turnId;
   parse.observeAuxiliary = (record, activities = [], tools = []) => {
-    if (!lineage) return;
     const payload = record?.payload;
     if (record?.type === 'session_meta') turnId = null;
     if (payload?.turn_id) turnId = payload.turn_id;

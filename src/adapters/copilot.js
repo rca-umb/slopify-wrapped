@@ -7,7 +7,7 @@ const MAX_REQUESTS = 100_000;
 // What one request reads when no finished stretch anywhere in the scan says:
 // the per-request average of 590 Copilot CLI requests (uncached input, cache
 // reads and cache writes).
-export const FALLBACK_REQUEST = { input: 1_500, cacheRead: 57_000, cacheWrite: 900 };
+const FALLBACK_REQUEST = { input: 1_500, cacheRead: 57_000, cacheWrite: 900 };
 
 const nonempty = value => typeof value === 'string' && value.trim().length > 0;
 const valid = value => Number.isSafeInteger(value) && value >= 0;
@@ -26,7 +26,7 @@ function split(tokens, parts) {
 // What `claimed` holds beyond `have`. The amount is the difference of the
 // totals; it is placed in the kinds of token where `claimed` is larger, so
 // that two sources which file the same tokens under different kinds agree.
-export function beyond(claimed, have) {
+function beyond(claimed, have) {
   const amount = total(claimed) - total(have);
   if (amount <= 0) return zero();
   const gaps = Object.fromEntries(TOKEN_KEYS.map(key => [key, Math.max(0, claimed[key] - have[key])]));
@@ -40,7 +40,7 @@ export function beyond(claimed, have) {
 // Copilot's input normally includes both cache buckets and its output includes
 // reasoning. A record that cannot fit that layout keeps them as separate
 // buckets. A malformed count reads as zero; a record with no count is invalid.
-export function copilotTokens(usage) {
+function copilotTokens(usage) {
   if (!object(usage) || !['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'].some(name => valid(usage[name]))) {
     throw new Error('Missing Copilot token counts.');
   }
@@ -134,7 +134,7 @@ function learn(ledger, model, tokens, requests) {
 // - A stretch that ends without a summary (killed, crashed, still running) and
 //   has no per-call records is counted from its replies once the scan has seen
 //   every log: see copilotEstimates.
-export function createCopilotParser(fallbackSession, ledger = createCopilotLedger()) {
+export function createCopilotParser(fallbackSession, ledger) {
   let session = fallbackSession;
   let model;
   let start;
@@ -299,7 +299,7 @@ export function createCopilotParser(fallbackSession, ledger = createCopilotLedge
 // its replies: each reply's own output, and for the prompt side what one
 // request of that model averaged in the scan's finished stretches, else what
 // one request of any model averaged, else FALLBACK_REQUEST.
-export function copilotEstimates(ledger) {
+function copilotEstimates(ledger) {
   const pooled = [...ledger.requests.values()].reduce((sum, known) =>
     ({ requests: sum.requests + known.requests, tokens: add(sum.tokens, known.tokens) }), { requests: 0, tokens: zero() });
   const average = name => {
@@ -351,7 +351,7 @@ export function copilotUsage(rows, ledger, databaseEvents = [], { machineId, dia
   return [...calls, ...derived, ...added];
 }
 
-export function copilotDatabaseEvent(row, name = createCallNames()) {
+export function copilotDatabaseEvent(row, name) {
   if (!nonempty(row.session_id)) throw new Error('Missing Copilot session identity.');
   // SQLite CURRENT_TIMESTAMP is UTC but omits a timezone suffix.
   let time = row.created_at;

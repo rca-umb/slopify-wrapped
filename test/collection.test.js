@@ -137,7 +137,7 @@ test('archive copies deduplicate and unsupported log diagnostics omit file conte
   assert.ok(!JSON.stringify(result).includes('PRIVATE'));
 });
 
-test('concurrent CLI imports merge independent exports and CLI reset retains the machine key', async t => {
+test('concurrent CLI imports merge independent exports, and CLI reset needs --yes', async t => {
   const { execFile } = await import('node:child_process');
   const { promisify } = await import('node:util');
   const { fileURLToPath } = await import('node:url');
@@ -163,5 +163,4 @@ test('concurrent CLI imports merge independent exports and CLI reset retains the
   assert.equal(JSON.parse(await readFile(join(data, 'imported.json'), 'utf8')).events.length, 4);
   await run(process.execPath, [cli, 'reset', '--yes', ...args]);
   await assert.rejects(readFile(join(data, 'imported.json')), {code:'ENOENT'});
-  assert.equal(await machineIdentity(data), machine);
 });

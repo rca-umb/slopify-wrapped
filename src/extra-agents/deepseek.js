@@ -28,7 +28,7 @@ const sum = tokens => tokens.input + tokens.cacheRead + tokens.cacheWrite + toke
 const add = (into, tokens) => { for (const key in into) into[key] += tokens[key]; return into; };
 
 // DSH_HOME lists harness homes separated by commas and replaces the default.
-export function deepSeekRoots(home, env = {}) {
+export function deepSeekRoots(home, env) {
   const listed = (env.DSH_HOME ?? '').split(',').map(entry => entry.trim()).filter(Boolean)
     .map(entry => entry === '~' ? home : entry.startsWith('~/') ? join(home, entry.slice(2)) : entry);
   return listed.length ? [...new Set(listed)] : [join(home, '.dsh')];

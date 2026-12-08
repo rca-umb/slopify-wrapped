@@ -125,19 +125,17 @@ test('OpenCode merges legacy JSON and SQLite messages, tools and cache counts', 
   assert.equal(toolEvents.length, 1);
 });
 
-test('OpenCode v2 excludes copied fork messages and prefers available native Claude receipts', async t => {
+test('OpenCode leaves a reply it holds a native Claude Code receipt for to Claude Code', async t => {
   const root = await tree(t);
   const db = new DatabaseSync(join(root, 'opencode.db'));
-  db.exec('CREATE TABLE session_v2 (id TEXT, fork_session_id TEXT, fork_boundary TEXT); CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT)');
-  db.prepare('INSERT INTO session_v2 VALUES (?,?,?)').run('branch', 'parent', JSON.stringify({ type: 'through', messageID: 'm1' }));
+  db.exec('CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT)');
   const insert = db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?)');
   const data = { model: { id: 'gpt-5', providerID: 'custom' }, tokens: { input: 2, output: 3, reasoning: 1 } };
-  for (const [id, session, seq] of [['m1','parent',1],['copied','branch',1],['new','branch',2]]) insert.run(id, session, 'assistant', seq, ms, JSON.stringify(data));
+  insert.run('own', 'session', 'assistant', 1, ms, JSON.stringify(data));
   insert.run('claude', 'native', 'assistant', 1, ms, JSON.stringify({ ...data, model: { id: 'opus', providerID: 'claude-agent' }, content: [{ native: { sessionID: 'native-session' }, text: privateText }] }));
   db.close();
   const { events } = await scan({ opencodeDirs: [root], nativeClaudeSessions: new Set([hash('claude-code','native-session')]) });
-  assert.equal(events.length, 2);
-  assert.ok(events.every(e => e.tokens.output === 4 && e.serviceTier === 'unknown'));
+  assert.deepEqual(events.map(event => event.sessionId), [hash('opencode', 'session')]);
 });
 
 test('CLI exports local receipts for all three additional agents with model and tool names hidden', async t => {

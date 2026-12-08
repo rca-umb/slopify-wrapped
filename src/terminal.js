@@ -81,10 +81,6 @@ function formatPage(page, color) {
   return `\n  ${title}\n${page.lines.map(line => `  ${line}\n`).join('')}`;
 }
 
-export function render(summary) {
-  return chapters(summary).map(page => formatPage(page, false)).join('');
-}
-
 export async function reveal(summary, { animate = true, output = process.stdout } = {}) {
   const interactive = output.isTTY && process.env.TERM !== 'dumb' && !process.env.CI;
   const color = interactive && process.env.NO_COLOR === undefined;

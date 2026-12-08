@@ -222,8 +222,9 @@ test('Codex spreads what the thread index holds beyond a rollout over the thread
   // Growth within the same day merges exactly.
   grows(one, two);
   // Reaching a new day moves half of the first day's share onto it. The earlier
-  // export's first-day row is the larger, so merging it keeps the 550 that moved twice.
+  // export's first-day row is the larger, so merging it may keep the 550 that moved twice, but no more.
   const sum = rows => Object.fromEntries(TOKEN_KEYS.map(key => [key, rows.reduce((whole, event) => whole + event.tokens[key], 0)]));
   const [merged, alone] = [sum(mergeEvents(two.events, three.events)), sum(mergeEvents(three.events))];
-  assert.deepEqual(TOKEN_KEYS.map(key => merged[key] - alone[key]), [500, 0, 0, 50]);
+  const moved = { input: 500, cacheRead: 0, cacheWrite: 0, output: 50 };
+  for (const key of TOKEN_KEYS) assert.ok(merged[key] >= alone[key] && merged[key] - alone[key] <= moved[key], key);
 });

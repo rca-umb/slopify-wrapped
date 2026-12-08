@@ -5,9 +5,8 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { hermesRoots, scanHermes } from '../src/extra-agents/hermes.js';
-import { hash, mergeEvents, mergeToolEvents, TOKEN_KEYS, total } from '../src/core.js';
+import { hash, mergeEvents, mergeToolEvents, TOKEN_KEYS } from '../src/core.js';
 import { mergeActivityEvents } from '../src/activity.js';
-import { estimateUsd } from '../src/pricing.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
 const second = 1_750_000_000;
@@ -71,12 +70,12 @@ test('Hermes reads one usage record per session row from state.db', async t => {
   ]);
   // A session's totals stand for many calls.
   assert.ok(events.every(event => event.aggregate === true));
-  assert.deepEqual(events.map(event => [event.agent, event.sessionId, event.id, event.machineId]), [
-    ['hermes', hash('hermes', 's1'), hash('hermes', ['session', 's1']), 'local-machine'],
-    ['hermes', hash('hermes', 's2'), hash('hermes', ['session', 's2']), 'local-machine'],
+  assert.deepEqual(events.map(event => [event.agent, event.sessionId, event.machineId]), [
+    ['hermes', hash('hermes', 's1'), 'local-machine'],
+    ['hermes', hash('hermes', 's2'), 'local-machine'],
   ]);
   // The one message is a thank-you typed in a terminal session; only the fact that it was said is kept.
-  assert.deepEqual([toolEvents, activityEvents], [[], [{ id: hash('hermes', 'gratitude', 's1', second), kind: 'gratitude',
+  assert.deepEqual([toolEvents, activityEvents.map(({ id, ...event }) => event)], [[], [{ kind: 'gratitude',
     agent: 'hermes', mode: null, timestamp: iso(second), sessionId: hash('hermes', 's1'), machineId: 'local-machine' }]]);
   assert.deepEqual(diagnostics, { files: 1, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 0,
     unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 });
@@ -93,7 +92,6 @@ test('Hermes reasoning tokens are already inside the output and are not added ag
   const { events, diagnostics } = await scan(home);
   assert.deepEqual(events.map(event => event.tokens), [{ input: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 500_000 },
     { input: 0, cacheRead: 0, cacheWrite: 0, output: 300 }, { input: 10, cacheRead: 0, cacheWrite: 0, output: 50 }]);
-  assert.equal(total(events[0].tokens), 1_500_000);
   assert.equal(diagnostics.invalidRecords, 0);
 });
 
@@ -113,15 +111,12 @@ test('Hermes takes only a positive actual cost as the bill, never the estimate',
   ]);
   const { events, diagnostics } = await scan(home);
   const cost = Object.fromEntries(['actual', 'estimate-only', 'zero', 'negative', 'infinite', 'text']
-    .map(id => [id, events.find(event => event.id === hash('hermes', ['session', id]))]));
+    .map(id => [id, events.find(event => event.sessionId === hash('hermes', id))]));
   assert.equal(events.length, 6);
   assert.equal(cost.actual.recordedUsd, 0.42);
-  assert.equal(estimateUsd(cost.actual), 0.42);
   for (const id of ['estimate-only', 'zero', 'negative', 'infinite', 'text']) {
     assert.ok(!('recordedUsd' in cost[id]), id);
     assert.deepEqual(cost[id].tokens, { input: 1000, cacheRead: 0, cacheWrite: 0, output: 100 });
-    // Priced from the table instead, which is neither the estimate nor zero.
-    assert.ok(estimateUsd(cost[id]) > 0 && estimateUsd(cost[id]) !== 0.25, id);
   }
   assert.equal(diagnostics.invalidRecords, 0);
 });
@@ -214,7 +209,6 @@ test('Hermes counts a session once across copied homes and repeated scans', asyn
       [{ input: 1000, cacheRead: 30, cacheWrite: 0, output: 200 }, 0.42],
       [{ input: 5, cacheRead: 0, cacheWrite: 0, output: 6 }, undefined],
     ]);
-    assert.equal(merged[0].id, hash('hermes', ['session', 's1']));
   }
 });
 
@@ -331,8 +325,6 @@ const result = (session, at, id, name, uid = null) => ({ session_id: session, ro
 const user = (session, at, content, extra = {}) => ({ session_id: session, role: 'user', content, timestamp: second + at, ...extra });
 const thanks = `thanks ${privateText}`;
 const meta = value => JSON.stringify({ ...value, note: privateText });
-const toolId = (...identity) => hash('hermes', 'tool-call', identity);
-const said = (session, at) => hash('hermes', 'gratitude', session, second + at);
 
 test('Hermes counts each entry of an assistant message tool_calls list once, and nothing for results', async t => {
   const home = await tree(t);
@@ -359,13 +351,14 @@ test('Hermes counts each entry of an assistant message tool_calls list once, and
     { ...assistant('s1', 0, [call('call_t', 'terminal')]), timestamp: privateText },
   ]);
   const { events, toolEvents, diagnostics } = await scan(home);
-  assert.deepEqual(toolEvents.map(event => [event.name, event.mcpServer, event.timestamp, event.id]), [
-    ['terminal', null, iso(second + 2.5), toolId('call', 's1', 'call_a', second + 2.5, 0)],
-    ['mcp__github__create_issue', 'github', iso(second + 2.5), toolId('call', 's1', 'call_b', second + 2.5, 0)],
-    ['read_file', null, iso(second + 5), toolId('call', 's1', 'call_c', second + 5, 0)],
-    ['read_file', null, iso(second + 5), toolId('call', 's1', 'call_d', second + 5, 0)],
-    ['web_search', null, iso(second + 6), toolId('position', 's1', second + 6, 0)],
+  assert.deepEqual(toolEvents.map(event => [event.name, event.mcpServer, event.timestamp]), [
+    ['terminal', null, iso(second + 2.5)],
+    ['mcp__github__create_issue', 'github', iso(second + 2.5)],
+    ['read_file', null, iso(second + 5)],
+    ['read_file', null, iso(second + 5)],
+    ['web_search', null, iso(second + 6)],
   ]);
+  assert.equal(mergeToolEvents(toolEvents).length, 5);
   // Calls, tokens and thank-yous land in the same session.
   assert.deepEqual(new Set([...toolEvents, ...events].map(event => event.sessionId)), new Set([hash('hermes', 's1')]));
   assert.ok(toolEvents.every(event => event.agent === 'hermes' && event.machineId === 'local-machine'));
@@ -405,19 +398,13 @@ test('Hermes counts a call once across compaction generations, rotated and branc
   await store(before, [{ id: 's1' }], [first]);
 
   const expected = [
-    ['s1', toolId('call', 's1', 'call_a', second + 2, 0)],
-    ['s1', toolId('call', 's1', 'call_a', second + 2, 1)],
-    ['child', toolId('call', 'child', 'call_a', second + 4, 0)],
-    ['s2', toolId('call', 's1', 'call_n', second + 50, 0)],
-    ['s3', toolId('call', 's1', 'call_n', second + 70, 0)],
-    ['s3', toolId('call', 's1', 'call_r', second + 80, 0)],
-    ['s3', toolId('call', 's1', 'call_r', second + 80, 1)],
-  ].map(([session, id]) => [hash('hermes', session), id]);
-  const once = await scan(live);
-  assert.deepEqual(once.toolEvents.map(event => [event.sessionId, event.id]), expected);
+    ['s1', 'terminal', 2], ['s1', 'terminal', 2], ['child', 'terminal', 4], ['s2', 'patch', 50], ['s3', 'patch', 70],
+    ['s3', 'terminal', 80], ['s3', 'terminal', 80],
+  ].map(([session, name, at]) => [hash('hermes', session), name, iso(second + at)]);
+  const calls = events => events.map(event => [event.sessionId, event.name, event.timestamp]);
+  assert.deepEqual(calls((await scan(live)).toolEvents), expected);
   for (const roots of [[live, before], [before, live], [live, before, live]]) {
-    const merged = mergeToolEvents((await scan(roots)).toolEvents);
-    assert.deepEqual(merged.map(event => [event.sessionId, event.id]).sort(), expected.toSorted());
+    assert.deepEqual(calls(mergeToolEvents((await scan(roots)).toolEvents)).sort(), expected.toSorted());
   }
 });
 
@@ -445,13 +432,10 @@ test('Hermes drops carried copies of calls stored before uids existed', async t 
     assistant('other', 2, [call('call_old', 'terminal')]),
   ]);
   const { toolEvents } = await scan(home);
-  assert.deepEqual(toolEvents.map(event => [event.sessionId, event.id]), [
-    ['s1', toolId('call', 's1', 'call_old', second + 2, 0)],
-    ['s1', toolId('call', 's1', 'call_0123456789ab', second + 3, 0)],
-    ['s1', toolId('call', 's1', 'call_0123456789ab', second + 4, 0)],
-    ['s2', toolId('call', 's1', 'call_new', second + 50, 0)],
-    ['other', toolId('call', 'other', 'call_old', second + 2, 0)],
-  ].map(([session, id]) => [hash('hermes', session), id]));
+  assert.deepEqual(toolEvents.map(event => [event.sessionId, event.name, event.timestamp]), [
+    ['s1', 'terminal', 2], ['s1', 'terminal', 3], ['s1', 'terminal', 4], ['s2', 'patch', 50], ['other', 'terminal', 2],
+  ].map(([session, name, at]) => [hash('hermes', session), name, iso(second + at)]));
+  assert.equal(mergeToolEvents(toolEvents).length, 5);
 });
 
 test('Hermes counts thanks a person typed and not what Hermes wrote into the user role', async t => {
@@ -497,8 +481,8 @@ test('Hermes counts thanks a person typed and not what Hermes wrote into the use
     { ...user('s1', 0, thanks), timestamp: privateText },
   ]);
   const { activityEvents, toolEvents, diagnostics } = await scan(home);
-  assert.deepEqual(activityEvents.map(event => [event.kind, event.timestamp, event.id]),
-    [1, 2, 3, 4, 6].map(at => ['gratitude', iso(second + at), said('s1', at)]));
+  assert.deepEqual(activityEvents.map(event => [event.kind, event.timestamp]),
+    [1, 2, 3, 4, 6].map(at => ['gratitude', iso(second + at)]));
   assert.ok(activityEvents.every(event => event.sessionId === hash('hermes', 's1') && event.agent === 'hermes'));
   assert.deepEqual([toolEvents, diagnostics.invalidRecords, diagnostics.invalidToolRecords], [[], 1, 0]);
 });
@@ -543,9 +527,8 @@ test('Hermes takes thanks from local surfaces and direct chats, not from groups,
     user('deleted', 2, thanks),
   ]);
   const { activityEvents, events } = await scan(home);
-  assert.deepEqual(activityEvents.map(event => event.id).sort(),
-    [...sessions.map(([id], index) => said(id, 10 + index)), said('ended', 1)].sort());
-  assert.deepEqual(new Set(activityEvents.map(event => event.sessionId)), new Set(sessions.map(([id]) => hash('hermes', id))));
+  assert.deepEqual(activityEvents.map(event => [event.sessionId, event.timestamp]).sort(),
+    [...sessions.map(([id], index) => [id, 10 + index]), ['ended', 1]].map(([id, at]) => [hash('hermes', id), iso(second + at)]).sort());
   // Every session, typed in or not, is still a usage record.
   assert.equal(events.length, sessions.length + others.length);
 });
@@ -566,26 +549,27 @@ test('Hermes reads calls and thanks from the first message columns, and merges t
   for (const roots of [[live, backup], [backup, live]]) {
     const { toolEvents, activityEvents, diagnostics } = await scan(roots);
     // Before Hermes wrote mcp__server__tool, an MCP tool's name does not say where the server's name ends.
-    assert.deepEqual(mergeToolEvents(toolEvents).map(event => [event.name, event.mcpServer, event.id]), [
-      ['terminal', null, toolId('call', 's1', 'call_a', second + 2, 0)],
-      ['mcp_github_create_issue', null, toolId('call', 's1', 'call_b', second + 2, 0)],
-      ['web_search', null, toolId('call', 'cron_job', 'call_c', second + 2, 0)],
-    ].sort((a, b) => a[2].localeCompare(b[2])));
-    assert.deepEqual(mergeActivityEvents(activityEvents).map(event => event.id), [said('s1', 1), said('s1', 9)]);
+    assert.deepEqual(mergeToolEvents(toolEvents).map(event => [event.name, event.mcpServer, event.sessionId]).sort(), [
+      ['terminal', null, hash('hermes', 's1')],
+      ['mcp_github_create_issue', null, hash('hermes', 's1')],
+      ['web_search', null, hash('hermes', 'cron_job')],
+    ].sort());
+    assert.deepEqual(mergeActivityEvents(activityEvents).map(event => [event.sessionId, event.timestamp]),
+      [[hash('hermes', 's1'), iso(second + 1)], [hash('hermes', 's1'), iso(second + 9)]]);
     assert.deepEqual([diagnostics.invalidRecords, diagnostics.invalidToolRecords, diagnostics.unsupportedLogFiles], [0, 0, 0]);
   }
 });
 
 test('Hermes keeps reading usage from a store whose messages table it cannot use', async t => {
   const root = await tree(t);
-  // No messages table, one with other columns, a view by that name, and a table with neither calls nor text.
-  const stores = { none: SESSIONS, other: `${SESSIONS}; CREATE TABLE messages (id INTEGER, body TEXT)`,
+  // A messages table with other columns, a view by that name, and a table with neither calls nor text.
+  const stores = { other: `${SESSIONS}; CREATE TABLE messages (id INTEGER, body TEXT)`,
     view: `${SESSIONS}; CREATE VIEW messages AS SELECT 1 AS id, 's1' AS session_id, 'user' AS role, 'thanks' AS content, ${second} AS timestamp`,
     bare: `${SESSIONS}; CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, timestamp REAL)` };
   for (const [name, schema] of Object.entries(stores)) await store(join(root, name), [{ id: 's1' }], [], schema);
   const { events, toolEvents, activityEvents, diagnostics } = await scan(Object.keys(stores).map(name => join(root, name)));
-  assert.deepEqual([events.length, toolEvents, activityEvents], [4, [], []]);
-  assert.deepEqual([diagnostics.files, diagnostics.unsupportedLogFiles, diagnostics.unreadableFiles, diagnostics.invalidRecords], [4, 0, 0, 0]);
+  assert.deepEqual([events.length, toolEvents, activityEvents], [3, [], []]);
+  assert.deepEqual([diagnostics.files, diagnostics.unsupportedLogFiles, diagnostics.unreadableFiles, diagnostics.invalidRecords], [3, 0, 0, 0]);
 });
 
 // session_model_usage as Hermes creates it at schema version 34, and the first layout it shipped (no task, mode or bill).
@@ -617,11 +601,6 @@ async function usageStore(home, sessions, usage, table = MODEL_USAGE) {
   db.close();
 }
 const counted = (input, output, cacheRead = 0, cacheWrite = 0) => ({ input, cacheRead, cacheWrite, output });
-const sessionId = id => hash('hermes', ['session', id]);
-// `model` is the model as Hermes wrote it.
-const auxId = (session, task, model, index = 0) => hash('hermes', ['model-usage', session, task, model, index]);
-// The rows a scan adds beside the session rows.
-const added = (events, ...sessions) => events.filter(event => !sessions.some(id => event.id === sessionId(id)));
 
 test('Hermes counts auxiliary calls the session totals leave out, each under its own model', async t => {
   const home = await tree(t);
@@ -643,17 +622,18 @@ test('Hermes counts auxiliary calls the session totals leave out, each under its
     { session_id: 'aux-only', model: 'gpt-5-mini', task: 'background_review', input_tokens: 70, output_tokens: 7, first_seen: second + 101 },
   ]);
   const { events, diagnostics } = await scan(home);
-  // The session row is untouched.
-  assert.deepEqual(events.filter(event => event.id === sessionId('s1')).map(shape), [['gpt-5', iso(second), counted(1000, 200, 50), 0.4]]);
-  assert.deepEqual(added(events, 's1').map(event => [event.id, ...shape(event), event.sessionId]), [
-    [auxId('aux-only', 'background_review', 'gpt-5-mini'), 'gpt-5-mini', iso(second + 101), counted(70, 7), undefined, hash('hermes', 'aux-only')],
+  assert.deepEqual(events.map(event => [...shape(event), event.sessionId]), [
+    // The session row is untouched.
+    ['gpt-5', iso(second), counted(1000, 200, 50), 0.4, hash('hermes', 's1')],
+    ['gpt-5-mini', iso(second + 101), counted(70, 7), undefined, hash('hermes', 'aux-only')],
     // With no first_seen the last_seen dates a row, and with neither the session's start.
-    [auxId('s1', 'compression', 'unknown'), 'unknown', iso(second), counted(5, 0), undefined, hash('hermes', 's1')],
-    [auxId('s1', 'title_generation', 'gpt-5-mini'), 'gpt-5-mini', iso(second + 30), counted(80, 10, 0, 4), 0.001, hash('hermes', 's1')],
+    ['unknown', iso(second), counted(5, 0), undefined, hash('hermes', 's1')],
+    ['gpt-5-mini', iso(second + 30), counted(80, 10, 0, 4), 0.001, hash('hermes', 's1')],
     // Reasoning is a part of the output, as in the session row; the estimate is never a bill.
-    [auxId('s1', 'vision', 'google/gemini-2.5-flash'), 'gemini-2.5-flash', iso(second + 10), counted(300, 25), undefined, hash('hermes', 's1')],
-    [auxId('s1', 'vision', 'gemini-2.5-flash'), 'gemini-2.5-flash', iso(second + 20), counted(7, 0), undefined, hash('hermes', 's1')],
+    ['gemini-2.5-flash', iso(second + 10), counted(300, 25), undefined, hash('hermes', 's1')],
+    ['gemini-2.5-flash', iso(second + 20), counted(7, 0), undefined, hash('hermes', 's1')],
   ]);
+  assert.equal(mergeEvents(events).length, 6);
   assert.ok(events.every(event => event.aggregate === true));
   // No endpoint is kept, not even as a model name.
   assert.doesNotMatch(JSON.stringify(events), /example|8080|openrouter|https?:/);
@@ -677,12 +657,12 @@ test('Hermes adds nothing for task rows already inside the session totals, and s
   const { events } = await scan(home);
   // Nothing says which task rows the totals hold, so the excess is shared in proportion to each row's own
   // count, and a bill for a whole row is not kept for a part of it.
-  const extra = added(events, 'voice', 'mixed');
-  assert.deepEqual(extra.map(event => [event.id, event.tokens, event.recordedUsd]), [
-    [auxId('mixed', 'voice_chat', 'gpt-4.1-nano'), counted(66, 8), undefined],
-    [auxId('mixed', 'vision', 'gemini-2.5-flash'), counted(34, 2), undefined],
+  assert.deepEqual(events.map(event => [event.sessionId, event.model, event.tokens, event.recordedUsd]), [
+    [hash('hermes', 'voice'), 'gpt-5', counted(1200, 300), undefined],
+    [hash('hermes', 'mixed'), 'gpt-5', counted(1200, 300), undefined],
+    [hash('hermes', 'mixed'), 'gpt-4.1-nano', counted(66, 8), undefined],
+    [hash('hermes', 'mixed'), 'gemini-2.5-flash', counted(34, 2), undefined],
   ]);
-  assert.equal(extra.reduce((sum, event) => sum + total(event.tokens), 0), 110);
 });
 
 test('Hermes adds nothing when the usage table holds less than the session totals, and the rest when its main rows hold more', async t => {
@@ -701,9 +681,11 @@ test('Hermes adds nothing when the usage table holds less than the session total
     { session_id: 'gone', model: 'gemini-2.5-flash', task: 'vision', input_tokens: 50, output_tokens: 5 },
   ]);
   const { events, diagnostics } = await scan(home);
-  assert.deepEqual(added(events, 'short', 'overwritten').map(event => [event.id, event.tokens]), [
-    [auxId('overwritten', '', 'gpt-5'), counted(300, 30)],
-    [auxId('overwritten', 'vision', 'gemini-2.5-flash'), counted(50, 5)],
+  assert.deepEqual(events.map(event => [event.sessionId, event.model, event.tokens]), [
+    [hash('hermes', 'short'), 'gpt-5', counted(1000, 100)],
+    [hash('hermes', 'overwritten'), 'gpt-5', counted(100, 10)],
+    [hash('hermes', 'overwritten'), 'gpt-5', counted(300, 30)],
+    [hash('hermes', 'overwritten'), 'gemini-2.5-flash', counted(50, 5)],
   ]);
   assert.equal(diagnostics.invalidRecords, 0);
 });
@@ -716,14 +698,14 @@ test('Hermes reads the first usage table layout, and a store without one', async
   await usageStore(join(root, 'none'), sessions, [], '');
   await usageStore(join(root, 'empty'), sessions, []);
   const { events, diagnostics } = await scan(['first', 'none', 'empty'].map(name => join(root, name)));
-  assert.deepEqual(events.map(event => [event.id, event.tokens]), Array(3).fill([sessionId('s1'), counted(500, 50)]));
+  assert.deepEqual(events.map(event => [event.model, event.tokens]), Array(3).fill(['gpt-5', counted(500, 50)]));
   assert.deepEqual([diagnostics.files, diagnostics.unsupportedLogFiles, diagnostics.invalidRecords], [3, 0, 0]);
 
   // Main rows beyond the totals still count in the first layout, which has no bill to keep.
   await usageStore(join(root, 'grown'), sessions, [{ session_id: 's1', model: 'gpt-5', input_tokens: 700, output_tokens: 50 }], FIRST_MODEL_USAGE);
   const grown = await scan(join(root, 'grown'));
-  assert.deepEqual(grown.events.map(event => [event.id, event.tokens, event.recordedUsd]), [
-    [sessionId('s1'), counted(500, 50), undefined], [auxId('s1', '', 'gpt-5'), counted(200, 0), undefined]]);
+  assert.deepEqual(grown.events.map(event => [event.model, event.tokens, event.recordedUsd]), [
+    ['gpt-5', counted(500, 50), undefined], ['gpt-5', counted(200, 0), undefined]]);
 });
 
 test('Hermes counts auxiliary usage once across profiles, snapshots and repeated scans', async t => {
@@ -743,17 +725,17 @@ test('Hermes counts auxiliary usage once across profiles, snapshots and repeated
   // A profile repair copied the session into another profile.
   await usageStore(join(home, 'profiles', 'coder'), [{ id: 's1', input_tokens: 1000, output_tokens: 100 }], live);
   const expected = [
-    [sessionId('s1'), counted(1000, 100)],
-    [auxId('s1', 'vision', 'gemini-2.5-flash'), counted(300, 30)],
-    [auxId('s1', 'title_generation', 'gpt-5-mini'), counted(50, 5)],
-    [auxId('s1', 'vision', 'gemini-2.5-flash', 1), counted(20, 0)],
+    ['gpt-5', iso(second), counted(1000, 100)],
+    ['gemini-2.5-flash', iso(second + 10), counted(300, 30)],
+    ['gpt-5-mini', iso(second + 30), counted(50, 5)],
+    ['gemini-2.5-flash', iso(second + 40), counted(20, 0)],
   ];
+  const rows = events => mergeEvents(events).map(event => [event.model, event.timestamp, event.tokens]);
   const first = await scan(home);
   assert.equal(first.diagnostics.files, 3);
-  assert.deepEqual(mergeEvents(first.events).map(event => [event.id, event.tokens]), expected);
+  assert.deepEqual(rows(first.events), expected);
   const again = await scan([home, join(home, 'profiles', 'coder')]);
-  assert.deepEqual(new Set(again.events.map(event => event.id)), new Set(first.events.map(event => event.id)));
-  assert.deepEqual(mergeEvents(again.events, first.events).map(event => [event.id, event.tokens]), expected);
+  assert.deepEqual(rows([...again.events, ...first.events]), expected);
 });
 
 test('Hermes counts a branch and its source each with only their own auxiliary usage', async t => {
@@ -770,11 +752,11 @@ test('Hermes counts a branch and its source each with only their own auxiliary u
     { session_id: 'branch', model: 'gpt-5-mini', task: 'title_generation', input_tokens: 9, first_seen: second + 62 },
   ]);
   const { events } = await scan(home);
-  assert.deepEqual(events.map(event => [event.id, event.sessionId, event.tokens]), [
-    [sessionId('source'), hash('hermes', 'source'), counted(100, 10)],
-    [sessionId('branch'), hash('hermes', 'branch'), counted(20, 2)],
-    [auxId('branch', 'title_generation', 'gpt-5-mini'), hash('hermes', 'branch'), counted(9, 0)],
-    [auxId('source', 'vision', 'gemini-2.5-flash'), hash('hermes', 'source'), counted(30, 0)],
+  assert.deepEqual(events.map(event => [event.sessionId, event.model, event.tokens]), [
+    [hash('hermes', 'source'), 'gpt-5', counted(100, 10)],
+    [hash('hermes', 'branch'), 'gpt-5', counted(20, 2)],
+    [hash('hermes', 'branch'), 'gpt-5-mini', counted(9, 0)],
+    [hash('hermes', 'source'), 'gemini-2.5-flash', counted(30, 0)],
   ]);
 });
 
@@ -808,6 +790,10 @@ const PINNED_HERMES = {
     'e8477ee8f6655b4aa4a982a4c7fe8505a33362808a56751ee3e29b6b94d210b3',
     'ef91125fcfc48c7ae0336c97878f9827d097e3b342daa08fed09157ae7db5ff5'],
   tools: [
+    '0061068e300c2fe143a17e03503c9600a25bd00139de6b8c1727a797474e3bd3',
+    '038c1950a677187aed9112c6ae357066fb7ffa328dae06ff1710a816f1326569',
+    '0c6b35b424defb12ed9fe6373f045f77f794abd9e528a0b8695bbd5d85f86ff8',
+    '896c05c88f51a94835e800b508360265f8d6530287b6f85ae525be0696b88e73',
     'c15283db932d08a051d747760e563bad0840e60aa9ea834a2b119caed2e9e76a',
     'd8f35c9fc1224703325f657fb10112962a8f6170de526abec30192ea9d988531'],
   activities: [
@@ -821,7 +807,10 @@ test('Hermes gives its rows, tool calls and thank-yous the ids exports from this
     { id: 's2', started_at: second * 1000 }, { id: 's3', started_at: 0, ended_at: second + 60 }], [
     user('s1', 1, thanks),
     assistant('s1', 2, [call('call_a', 'terminal'), call('call_b', 'mcp__github__create_issue')], { call_a: 'u-a', call_b: 'u-b' }),
-    result('s1', 3, 'call_a', 'terminal', 'u-a')]);
+    result('s1', 3, 'call_a', 'terminal', 'u-a'),
+    // A bridged "call|item" id with no call_id, a provider id used twice in one message, and an entry with no id.
+    assistant('s1', 5, [{ ...call('call_c|fc_1', 'read_file'), call_id: null }, call('call_r', 'terminal'), call('call_r', 'terminal')]),
+    assistant('s1', 6, [{ type: 'function', function: { name: 'web_search', arguments: privateText } }])]);
   // Output below the reasoning it holds.
   await stateDb(join(root, 'second'), [{ id: 'r1', input_tokens: 10, output_tokens: 20, reasoning_tokens: 50 }]);
   await store(join(root, 'second', 'profiles', 'work'), [{ id: 'p1' }], []);

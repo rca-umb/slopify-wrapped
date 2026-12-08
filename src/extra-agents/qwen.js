@@ -25,7 +25,7 @@ function when(value) {
 // OpenAI-compatible ones include it, Gemini-style ones record it beside it.
 // The recorded total tells the two apart: whatever it holds beyond the prompt
 // is output, thinking included, as Qwen Code's own ledger reads it.
-export function qwenUsage(usage) {
+function qwenUsage(usage) {
   const prompt = whole(usage.promptTokenCount);
   const recorded = whole(usage.totalTokenCount) ?? 0;
   const thoughts = whole(usage.thoughtsTokenCount) ?? 0;
@@ -141,7 +141,7 @@ function consume(record, context, file, out) {
 }
 
 // QWEN_DATA_DIR replaces the default and may list several folders, comma-separated.
-export function qwenRoots(home, env = {}) {
+export function qwenRoots(home, env) {
   const configured = (env.QWEN_DATA_DIR ?? '').split(',').map(path => path.trim()).filter(Boolean)
     .map(path => path === '~' ? home : path.startsWith('~/') ? join(home, path.slice(2)) : path);
   return configured.length ? [...new Set(configured)] : [join(home, '.qwen')];

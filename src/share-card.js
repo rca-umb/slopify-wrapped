@@ -119,7 +119,7 @@ export function artDefs(id) {
 
 // The box a field's blobs can cover, at rest and at the far end of their drift, as [left, top, right, bottom].
 // A blob moves and grows in its own turned frame, so it sweeps between its two end boxes.
-export function reach(blobs) {
+function reach(blobs) {
   const box = [Infinity, Infinity, -Infinity, -Infinity];
   blobs.forEach(([, cx, cy, rx, ry, turn], i) => {
     const [dx, dy, grow] = DRIFT[i % DRIFT.length];

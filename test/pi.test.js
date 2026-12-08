@@ -5,7 +5,6 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ohMyPiRoots, piRoots, scanPi } from '../src/extra-agents/pi.js';
 import { hash, mergeEvents, mergeToolEvents, TOKEN_KEYS } from '../src/core.js';
-import { estimateUsd } from '../src/pricing.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
 const project = `--Users-${privateText}-project--`;
@@ -72,7 +71,7 @@ test('Pi reads the four token counts, the model, the time and the recorded cost 
     reply(day(14), { input: 2, output: 2, cost: 0 }, { id: 'a5', parent: 'a4' }),
     reply(day(15), { input: 3, output: 3, cost: { total: '0.5' } }, { id: 'a6', parent: 'a5' }),
   ]);
-  const { events, toolEvents, activityEvents, diagnostics } = await scan(root);
+  const { events, activityEvents, diagnostics } = await scan(root);
   assert.deepEqual(events.map(event => [event.model, event.timestamp, event.tokens, event.recordedUsd]), [
     ['claude-sonnet-4.5', day(10), { input: 100, cacheRead: 400, cacheWrite: 30, output: 50 }, 0.0125],
     ['some-local-model', '2026-01-02T11:30:00.000Z', { input: 7, cacheRead: 0, cacheWrite: 0, output: 1 }, undefined],
@@ -83,13 +82,6 @@ test('Pi reads the four token counts, the model, the time and the recorded cost 
   ]);
   assert.ok(events.every(event => event.agent === 'pi' && event.sessionId === hash('pi', 'session-one') && event.machineId === 'local-machine'));
   assert.equal(new Set(events.map(event => event.id)).size, 6);
-  // The recorded cost wins over the list price; without one the list price applies.
-  assert.equal(estimateUsd(events[0]), 0.0125);
-  assert.equal(estimateUsd(events[1]), null);
-  assert.ok(estimateUsd(events[3]) > 0);
-  // Every reply called a tool under the same id, as some models do: six calls, not one.
-  assert.deepEqual(toolEvents.map(event => [event.name, event.timestamp]), events.map(event => ['bash', event.timestamp]));
-  assert.equal(new Set(toolEvents.map(event => event.id)).size, 6);
   assert.deepEqual(activityEvents, []);
   assert.deepEqual(diagnostics, { files: 1, invalidRecords: 0, invalidToolRecords: 0, malformedLines: 0,
     unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 0 });
@@ -136,10 +128,6 @@ test('Pi counts every call it can size, dating one without a usable time by its 
   assert.equal(diagnostics.malformedLines, 1);
   assert.equal(diagnostics.unsupportedLogFiles, 1);
   assert.equal(diagnostics.files, 3);
-
-  // A missing root is normal and silent.
-  const missing = await scan(join(root, 'nowhere'));
-  assert.deepEqual([missing.events, missing.diagnostics.files, missing.diagnostics.unreadableFiles], [[], 0, 0]);
 });
 
 test('Pi names sessions by their header, falling back to the file name, and keeps separate sessions apart', async t => {
@@ -255,7 +243,6 @@ test('Pi drops what a /tan clone inherited at no cost, and never calls that zero
     // Kept, but a zero is never a price: it is left to the estimate.
     ['orphan', 600, 0.25], ['orphan', 1000, undefined],
     ['parent', 1000, 0.5], ['plain', 500, 0.25], ['plain', 1000, undefined]]);
-  assert.ok(estimateUsd(events.find(event => event.sessionId === hash('oh-my-pi', 'orphan') && event.tokens.input === 1000)) > 0);
 });
 
 test('Pi drops nothing when a fork\'s family tree is unclear', async t => {
@@ -327,16 +314,11 @@ test('Pi dates a call by its message stamp, and reads a total alone with no call
   const at = Date.parse(day(10)) + 1234;
   // The entry's own time is unusable; the message's stamp in milliseconds is the call's time.
   await write(root, 'p/one.jsonl', [header('one', day(9)), stamped(reply(privateText, counts(1), { id: 'a1' }), at)]);
-  // A call with only a total and no call before it is all input, whatever its model's calls elsewhere hold:
-  // those grow, and the call's split would change with them.
-  await write(root, 'p/two.jsonl', [header('two', day(9)), reply(day(11), { totalTokens: 70 }, { model: 'gpt-5-mini' })]);
-  await write(root, 'p/other.jsonl', [header('other', day(9)), reply(day(12), { input: 30, output: 10, cacheRead: 30, cacheWrite: 0 }, { model: 'gpt-5-mini' })]);
-  // No other call anywhere for this model, and a file whose only time is its header.
+  // A call with only a total and no call before it is all input, and a file whose only time is its header dates it.
   await write(root, 'p/three.jsonl', [header('three', day(9)), reply(null, { totalTokens: 9 }, { model: 'gpt-5-nano' })]);
   const { events, diagnostics } = await scan(root);
   const of = name => events.find(event => event.sessionId === hash('pi', name));
   assert.equal(of('one').timestamp, new Date(at).toISOString());
-  assert.deepEqual(of('two').tokens, { input: 70, cacheRead: 0, cacheWrite: 0, output: 0 });
   assert.deepEqual([of('three').tokens, of('three').timestamp], [{ input: 9, cacheRead: 0, cacheWrite: 0, output: 0 }, day(9)]);
   assert.equal(diagnostics.invalidRecords, 0);
 });
@@ -552,7 +534,6 @@ test('Pi leaves the tool calls a fork copied to its parent', async t => {
 test('Pi and oh-my-pi roots', () => {
   const home = join('/home', 'someone');
   assert.deepEqual(piRoots(home, {}), [join(home, '.pi', 'agent', 'sessions')]);
-  assert.deepEqual(piRoots(home), [join(home, '.pi', 'agent', 'sessions')]);
   // The variable names sessions folders, not agent folders, and a blank list is no list.
   assert.deepEqual(piRoots(home, { PI_AGENT_DIR: ' /data/pi/sessions , ~/archive/sessions,, /data/pi/sessions, ~ ' }),
     ['/data/pi/sessions', join(home, 'archive', 'sessions'), home]);

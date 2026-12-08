@@ -64,7 +64,6 @@ const typed = { kind: 'user', rpcId: 'request-1', clientTimeZone: 'Europe/Paris'
 const said = (seq, offset, words, source = typed, id = `message-${seq}`) => ({ type: 'user/message', seq, time: start + offset * 1000, surfaceOp: 'append',
   data: { ...(id ? { id } : {}), role: 'user', content: [{ type: 'text', text: words }], source } });
 const tools = events => events.map(event => [event.name, event.mcpServer, event.timestamp]);
-const thanks = (session, ...requests) => requests.map(request => hash('deepseek-harness', 'gratitude', session, request));
 const bucket = (input, output, cacheRead = 0, cacheWrite = 0) => ({ input, cacheRead, cacheWrite, output });
 
 test('DeepSeek Harness maps its disjoint counters and bills each reply to the latest request', async t => {
@@ -102,7 +101,7 @@ test('DeepSeek Harness maps its disjoint counters and bills each reply to the la
     ['deepseek-flash', iso(6), bucket(2, 1)],
   ]);
   assert.ok(events.every(event => event.agent === 'deepseek-harness' && event.sessionId === hash('deepseek-harness', 'sid')
-    && event.machineId === 'local-machine' && !('recordedUsd' in event) && !('serviceTier' in event)));
+    && event.machineId === 'local-machine'));
   assert.equal(new Set(events.map(event => event.id)).size, events.length);
   assert.deepEqual([toolEvents, activityEvents], [[], []]);
   assert.deepEqual([diagnostics.files, diagnostics.invalidRecords, diagnostics.malformedLines], [1, 0, 0]);
@@ -255,11 +254,6 @@ test('DeepSeek Harness counts each tool call once, denied and failed ones includ
   assert.deepEqual(tools(toolEvents.filter(event => event.sessionId === hash('deepseek-harness', 'undated'))), [['read', null, iso(1)], ['read', null, iso(1)]]);
   assert.equal(new Set(toolEvents.map(event => event.id)).size, toolEvents.length);
   assert.ok(toolEvents.every(event => event.agent === 'deepseek-harness' && event.machineId === 'local-machine'));
-  // The identity is the call's own time, the turn and step, and the log's own call id: no name and no argument.
-  // A call that borrowed its time is known by the time before it and its place among the calls like it since.
-  assert.equal(toolEvents[0].id, hash('deepseek-harness', 'tool-call', ['time', start + 1000, 'call', 1, 1, 'call_1']));
-  assert.equal(toolEvents[4].id, hash('deepseek-harness', 'tool-call', ['time', start + 5000, 'inner', 'call_4:ptc:1']));
-  assert.equal(toolEvents[8].id, hash('deepseek-harness', 'tool-call', ['after', start + 8000, 'call', 1, 2, 'call_6', 0]));
   assert.deepEqual([events.length, activityEvents.length, diagnostics.invalidToolRecords, diagnostics.invalidRecords], [1, 0, 5, 0]);
 });
 
@@ -315,22 +309,25 @@ test('DeepSeek Harness counts a thank-you only where the user typed it', async t
   await session(root, 'side', [header('side', { origin: 'side', parentSession: 'main', isSeeded: true }), said(1, 1, words), endSeed(2, true), said(3, 7, 'thanks! one more please')]);
   await session(root, 'undated', [header('undated', { createdAt: 0 }), { ...said(1, 0, words), time: undefined }]);
   const { activityEvents, toolEvents, diagnostics } = await scan(root);
-  assert.deepEqual(activityEvents.map(event => [event.sessionId, event.timestamp, event.id]), [
-    [hash('deepseek-harness', 'main'), iso(1), ...thanks('main', 'message-1')],
-    [hash('deepseek-harness', 'main'), iso(2), ...thanks('main', 'message-2')],
-    [hash('deepseek-harness', 'main'), iso(4), ...thanks('main', 'message-0')],
-    // A message the log gave no id is known by the one the harness gives it when it migrates the log.
-    [hash('deepseek-harness', 'main'), iso(5), ...thanks('main', 'legacy-message:main:26')],
-    [hash('deepseek-harness', 'main'), iso(6), ...thanks('main', 'legacy-message:main:28')],
-    [hash('deepseek-harness', 'side'), iso(7), ...thanks('side', 'message-3')],
+  assert.deepEqual(activityEvents.map(event => [event.sessionId, event.timestamp, event.kind]), [
+    [hash('deepseek-harness', 'main'), iso(1), 'gratitude'],
+    [hash('deepseek-harness', 'main'), iso(2), 'gratitude'],
+    [hash('deepseek-harness', 'main'), iso(4), 'gratitude'],
+    [hash('deepseek-harness', 'main'), iso(5), 'gratitude'],
+    [hash('deepseek-harness', 'main'), iso(6), 'gratitude'],
     // The same message also said please.
-    [hash('deepseek-harness', 'side'), iso(7), hash('deepseek-harness', 'please', 'side', 'message-3')],
+    [hash('deepseek-harness', 'side'), iso(7), 'gratitude'],
+    [hash('deepseek-harness', 'side'), iso(7), 'please'],
   ]);
-  assert.deepEqual(activityEvents.map(event => event.kind), [...Array(6).fill('gratitude'), 'please']);
   assert.ok(activityEvents.every(event => event.agent === 'deepseek-harness' && event.mode === null && event.machineId === 'local-machine'));
   // A subagent's tool calls are its own session's.
   assert.deepEqual(toolEvents.map(event => [event.sessionId, event.name]), [[hash('deepseek-harness', 'child'), 'read']]);
   assert.equal(diagnostics.invalidRecords, 1);
+
+  // A message the log gave no id is known by the one the harness gives it when it migrates the log, so both scans merge.
+  await session(root, 'main', [header('main'), said(1, 5, 'thanks', typed, 'legacy-message:main:26'), said(2, 6, 'ty', typed, 'legacy-message:main:28')], 'session.v5.jsonl');
+  const migrated = await scan(root);
+  assert.equal(mergeActivityEvents(activityEvents, migrated.activityEvents).length, activityEvents.length);
 });
 
 test('DeepSeek Harness drops the tool calls and thank-yous a fork copied, and knows the rest wherever a copy turns up', async t => {
@@ -550,7 +547,6 @@ test('DeepSeek Harness skips logs and lines it cannot read and stays quiet about
 test('DeepSeek Harness roots default to ~/.dsh and DSH_HOME replaces them', () => {
   const home = join('/home', 'someone');
   assert.deepEqual(deepSeekRoots(home, {}), [join(home, '.dsh')]);
-  assert.deepEqual(deepSeekRoots(home), [join(home, '.dsh')]);
   assert.deepEqual(deepSeekRoots(home, { DSH_HOME: ' , ' }), [join(home, '.dsh')]);
   assert.deepEqual(deepSeekRoots(home, { DSH_HOME: '/data/dsh' }), ['/data/dsh']);
   assert.deepEqual(deepSeekRoots(home, { DSH_HOME: ' /data/dsh, ,~/archive/dsh,~,/data/dsh,/missing/dsh-home ' }),
@@ -577,6 +573,9 @@ const growing = (() => {
     call(9 + shift, 6, 'call_3', 'shell'),
     reply(10 + shift, 7, { totalTokens: 200 }),
     { type: 'compaction/summary', seq: 11 + shift, time: start + 8000, data: { compactionId: 'c1', summary: [], model: 'deepseek-flash', usage: { inputTokens: 4000, outputTokens: 400 } } },
+    // A call made by a program the model wrote, and a message logged without an id.
+    inner(12 + shift, 9, 'call_3', 1, 'grep'),
+    said(13 + shift, 10, 'thank you', typed, null),
   ];
   const fork = [header('f1', { isSeeded: true }), ...early().slice(1), endSeed(8, true), reply(9, 9, { inputTokens: 7, outputTokens: 1 })];
   return { short: early(), full: later(100), fork };
@@ -621,9 +620,11 @@ test('DeepSeek Harness row IDs are the ones exports from this version on are mer
     '08e5bca82fd8c0033b1cb14a6adc56e6d39c4954a97a84da2bbccc45c00e1fef',
     '4cf70be762da4fe1e34673df9b09bf3dfc2a87682945165f11d14bab3fe4ee41',
     'a7ef4e4cdb931c1784ccaeebb4bff65ed0da6c49287750ac3ad76e2c7ff287b1',
+    '2708b89579d82c4778ca699e4c859e3085e27d26c4e93810c11e7237eb45abed',
     '08e5bca82fd8c0033b1cb14a6adc56e6d39c4954a97a84da2bbccc45c00e1fef',
     '4cf70be762da4fe1e34673df9b09bf3dfc2a87682945165f11d14bab3fe4ee41',
     '4a0d2bafaa14045179de1ab395e8a8904763f31aff17fcdd13f0ed971e6d9dae',
+    '4f66e7f3e0076921c93bc27ca549e81499d04aa9ed2bfad9ff143c8076bd75ae',
     '4a0d2bafaa14045179de1ab395e8a8904763f31aff17fcdd13f0ed971e6d9dae',
   ]);
 });

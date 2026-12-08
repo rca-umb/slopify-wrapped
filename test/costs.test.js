@@ -8,7 +8,7 @@ import { hash } from '../src/core.js';
 import { buildRecap, combine } from '../src/recap.js';
 import { estimateUsd, listPriceUsd } from '../src/pricing.js';
 import { decodeCollection, encodeExport } from '../src/storage.js';
-import { render } from '../src/terminal.js';
+import { reveal } from '../src/terminal.js';
 import { claude, machineId } from './helpers.js';
 
 const LIST = 0.0009075; // one default helper request at Claude Sonnet 4.5 list prices
@@ -30,6 +30,13 @@ async function logs(t, files) {
 const sum = (events, value) => events.reduce((total, event) => total + (value(event) ?? 0), 0);
 const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} ≠ ${expected}`);
 
+// The recap as it is printed to a pipe.
+async function printed(summary) {
+  let text = '';
+  await reveal(summary, { output: { isTTY: false, write(value) { text += value; } } });
+  return text;
+}
+
 test('a cost tally carried into a continued session is counted once, and later usage keeps list prices', async t => {
   const first = claude({ id: 'one', session: 'a', time: '2026-03-14T12:00:00Z' });
   const collection = await logs(t, {
@@ -47,7 +54,7 @@ test('a cost tally carried into a continued session is counted once, and later u
   near(sum(collection.events, estimateUsd), 0.0021 + LIST);
   const recap = buildRecap(collection, { year: 2026, timezone: 'UTC', privacy: {} });
   near(recap.pricing.recordedUsd, 0.0021);
-  assert.match(render(recap), /<\$0\.01 of it from your agents’ own cost records/);
+  assert.match(await printed(recap), /<\$0\.01 of it from your agents’ own cost records/);
 });
 
 test('a tally covers only usage since it began; one below its transcript is ignored, one far above it is not', async t => {

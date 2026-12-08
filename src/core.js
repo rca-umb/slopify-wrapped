@@ -3,7 +3,7 @@ import { canonicalModel } from './model-catalog.js';
 
 export const TOKEN_KEYS = ['input', 'cacheRead', 'cacheWrite', 'output'];
 export const SECRET_MODEL = 'a secret model';
-export const SECRET_TOOL = 'a secret tool';
+const SECRET_TOOL = 'a secret tool';
 export const SECRET_MCP = 'a secret MCP server';
 export const hash = (...values) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 export const zero = () => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });

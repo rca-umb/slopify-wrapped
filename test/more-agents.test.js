@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { estimateUsd } from '../src/pricing.js';
-import { agentLabel } from '../src/story.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
 const at = Date.parse('2026-09-20T10:01:02.000Z');
@@ -66,21 +65,20 @@ test('CLI finds the nine newer agents under the home directory and exports only 
   const text = await readFile(path, 'utf8');
   assert.doesNotMatch(text + exported.stdout + exported.stderr, /PRIVATE_MARKER/);
   const { events } = JSON.parse(text);
-  assert.deepEqual(events.map(event => [event.agent, event.model, event.tokens.input, event.tokens.output, event.recordedUsd]).sort(), [
-    ['amp', 'claude-sonnet-4-5', 10, 5, undefined],
-    ['cline', 'claude-sonnet-4-5', 10, 5, 0.02],
-    ['deepseek-harness', 'deepseek-v4-flash', 10, 5, undefined],
-    ['hermes', 'glm-5.3', 10, 5, 0.04],
-    ['kimi-cli', 'k3', 10, 5, undefined],
-    ['oh-my-pi', 'claude-sonnet-4-5', 10, 5, 0.03],
-    ['openclaw', 'gpt-5.2', 10, 5, 0.03],
-    ['pi', 'claude-sonnet-4-5', 10, 5, 0.03],
-    ['qwen-code', 'qwen3-coder-plus', 10, 5, undefined],
+  assert.deepEqual(events.map(event => [event.agent, event.model, event.tokens.input, event.tokens.output]).sort(), [
+    ['amp', 'claude-sonnet-4-5', 10, 5],
+    ['cline', 'claude-sonnet-4-5', 10, 5],
+    ['deepseek-harness', 'deepseek-v4-flash', 10, 5],
+    ['hermes', 'glm-5.3', 10, 5],
+    ['kimi-cli', 'k3', 10, 5],
+    ['oh-my-pi', 'claude-sonnet-4-5', 10, 5],
+    ['openclaw', 'gpt-5.2', 10, 5],
+    ['pi', 'claude-sonnet-4-5', 10, 5],
+    ['qwen-code', 'qwen3-coder-plus', 10, 5],
   ]);
   assert.ok(events.every(event => event.timestamp === iso));
   // Every one has a recorded cost or a list price.
   assert.ok(events.every(event => estimateUsd(event) > 0));
-  assert.ok(events.every(event => agentLabel(event.agent) !== event.agent || event.agent === 'oh-my-pi'));
 });
 
 test('a directory flag replaces that agent\'s default folder and leaves the others alone', async t => {

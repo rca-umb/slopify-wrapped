@@ -36,7 +36,7 @@ const NAMED = {
 const fromNumber = id => (id >= 1000 ? PLACEHOLDERS[id - 1000] : NUMBERED[id]) ?? null;
 
 // A model ID for a logged label, or null when the label names nothing we can place.
-export function antigravityModel(label) {
+function antigravityModel(label) {
   if (typeof label !== 'string') return null;
   let name = label.trim().toLowerCase();
   const placeholder = /^model_placeholder_m(\d+)$/.exec(name);

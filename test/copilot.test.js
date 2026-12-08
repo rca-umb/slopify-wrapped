@@ -4,10 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createCopilotParser, copilotTokens } from '../src/adapters/copilot.js';
 import { scan } from '../src/scan.js';
 import { hash, mergeEvents, summarize, total } from '../src/core.js';
-import { encodeExport, decodeExport } from '../src/storage.js';
+import { encodeExport } from '../src/storage.js';
 import { machineId } from './helpers.js';
 import { estimateUsd } from '../src/pricing.js';
 
@@ -18,66 +17,39 @@ function usageRecord({ id = 'call-one', time = '2026-03-14T12:00:00Z', usage = {
     data: { usage: { ...sampleUsage, ...usage }, privateMessage: 'PRIVATE_MESSAGE' }, ...rest };
 }
 
-test('Copilot sample counts inclusive cache once and reasoning as output subset', () => {
-  assert.deepEqual(copilotTokens(sampleUsage), { input: 3, output: 298, cacheRead: 0, cacheWrite: 19672 });
-  assert.equal(total(copilotTokens(sampleUsage)), 19973);
-  assert.equal(total(copilotTokens({ ...sampleUsage, inputTokens: 1000, cacheReadTokens: 800, cacheWriteTokens: 100 })), 1298);
+test('Copilot session identity comes from session.start or directory', async t => {
+  const { writeLog, run } = await fixture(t);
+  await writeLog('folder-session', [{ type: 'session.start', data: { sessionId: 'actual-session' } }, usageRecord()]);
+  await writeLog('another-folder', [usageRecord()]);
+  const { events } = await run({ copilotDbs: [] });
+  assert.deepEqual(events.map(event => event.sessionId).sort(),
+    [hash('copilot-cli', 'actual-session'), hash('copilot-cli', 'another-folder')].sort());
 });
 
-test('Copilot counts missing or malformed counts as zero and rejects usage with no count at all', () => {
-  assert.deepEqual(copilotTokens({ inputTokens: 100, outputTokens: 20 }), { input: 100, cacheRead: 0, cacheWrite: 0, output: 20 });
-  // Reasoning is part of output; where output is missing, the reasoning is still output.
-  assert.deepEqual(copilotTokens({ ...sampleUsage, outputTokens: null }), { input: 3, cacheRead: 0, cacheWrite: 19672, output: 67 });
-  for (const usage of [undefined, {}, [], { inputTokens: -1, outputTokens: '298' }]) {
-    assert.throws(() => copilotTokens(usage));
-  }
-});
-
-test('Copilot usage is allowlisted; checkpoints, messages, tools and permissions do not count', () => {
-  const parse = createCopilotParser('session-one');
-  for (const type of ['session.usage_checkpoint', 'session.shutdown', 'assistant.message',
-    'tool.execution_start', 'permission.request', 'user.message']) {
-    assert.equal(parse({ type, timestamp: '2026-03-14T12:00:00Z', data: { usage: sampleUsage, content: 'PRIVATE' } }), null);
-  }
-  const event = { ...parse(usageRecord()), machineId };
-  const encoded = encodeExport([event], { models: false });
-  assert.equal(decodeExport(JSON.parse(encoded))[0].agent, 'copilot-cli');
-  assert.equal(decodeExport(JSON.parse(encoded))[0].model, 'a secret model');
-  for (const secret of ['PRIVATE', 'private-copilot-model', 'call-one', 'session-one', 'reasoningTokens']) {
-    assert.ok(!encoded.includes(secret), secret);
-  }
-});
-
-test('Copilot session identity comes from session.start or directory; repeated records deduplicate', () => {
-  const parse = createCopilotParser('folder-session');
-  parse({ type: 'session.start', data: { sessionId: 'actual-session' } });
-  const event = parse(usageRecord());
-  assert.equal(event.sessionId, hash('copilot-cli', 'actual-session'));
-  assert.equal(mergeEvents([event, parse(usageRecord())]).length, 1);
-  assert.notEqual(createCopilotParser('another-folder')(usageRecord()).sessionId, event.sessionId);
-});
-
-test('Copilot accounting deduplicates replayed calls across different session files', () => {
+test('Copilot accounting deduplicates replayed calls across different session files', async t => {
+  const { writeLog, run } = await fixture(t);
   const usage = { accounting: { sourceSessionId: 'origin', sequence: 1 } };
-  const a = createCopilotParser('session-a')(usageRecord({ id: 'copy-a', usage }));
-  const b = createCopilotParser('session-b')(usageRecord({ id: 'copy-b', usage }));
-  assert.equal(mergeEvents([a, b]).length, 1);
-  assert.equal(a.sessionId, hash('copilot-cli', 'origin'));
+  await writeLog('session-a', [usageRecord({ id: 'copy-a', usage })]);
+  await writeLog('session-b', [usageRecord({ id: 'copy-b', usage })]);
+  const { events } = await run({ copilotDbs: [] });
+  assert.deepEqual(events.map(event => event.sessionId), [hash('copilot-cli', 'origin')]);
 });
 
-test('distinct Copilot calls with identical timestamps/usage stay distinct when IDs exist', () => {
-  const parse = createCopilotParser('session');
-  const one = parse(usageRecord({ id: 'one' }));
-  const two = parse(usageRecord({ id: 'two' }));
-  assert.equal(mergeEvents([one, two, parse(usageRecord({ id: 'one' }))]).length, 2);
-  const anonymous = parse(usageRecord({ id: undefined, time: '2026-03-14T12:01:00Z' }));
-  assert.equal(mergeEvents([anonymous, parse(usageRecord({ id: undefined, time: '2026-03-14T12:01:00Z' }))]).length, 1);
+test('a repeated Copilot call with no ID counts once', async t => {
+  const { writeLog, run } = await fixture(t);
+  const { id, ...anonymous } = usageRecord({ time: '2026-03-14T12:01:00Z' });
+  await writeLog('session', [anonymous, anonymous]);
+  assert.equal((await run({ copilotDbs: [] })).events.length, 1);
 });
 
-test('Copilot portable IDs do not encode an excluded model name', () => {
-  const original = createCopilotParser('session')(usageRecord());
-  const renamed = createCopilotParser('session')(usageRecord({ usage: { model: 'another-private-model' } }));
-  assert.equal(original.id, renamed.id);
+test('Copilot portable IDs do not encode an excluded model name', async t => {
+  const { writeLog, run } = await fixture(t);
+  await writeLog('session', [usageRecord()]);
+  const original = await run({ copilotDbs: [] });
+  await writeLog('session', [usageRecord({ usage: { model: 'another-private-model' } })]);
+  const renamed = await run({ copilotDbs: [] });
+  assert.equal(renamed.events[0].model, 'another-private-model');
+  assert.deepEqual(renamed.events.map(event => event.id), original.events.map(event => event.id));
 });
 
 async function fixture(t) {
@@ -109,8 +81,47 @@ async function fixture(t) {
     } finally { database.close(); }
   };
   const run = extra => scan({ copilotDirs: [copilotDir], copilotDbs: [db], machineId, ...extra });
-  return { root, copilotDir, db, writeLog, writeDatabase, run };
+  return { copilotDir, db, writeLog, writeDatabase, run };
 }
+
+test('Copilot counts caches inside input and reasoning inside output once, keeps counts that cannot hold them apart, and rejects usage with no count', async t => {
+  const { writeLog, run } = await fixture(t);
+  const receipt = (minute, usage) => ({ type: 'session.usage_record', id: `call-${minute}`,
+    timestamp: `2026-03-14T12:0${minute}:00Z`, data: usage === undefined ? {} : { usage } });
+  await writeLog('session-a', [
+    receipt(0, sampleUsage),
+    receipt(1, { ...sampleUsage, inputTokens: 1000, cacheReadTokens: 800, cacheWriteTokens: 100 }),
+    // A missing or malformed count reads as zero; with no output, the reasoning is still output.
+    receipt(2, { inputTokens: 100, outputTokens: 20 }),
+    receipt(3, { ...sampleUsage, outputTokens: null }),
+    // Input that cannot hold its caches, or output its reasoning, keeps them as separate buckets.
+    receipt(4, { inputTokens: 100, cacheReadTokens: 80, cacheWriteTokens: 50, outputTokens: 10, reasoningTokens: 4 }),
+    receipt(5, { inputTokens: 100, cacheReadTokens: 80, outputTokens: 10, reasoningTokens: 25 }),
+    receipt(6), receipt(7, {}), receipt(8, []), receipt(9, { inputTokens: -1, outputTokens: '298' })]);
+  const result = await run({ copilotDbs: [] });
+  assert.deepEqual(result.events.toSorted((a, b) => a.timestamp.localeCompare(b.timestamp)).map(event => event.tokens), [
+    { input: 3, cacheRead: 0, cacheWrite: 19672, output: 298 },
+    { input: 100, cacheRead: 800, cacheWrite: 100, output: 298 },
+    { input: 100, cacheRead: 0, cacheWrite: 0, output: 20 },
+    { input: 3, cacheRead: 0, cacheWrite: 19672, output: 67 },
+    { input: 100, cacheRead: 80, cacheWrite: 50, output: 10 },
+    { input: 20, cacheRead: 80, cacheWrite: 0, output: 35 },
+  ]);
+  assert.equal(result.diagnostics.invalidRecords, 4);
+});
+
+test('Copilot usage is allowlisted; checkpoints, messages, tools and permissions do not count', async t => {
+  const { writeLog, run } = await fixture(t);
+  const other = type => ({ type, timestamp: '2026-03-14T12:00:00Z', data: { usage: sampleUsage, content: 'PRIVATE' } });
+  await writeLog('session-one', [other('session.usage_checkpoint'), other('assistant.message'), other('tool.execution_start'),
+    other('permission.request'), other('user.message'), usageRecord(), other('session.shutdown')]);
+  const { events } = await run({ copilotDbs: [] });
+  assert.deepEqual(events.map(event => total(event.tokens)), [19973]);
+  const encoded = encodeExport(events, { models: false });
+  for (const secret of ['PRIVATE', 'private-copilot-model', 'call-one', 'session-one', 'reasoningTokens']) {
+    assert.ok(!encoded.includes(secret), secret);
+  }
+});
 
 test('Copilot logs and SQLite count a shared call once; SQLite adds the calls a log lacks, read-only', async t => {
   const { db, writeLog, writeDatabase, run } = await fixture(t);
@@ -137,16 +148,6 @@ test('Copilot SQLite fallback and later JSONL exports share identities for match
   assert.equal(fromLog.events.length, 2);
   assert.equal(mergeEvents(fromDb.events, fromLog.events).length, 2);
   assert.equal(summarize(mergeEvents(fromDb.events, fromLog.events)).totalTokens, 39946);
-});
-
-test('Copilot database fallback works with checkpoint-only or invalid event logs', async t => {
-  const { writeLog, writeDatabase, run } = await fixture(t);
-  writeDatabase([['session-a']]);
-  await writeLog('session-a', [{ type: 'session.usage_checkpoint' }, usageRecord({ usage: { inputTokens: -1, outputTokens: -1, cacheReadTokens: -1, cacheWriteTokens: -1 } })]);
-  const result = await run();
-  assert.equal(result.events.length, 1);
-  assert.equal(result.diagnostics.invalidRecords, 1);
-  assert.equal(result.diagnostics.copilotDatabaseSessions, 1);
 });
 
 test('missing/incompatible Copilot indexes do not crash or scan text-only transcript files', async t => {
@@ -212,31 +213,23 @@ test('bad Copilot database rows are skipped without losing good rows', async t =
   assert.equal(result.diagnostics.invalidRecords, 2);
 });
 
-test('Copilot tool events do not suppress SQLite token fallback', async t => {
-  const { writeLog, writeDatabase, run } = await fixture(t);
-  writeDatabase([['session-a']]);
-  await writeLog('session-a', [{ type: 'tool.execution_start', timestamp: '2026-03-14T12:00:00Z',
-    data: { toolCallId: 'one', toolName: 'grep_search', arguments: { pattern: 'PRIVATE_PATTERN' } } }]);
-  const result = await run();
-  assert.equal(result.events.length, 1);
-  assert.equal(result.toolEvents.length, 1);
-  assert.equal(result.diagnostics.copilotDatabaseSessions, 1);
-  assert.equal(summarize(result.events, { toolEvents: result.toolEvents }).toolCalls, 1);
-});
-
-test('a shutdown summary is priced per request, and uses the billed tokens and credits it itemizes', () => {
+test('a shutdown summary is priced per request, and uses the billed tokens and credits it itemizes', async t => {
+  const { writeLog, run } = await fixture(t);
   const shutdown = modelMetrics => ({ type: 'session.shutdown', id: 'end', timestamp: '2026-06-01T10:00:00Z', data: { modelMetrics } });
   const usage = { inputTokens: 600_000, outputTokens: 3000, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
   // Three 200K-token requests are not one request past the 272K long-context boundary.
-  const split = createCopilotParser('s')(shutdown({ 'gpt-5.4': { requests: { count: 3, cost: 1 }, usage } }));
+  await writeLog('split', [shutdown({ 'gpt-5.4': { requests: { count: 3, cost: 1 }, usage } })]);
+  // 60.714075 AI credits at one cent each; the itemized counts replace the plain totals.
+  await writeLog('billed', [shutdown({ 'claude-sonnet-4.6': { requests: { count: 3, cost: 1 },
+    usage: { ...usage, inputTokens: 358_139, outputTokens: 369, cacheReadTokens: 238_000, cacheWriteTokens: 120_132 },
+    totalNanoAiu: 60_714_075_000, tokenDetails: { input: { tokenCount: 10 }, cache_read: { tokenCount: 357_365 },
+      cache_write: { tokenCount: 122_103 }, output: { tokenCount: 2801 } } } })]);
+  const { events } = await run({ copilotDbs: [] });
+  const split = events.filter(event => event.sessionId === hash('copilot-cli', 'split'));
   assert.equal(split.length, 3);
   assert.equal(split.reduce((sum, event) => sum + estimateUsd(event), 0).toFixed(4), (0.6 * 2.5 + 0.003 * 15).toFixed(4));
   assert.ok(split.every(event => event.recordedUsd === undefined));
-  // 60.714075 AI credits at one cent each; the itemized counts replace the plain totals.
-  const billed = createCopilotParser('s')(shutdown({ 'claude-sonnet-4.6': { requests: { count: 3, cost: 1 },
-    usage: { ...usage, inputTokens: 358_139, outputTokens: 369, cacheReadTokens: 238_000, cacheWriteTokens: 120_132 },
-    totalNanoAiu: 60_714_075_000, tokenDetails: { input: { tokenCount: 10 }, cache_read: { tokenCount: 357_365 },
-      cache_write: { tokenCount: 122_103 }, output: { tokenCount: 2801 } } } }));
+  const billed = events.filter(event => event.sessionId === hash('copilot-cli', 'billed'));
   assert.equal(summarize(billed).totalTokens, 10 + 357_365 + 122_103 + 2801);
   assert.equal(billed.reduce((sum, event) => sum + event.recordedUsd, 0).toFixed(6), '0.607141');
   assert.equal(billed.reduce((sum, event) => sum + estimateUsd(event), 0).toFixed(6), '0.607141');

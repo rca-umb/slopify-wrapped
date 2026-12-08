@@ -92,10 +92,6 @@ export function decodeCollection(value) {
   return { events: mergePrivateUsage(events), toolEvents: mergeToolEvents(toolEvents), activityEvents: mergeActivityEvents(activityEvents) };
 }
 
-export function decodeExport(value) {
-  return decodeCollection(value).events;
-}
-
 // Preserve the numeric estimate when the model label is removed. Never write a
 // replacement price for a source whose model or service tier is unknown.
 export function privateUsage(events, privacy) {
@@ -128,8 +124,4 @@ export async function readCollection(path, { optional = false, imported = false 
   }
   try { return decodeCollection(value); }
   catch { throw new Error(`Invalid stats file: expected a version ${FORMAT} Slopify export with allowlisted stats only.`); }
-}
-
-export async function readExport(path, options) {
-  return (await readCollection(path, options)).events;
 }

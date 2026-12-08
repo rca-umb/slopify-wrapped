@@ -31,7 +31,8 @@ test('the page is one self-contained document with a screen, a share and a save 
   assert.equal(story.at(0).id, 'intro');
   assert.equal(story.at(-1).id, 'summary');
   assert.equal((page.match(/<section class="slide"/g) ?? []).length, story.length);
-  assert.equal((page.match(/<button type="button">Share<\/button><button type="button" class="quiet">Save image<\/button>/g) ?? []).length, story.length);
+  assert.equal((page.match(/<button[^>]*>Share<\/button>/g) ?? []).length, story.length);
+  assert.equal((page.match(/<button[^>]*>Save image<\/button>/g) ?? []).length, story.length);
   for (const { id } of story) assert.ok(page.includes(`data-id="${id}"`), id);
   // Nothing is fetched: no links, sources, imports or addresses other than the SVG namespace.
   assert.doesNotMatch(page, /<link|<img|<iframe|<object|<embed|\s(?:src|href|action)=["']|@import|XMLHttpRequest|WebSocket|sendBeacon/i);

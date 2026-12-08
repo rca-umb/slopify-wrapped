@@ -16,4 +16,3 @@ export function codexCount(usage, time = '2026-03-14T12:00:00Z') {
     total_token_usage: usage, last_token_usage: usage,
   } } };
 }
-export const diagnostics = () => ({ counterResets: 0, forkedSessions: 0 });

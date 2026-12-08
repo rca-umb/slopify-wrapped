@@ -8,12 +8,12 @@ import { addActivity, addUsage, children, hasId, records } from './io.js';
 const USD_PER_TICK = 1e-10;
 
 // Grok Build's own names for a model ("grok-4.5-build") bill as the model itself.
-export const grokModel = name => typeof name === 'string' ? name.replace(/^(grok-\d[\d.]*)-build(-fast)?$/, '$1$2') : name;
+const grokModel = name => typeof name === 'string' ? name.replace(/^(grok-\d[\d.]*)-build(-fast)?$/, '$1$2') : name;
 
 // The input count is the whole prompt; both cache buckets are inside it, and
 // reasoning is inside the output. Caches larger than the prompt they would sit
 // inside mean this row was written the other way: then they are separate.
-export function grokTokens(row) {
+function grokTokens(row) {
   const prompt = count(row?.inputTokens ?? 0);
   const cacheRead = count(row.cachedReadTokens ?? 0);
   const cacheWrite = count(row.cacheCreationTokens ?? 0);

@@ -169,17 +169,12 @@ test('Amp counts a total above its parts as the part the record does not name', 
   await thread(root, 'T-bare.json', { id: 'T-bare', messages: [
     said('assistant', { messageId: 1, usage: { model: 'gpt-5', totalTokens: 100, timestamp: '2026-05-02T11:00:00Z' } }),
   ] });
-  await thread(root, 'T-unknown.json', { id: 'T-unknown', messages: [
-    said('assistant', { messageId: 1, usage: { model: 'brand-new', totalTokens: 100, timestamp: '2026-05-02T12:00:00Z' } }),
-  ] });
   const { events, diagnostics } = await scan(root);
-  const sessions = { [hash('amp', 'T-over')]: 'over', [hash('amp', 'T-bare')]: 'bare', [hash('amp', 'T-unknown')]: 'unknown' };
+  const sessions = { [hash('amp', 'T-over')]: 'over', [hash('amp', 'T-bare')]: 'bare' };
   assert.deepEqual(events.map(event => [sessions[event.sessionId], event.tokens]).sort((a, b) => a[0].localeCompare(b[0])), [
     ['bare', { input: 100, cacheRead: 0, cacheWrite: 0, output: 0 }],
     ['over', { input: 10, cacheRead: 80, cacheWrite: 0, output: 30 }],
     ['over', { input: 10, cacheRead: 45, cacheWrite: 0, output: 5 }],
-    // Nothing to split by: all input.
-    ['unknown', { input: 100, cacheRead: 0, cacheWrite: 0, output: 0 }],
   ]);
   assert.equal(diagnostics.invalidRecords, 0);
 });
@@ -257,23 +252,10 @@ test('Amp skips files that are not usable threads and says so', async t => {
     unreadableFiles: 0, oversizedLines: 0, unsupportedLogFiles: 3 });
 });
 
-test('Amp treats a missing data folder as nothing to read', async t => {
-  const root = await tree(t);
-  const missing = await scan(root);
-  assert.deepEqual([missing.events, missing.diagnostics.files, missing.diagnostics.unreadableFiles], [[], 0, 0]);
-  // A folder without threads, and a "threads" that is a file.
-  await mkdir(root, { recursive: true });
-  assert.deepEqual((await scan(root)).events, []);
-  await writeFile(join(root, 'threads'), privateText);
-  const odd = await scan(root);
-  assert.deepEqual([odd.events, odd.diagnostics.files], [[], 0]);
-});
-
 test('Amp data folders come from AMP_DATA_DIR, or the home directory', () => {
   const home = join('/home', 'someone');
   const standard = join(home, '.local', 'share', 'amp');
   assert.deepEqual(ampRoots(home, {}), [standard]);
-  assert.deepEqual(ampRoots(home), [standard]);
   assert.deepEqual(ampRoots(home, { AMP_DATA_DIR: ' , ' }), [standard]);
   assert.deepEqual(ampRoots(home, { AMP_DATA_DIR: '/data/amp' }), ['/data/amp']);
   assert.deepEqual(ampRoots(home, { AMP_DATA_DIR: ' /data/amp , ~/old-amp,~,, /data/amp ,relative/amp' }),

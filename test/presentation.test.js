@@ -3,22 +3,30 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { summarize } from '../src/core.js';
 import { buildRecap } from '../src/recap.js';
-import { CARD_KINDS, heatField, reach, renderShareCard } from '../src/share-card.js';
+import { CARD_KINDS, heatField, renderShareCard } from '../src/share-card.js';
 import { agentLabel, buildStory, compact, modelLabel } from '../src/story.js';
-import { render, reveal } from '../src/terminal.js';
+import { reveal } from '../src/terminal.js';
 
 const demo = JSON.parse(await readFile(new URL('../examples/demo.json', import.meta.url), 'utf8'));
 const stats = summarize(demo.events, { year: 2026, timezone: 'UTC', toolEvents: demo.toolEvents });
 
-test('the same exclusions cover every output, including catalog-derived names', () => {
+// The recap as it is printed to a pipe.
+async function printed(summary) {
+  let text = '';
+  await reveal(summary, { output: { isTTY: false, write(value) { text += value; } } });
+  return text;
+}
+
+test('the same exclusions cover every output, including catalog-derived names', async () => {
   const options = { year: 2026, timezone: 'UTC', privacy: { models: false, tools: false, mcp: false } };
   const hidden = buildRecap(demo, options);
   const names = [...demo.events.map(event => event.model), ...demo.toolEvents.map(event => event.name)];
   const story = buildStory(hidden).map(slide => renderShareCard(hidden, slide.id));
   assert.ok(story.length > 8);
-  const output = [render(hidden), ...story].join('\n');
+  const text = await printed(hidden);
+  const output = [text, ...story].join('\n');
   // A name is a whole label, on a line or in a text node of its own; "edit" inside "edits" is not one.
-  const labels = new Set([...render(hidden).split(/\n| · |\s{2,}/), ...story.join('').matchAll(/>([^<>]+)</g)].flat().map(label => String(label).trim()));
+  const labels = new Set([...text.split(/\n| · |\s{2,}/), ...story.join('').matchAll(/>([^<>]+)</g)].flat().map(label => String(label).trim()));
   for (const name of names) {
     assert.equal(labels.has(name) || labels.has(modelLabel(name)), false, name);
     if (name.length > 6) assert.equal(output.includes(name), false, name);
@@ -88,7 +96,7 @@ test('every poster keeps labels as text and needs no network, script or font fil
   assert.throws(() => renderShareCard(summary, 'toString'), /Unknown card/);
 });
 
-test('a card with nothing to show is refused rather than drawn empty', () => {
+test('a card with nothing to show is refused rather than drawn empty', async () => {
   const summary = { ...stats, pricing: { knownUsd: 0, recordedUsd: 0, pricedEvents: 0, unpricedEvents: stats.events, mostExpensiveDay: null },
     activity: { gratitudeTurns: 0, pleaseTurns: 0, politeSessions: 0, politeAgents: [], permissionModes: [] }, history: {} };
   const kinds = buildStory(summary).map(slide => slide.id);
@@ -96,14 +104,14 @@ test('a card with nothing to show is refused rather than drawn empty', () => {
     assert.ok(!kinds.includes(kind), kind);
     assert.throws(() => renderShareCard(summary, kind), /nothing to put on it/);
   }
-  assert.doesNotMatch(render(summary), /\$0\.00|POLITE|RUDE/);
+  assert.doesNotMatch(await printed(summary), /\$0\.00|POLITE|RUDE/);
   const thanked = { ...summary, activity: { gratitudeTurns: 1, pleaseTurns: 0, politeSessions: 1, politeAgents: [{ name: 'codex', turns: 1 }], permissionModes: [] } };
-  assert.match(render(thanked), /HOW POLITE!\n  You said thanks 1 time\n  Across 1 session\n  Most polite to · codex · 1\n/);
+  assert.match(await printed(thanked), /HOW POLITE!\n  You said thanks 1 time\n  Across 1 session\n  Most polite to · codex · 1\n/);
   assert.match(words(renderShareCard(thanked, 'polite')), /time you said thanks to an agent\./);
   assert.match(renderShareCard(thanked, 'polite'), />Codex · 1</);
   const sworn = { ...summary, activity: { gratitudeTurns: 2, pleaseTurns: 5, politeSessions: 3, politeAgents: [{ name: 'codex', turns: 7 }],
     swearTurns: 12, swearSessions: 4, swearAgents: [{ name: 'claude-code', turns: 9 }, { name: 'codex', turns: 3 }], permissionModes: [] } };
-  assert.match(render(sworn), /HOW RUDE!\n  You swore 12 times\n  Across 4 sessions\n  Most sworn at · claude-code · 9\n/);
+  assert.match(await printed(sworn), /HOW RUDE!\n  You swore 12 times\n  Across 4 sessions\n  Most sworn at · claude-code · 9\n/);
   const rude = renderShareCard(sworn, 'rude');
   assert.match(rude, /How rude!/i);
   assert.match(rude, /data-final="12">12</);
@@ -115,10 +123,10 @@ test('a card with nothing to show is refused rather than drawn empty', () => {
   assert.throws(() => renderShareCard(onlyRude, 'polite'), /nothing to put on it/);
   assert.doesNotMatch(renderShareCard(onlyRude, 'rude'), /please and thank you/i);
   const asked = { ...summary, activity: { gratitudeTurns: 0, pleaseTurns: 1200, politeSessions: 40, politeAgents: [{ name: 'codex', turns: 1200 }], permissionModes: [] } };
-  assert.match(render(asked), /HOW POLITE!\n  You said please 1,200 times\n  Across 40 sessions\n/);
+  assert.match(await printed(asked), /HOW POLITE!\n  You said please 1,200 times\n  Across 40 sessions\n/);
   assert.match(words(renderShareCard(asked, 'polite')), /times you said please to an agent\./);
   const both = { ...summary, activity: { gratitudeTurns: 3, pleaseTurns: 1, politeSessions: 2, politeAgents: [{ name: 'codex', turns: 4 }], permissionModes: [] } };
-  assert.match(render(both), /You said please 1 time and thanks 3 times\n/);
+  assert.match(await printed(both), /You said please 1 time and thanks 3 times\n/);
   const card = renderShareCard(both, 'polite');
   assert.match(card, /data-final="4">4</);
   assert.match(words(card), /times you said please or thanks to an agent\./);
@@ -128,11 +136,11 @@ test('a card with nothing to show is refused rather than drawn empty', () => {
   assert.match(empty[0].lines, /No usage found/);
 });
 
-test('politeness is credited to the model where one is known, and the weekend comment follows the share shown', () => {
+test('politeness is credited to the model where one is known, and the weekend comment follows the share shown', async () => {
   const activity = { gratitudeTurns: 3, pleaseTurns: 1, politeSessions: 2, politeAgents: [{ name: 'codex', turns: 4 }],
     politeModels: [{ name: 'gpt-5', turns: 3 }, { name: 'claude-fable-5-2', turns: 1 }], permissionModes: [] };
   assert.match(words(renderShareCard({ ...stats, activity }, 'polite')), /Most polite to GPT-5 · 3/);
-  assert.match(render({ ...stats, activity }), /Most polite to · gpt-5 · 3\n/);
+  assert.match(await printed({ ...stats, activity }), /Most polite to · gpt-5 · 3\n/);
   assert.match(words(renderShareCard({ ...stats, activity: { ...activity, politeModels: [] } }, 'polite')), /Most polite to Codex · 4/);
   const weekend = share => words(renderShareCard({ ...stats, totalTokens: 1000, weekendTokens: share * 10 }, 'weekend'));
   for (const [share, comment] of [[0, 'You mostly took weekends off.'], [24, 'You mostly took weekends off.'], [25, 'No days off.'], [28, 'No days off.'],
@@ -174,10 +182,9 @@ test('names and big numbers are made readable without changing what they refer t
     [999_999, '1.00M'], [3_045_263_870, '3.05B'], [2.5e12, '2.50T']]) assert.equal(compact(value), label);
 });
 
-test('piped reveal is identical to plain text and never emits terminal control codes', async () => {
-  let contents = '';
-  await reveal(stats, { output: { isTTY: false, write(value) { contents += value; } } });
-  assert.equal(contents, render(stats));
+test('a piped recap carries no terminal control codes', async () => {
+  const contents = await printed(stats);
+  assert.match(contents, /YOUR 2026 WRAPPED/);
   assert.doesNotMatch(contents, /\x1b/);
 });
 
@@ -185,8 +192,7 @@ test('piped reveal is identical to plain text and never emits terminal control c
 // all the blobs can reach, on the poster, with room for the blur and nothing beyond.
 test('every heat filter is worked out over the blobs\' reach on the poster, not the default margin', () => {
   // Turned a quarter, a wide blob stands tall; it drifts from its centre and grows.
-  const turned = reach([['soft', 500, 500, 300, 100, 90, 1]]);
-  assert.deepEqual(turned.map(Math.round), [342, 200, 600, 912]);
+  assert.match(heatField('x', 'green', [['soft', 500, 500, 300, 100, 90, 1]]), /<filter id="heat-x" filterUnits="userSpaceOnUse" x="254" y="112" width="434" height="888"/);
   const field = heatField('x', 'green', [['soft', 500, 500, 300, 100, 0, 1]], { within: [0, 0, 700, 2000] });
   assert.match(field, /<filter id="heat-x" filterUnits="userSpaceOnUse" x="112" y="312" width="676" height="434"/);
   // Heat in one corner is not worked out down the rest of the poster.

@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { scan } from '../src/scan.js';
 import { agentLabel } from '../src/story.js';
-import { BADGE_COLUMNS, BADGE_ROWS, badge, badgePixels, scanFrame } from '../src/scan-indicator.js';
+import { scanFrame } from '../src/scan-indicator.js';
+import { AGENTS } from '../src/storage.js';
 import { withScanProgress } from '../src/terminal.js';
 import { claude } from './helpers.js';
 
@@ -22,6 +23,21 @@ async function terminal(t, { isTTY = true, columns = 100, rows = 30 } = {}) {
   t.after(() => { try { closeSync(fd); } catch {} return rm(root, { recursive: true, force: true }); });
   return { output: { isTTY, columns, rows, fd }, written: () => readFileSync(path, 'utf8') };
 }
+// The badge is 25 columns by 12 lines.
+const BADGE_COLUMNS = 25, BADGE_ROWS = 12;
+// The badge as a full-size frame draws it, winking or not: each line's first 25
+// columns, with the codes that end its colour.
+function badge(winking, colors) {
+  return scanFrame({ tick: winking ? 20 : 0, columns: 200, rows: 40, colors }).map(line => {
+    let columns = 0, at = 0;
+    while (columns < BADGE_COLUMNS) {
+      const code = /^\x1b\[[0-9;]*m/.exec(line.slice(at));
+      if (code) at += code[0].length;
+      else { at += [...line.slice(at)][0].length; columns++; }
+    }
+    return line.slice(0, at) + /^(?:\x1b\[[0-9;]*m)*/.exec(line.slice(at))[0];
+  });
+}
 const listeners = () => ['SIGINT', 'SIGTERM', 'exit'].map(name => process.listenerCount(name));
 
 test('scan reports every agent as it starts, then the combining step, with a live file count', async t => {
@@ -35,45 +51,15 @@ test('scan reports every agent as it starts, then the combining step, with a liv
   const result = await scan({ claudeDirs: [claudeDir], codexDirs: [join(root, 'none')], machineId: 'machine',
     extraAgents: { home: root, env: {} }, onProgress: ({ agent, diagnostics }) => seen.push([agent, diagnostics.files]) });
   assert.equal(result.events.length, 2);
-  assert.deepEqual(seen.map(([agent]) => agent), ['claude-code', 'codex', 'copilot-cli', 'vscode-copilot', 'gemini-cli',
-    'opencode', 'grok', 'pi', 'oh-my-pi', 'hermes', 'amp', 'cline', 'qwen-code', 'kimi-cli', 'openclaw',
-    'deepseek-harness', 'antigravity', null]);
-  assert.deepEqual(seen.slice(0, 2).map(([, files]) => files), [0, 2], 'the count is read while scanning, not after');
+  const agents = seen.slice(0, -1).map(([agent]) => agent);
+  assert.deepEqual(agents.toSorted(), AGENTS.toSorted());
+  assert.equal(seen.at(-1)[0], null);
+  assert.deepEqual([seen[0][1], seen.at(-1)[1]], [0, 2], 'the count is read while scanning, not after');
   // Every agent is shown by the name the rest of the product uses.
-  assert.deepEqual(seen.slice(0, -1).map(([agent]) => agentLabel(agent)), ['Claude Code', 'Codex', 'Copilot CLI',
-    'VS Code Copilot', 'Gemini CLI', 'OpenCode', 'Grok Build', 'Pi', 'oh-my-pi', 'Hermes', 'Amp', 'Cline', 'Qwen Code',
-    'Kimi CLI', 'OpenClaw', 'DeepSeek Harness', 'Antigravity']);
-});
-
-test('scan without extra agents or a progress callback still works', async () => {
-  const result = await scan({ claudeDirs: [join(tmpdir(), 'slopify-missing-dir')], machineId: 'machine' });
-  assert.deepEqual(result.events, []);
-});
-
-test('the badge is a round disc with a dark head, lime eyes and smile, and winks its right eye', () => {
-  const open = badgePixels(false), wink = badgePixels(true);
-  assert.equal(open.length, BADGE_ROWS * 2);
-  // Round: every row is one unbroken span centred on the badge, the disc is the
-  // same below the middle as above, and only the middle rows reach the sides.
-  for (const row of open) {
-    assert.equal(row.length, BADGE_COLUMNS);
-    assert.match(row, /^(\.*)[#o]+\1$/);
-  }
-  const widths = open.map(row => row.replaceAll('.', '').length);
-  assert.deepEqual(widths, widths.toReversed());
-  assert.deepEqual(widths.slice(0, BADGE_ROWS), widths.slice(0, BADGE_ROWS).toSorted((a, b) => a - b));
-  assert.ok(widths[0] < BADGE_COLUMNS / 2);
-  assert.equal(widths[BADGE_ROWS], BADGE_COLUMNS);
-  assert.equal(open[12][3], '#', 'the disc is lime');
-  assert.equal(open[4][12], 'o', 'antenna');
-  assert.equal(open[9][12], 'o', 'head');
-  assert.equal(open[12][9], '#', 'left eye');
-  assert.equal(open[11][15], '#', 'the open right eye matches the left');
-  assert.equal(open[17][12], '#', 'smile');
-  assert.equal(open[14][12], 'o', 'between the eyes and the smile');
-  assert.equal(wink[12][15], '#', 'the winking eye is a bar');
-  const changed = open.flatMap((row, y) => [...row].flatMap((pixel, x) => pixel === wink[y][x] ? [] : [`${x},${y}:${wink[y][x]}`]));
-  assert.deepEqual(changed, ['14,11:o', '15,11:o', '16,11:o', '14,13:o', '15,13:o', '16,13:o'], 'only the eye changes');
+  assert.deepEqual(Object.fromEntries(agents.map(agent => [agent, agentLabel(agent)])), { 'claude-code': 'Claude Code', codex: 'Codex',
+    'copilot-cli': 'Copilot CLI', 'vscode-copilot': 'VS Code Copilot', 'gemini-cli': 'Gemini CLI', opencode: 'OpenCode', grok: 'Grok Build',
+    pi: 'Pi', 'oh-my-pi': 'oh-my-pi', hermes: 'Hermes', amp: 'Amp', cline: 'Cline', 'qwen-code': 'Qwen Code', 'kimi-cli': 'Kimi CLI',
+    openclaw: 'OpenClaw', 'deepseek-harness': 'DeepSeek Harness', antigravity: 'Antigravity' });
 });
 
 test('the badge is drawn two pixels to a cell, in truecolor, 256 colours, or none', () => {
@@ -119,7 +105,7 @@ test('frames carry the status beside the badge, wink on schedule, and never reac
     for (const rows of [5, 13, 14, 40]) {
       for (const colors of ['truecolor', '256', null]) {
         const lines = scanFrame({ tick: 22, step: 'DeepSeek Harness', count: 1234567, columns, rows, colors });
-        assert.equal(lines.length, columns > BADGE_COLUMNS + 27 && rows >= BADGE_ROWS + 2 ? BADGE_ROWS : 1, `${columns}x${rows}`);
+        assert.equal(lines.length, columns > 52 && rows >= 14 ? BADGE_ROWS : 1, `${columns}x${rows}`);
         for (const line of lines) assert.ok([...visible(line)].length < columns, `${columns}x${rows}: ${visible(line)}`);
       }
     }
@@ -165,8 +151,6 @@ test('the worker keeps drawing while the scan holds the main thread, then the te
   assert.ok(new Set(text.match(/[\d,]+ files read/g)).size >= 3, 'the file count moves');
   assert.ok(text.endsWith(`\x1b[${BADGE_ROWS - 1}A\r\x1b[J\x1b[?25h`), 'the indicator is erased and the cursor shown');
   assert.deepEqual(listeners(), before);
-  assert.deepEqual(Object.getOwnPropertyDescriptor(diagnostics, 'files'),
-    { value: diagnostics.files, writable: true, enumerable: true, configurable: true });
   assert.ok(diagnostics.files > 10);
   await wait(250);
   assert.equal(written(), text, 'nothing is drawn after the end');

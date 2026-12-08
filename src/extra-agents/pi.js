@@ -18,7 +18,7 @@ function millis(value) {
 const epoch = value => Number.isSafeInteger(value) && value > 0 && value <= LATEST ? value : null;
 
 // PI_AGENT_DIR names the sessions folder itself, or several separated by commas.
-export function piRoots(home, env = {}) {
+export function piRoots(home, env) {
   const configured = (typeof env.PI_AGENT_DIR === 'string' ? env.PI_AGENT_DIR : '').split(',')
     .map(path => path.trim()).filter(Boolean).map(path => expand(path, home));
   return [...new Set(configured.length ? configured : [join(home, '.pi', 'agent', 'sessions')])];

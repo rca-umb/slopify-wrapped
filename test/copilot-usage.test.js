@@ -4,7 +4,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FALLBACK_REQUEST, copilotTokens } from '../src/adapters/copilot.js';
 import { scan } from '../src/scan.js';
 import { hash, mergeEvents, total } from '../src/core.js';
 import { machineId } from './helpers.js';
@@ -46,13 +45,6 @@ const details = (input, cacheRead, cacheWrite, output) => ({ input: { tokenCount
 const receipt = (id, time, usage) => ({ type: 'session.usage_record', id, timestamp: time, data: { usage } });
 const tokensOf = (events, session) => events.filter(event => event.sessionId === hash('copilot-cli', session))
   .reduce((sum, event) => sum + total(event.tokens), 0);
-
-test('Copilot input and output that cannot hold their caches and reasoning keep them as separate buckets', () => {
-  assert.deepEqual(copilotTokens({ inputTokens: 100, cacheReadTokens: 80, cacheWriteTokens: 50, outputTokens: 10, reasoningTokens: 4 }),
-    { input: 100, cacheRead: 80, cacheWrite: 50, output: 10 });
-  assert.deepEqual(copilotTokens({ inputTokens: 100, cacheReadTokens: 80, outputTokens: 10, reasoningTokens: 25 }),
-    { input: 20, cacheRead: 80, cacheWrite: 0, output: 35 });
-});
 
 test('a compaction counts once from its own record, though later summaries bill it again', async t => {
   const { writeLog, run } = await fixture(t);
@@ -103,10 +95,11 @@ test('a stretch that never reached a summary is counted from its replies', async
     // Resumed with no shutdown: the first process never summarized its calls.
     resume(at(11)), reply('k3', at(11, 1), 7, 'mystery-model')];
   await writeLog('killed', killed);
-  // Before any finished stretch is known, one request reads the built-in average.
+  // Before any finished stretch is known, one request reads the built-in average:
+  // 1500 uncached input, 57,000 cache reads and 900 cache writes.
   const alone = await run();
   assert.equal(alone.events.length, 3);
-  assert.equal(tokensOf(alone.events, 'killed'), 3 * total({ ...FALLBACK_REQUEST, output: 0 }) + 30 + 40 + 7);
+  assert.equal(tokensOf(alone.events, 'killed'), 3 * (1500 + 57_000 + 900) + 30 + 40 + 7);
   await writeLog('done', [start('done', at(9)), reply('d1', at(9, 1), 20, 'gpt-5.4'), reply('d2', at(9, 2), 20, 'gpt-5.4'),
     reply('d3', at(9, 3), 10, 'claude-sonnet-4.6'),
     shutdown('d', at(9, 4), { 'gpt-5.4': { requests: { count: 2 }, usage: plain(1000, 40, 900) },

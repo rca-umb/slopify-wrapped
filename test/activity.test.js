@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { manners, createActivityParser, mergeActivityEvents, summarizeActivity } from '../src/activity.js';
+import { manners, createActivityParser, summarizeActivity } from '../src/activity.js';
 
 const isGratitude = content => manners(content).includes('gratitude');
 const isPlease = content => manners(content).includes('please');
@@ -120,29 +120,23 @@ test('Claude compaction summaries, metadata and tool results cannot create grati
   assert.deepEqual(parse(human('result',[{type:'tool_result',content:'thanks'}])),[]);
 });
 
-test('Claude tool-result messages and assistant prose cannot create gratitude', () => {
+test('Claude assistant prose cannot create gratitude', () => {
   const parse = createActivityParser('claude-code',source);
-  parse(human('a','thanks'));
-  assert.deepEqual(parse(human('b',[{type:'tool_result',content:'thanks'}])),[]);
   assert.deepEqual(parse({type:'assistant',message:{content:'thank you'}},true),[]);
-  assert.deepEqual(parse(human('internal','thanks',{isMeta:true,permissionMode:'PRIVATE'})),[]);
 });
 
-test('Codex mirrored user records count one turn', () => {
+test('Codex turn settings record their approval and sandbox modes', () => {
   const parse = createActivityParser('codex',source);
   const context = turn_id => ({type:'turn_context',timestamp:time,payload:{turn_id,approval_policy:'never',sandbox_policy:{type:'workspace-write',privateInfo:'ignore'}}});
-  const events = parse(context('one'));
-  events.push(...parse({type:'response_item',timestamp:time,payload:{type:'message',role:'user',content:[{type:'input_text',text:'thanks!'}]}}));
-  events.push(...parse({type:'event_msg',timestamp:time,payload:{type:'user_message',message:'thanks!'}}));
-  events.push(...parse(context('two')));
-  assert.equal(mergeActivityEvents(events).filter(e=>e.kind==='gratitude').length,1);
+  const events = [...parse(context('one')), ...parse(context('two'))];
   assert.deepEqual(summarizeActivity(events).permissionModes,[{mode:'never',sessions:1},{mode:'workspace-write',sessions:1}]);
 });
 
 test('Copilot uses recorded permissions, excludes auto-authored messages, deduplicates by native message ID', () => {
   const parse = createActivityParser('copilot-cli',source);
   const message = (data={}) => ({type:'user.message',timestamp:time,data:{messageId:'raw-message',content:'THX',...data}});
-  const events = [...parse(message()), ...parse(message()), ...parse(message({agentAuthored:true})),
+  // A replay of a message, written later, is the same message.
+  const events = [...parse(message()), ...parse({...message(),timestamp:'2026-04-15T15:05:00.000Z'}), ...parse(message({messageId:'automated',agentAuthored:true})),
     ...parse({type:'session.permissions_changed',timestamp:time,data:{mode:'allow-all'}}),
     ...parse({type:'session.mode_changed',timestamp:time,data:{newMode:'autopilot'}})];
   const result = summarizeActivity(events);

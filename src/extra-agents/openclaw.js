@@ -11,7 +11,7 @@ const LAST_INSTANT = 253_402_300_799_999;
 
 // OPENCLAW_DIR is one home or a comma-separated list. Without it, the home is
 // looked for under OpenClaw's name and the three names it had before.
-export function openClawRoots(home, env = {}) {
+export function openClawRoots(home, env) {
   const listed = (typeof env.OPENCLAW_DIR === 'string' ? env.OPENCLAW_DIR : '').split(',')
     .map(entry => entry.trim()).filter(Boolean)
     .map(entry => entry === '~' ? home : entry.startsWith('~/') ? join(home, entry.slice(2)) : entry);
@@ -265,7 +265,8 @@ async function database(path, state, out) {
       } catch {
         session = timeline(typeof id === 'string' ? id : null, true);
         for (const { seq } of db.prepare('SELECT seq FROM transcript_events WHERE session_id IS ? ORDER BY seq').all(id)) {
-          try { for (const row of single.iterate(id, seq)) take(row, session); }
+          // Read whole: a statement whose iteration threw throws again on its next use.
+          try { for (const row of single.all(id, seq)) take(row, session); }
           catch { out.diagnostics.malformedLines++; }
         }
       }

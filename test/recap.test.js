@@ -6,7 +6,7 @@ import { buildRecap, combine } from '../src/recap.js';
 import { decodeCollection, encodeExport } from '../src/storage.js';
 import { renderShareCard } from '../src/share-card.js';
 import { buildStory } from '../src/story.js';
-import { render } from '../src/terminal.js';
+import { reveal } from '../src/terminal.js';
 
 const machineId = hash('demo machine');
 const time = '2026-01-01T00:00:01Z';
@@ -17,7 +17,14 @@ function usage() {
 }
 const collection = (events, activityEvents = [], toolEvents = []) => ({ events, activityEvents, toolEvents });
 
-test('masked price follows the full usage snapshot across exports and merge orders', () => {
+// The recap as it is printed to a pipe.
+async function printed(summary) {
+  let text = '';
+  await reveal(summary, { output: { isTTY: false, write(value) { text += value; } } });
+  return text;
+}
+
+test('masked price follows the full usage snapshot across exports and merge orders', async () => {
   const partial = usage();
   const finished = { ...partial, tokens: { ...partial.tokens, output: 60 } };
   const masked = decodeCollection(JSON.parse(encodeExport([partial], { models: false })));
@@ -30,7 +37,7 @@ test('masked price follows the full usage snapshot across exports and merge orde
     assert.equal(recap.pricing.knownUsd, estimateUsd(finished));
     assert.equal(recap.events, 1);
     for (const { id } of buildStory(recap)) assert.ok(!renderShareCard(recap, id).includes(finished.model));
-    assert.ok(!render(recap).includes(finished.model));
+    assert.ok(!(await printed(recap)).includes(finished.model));
   }
 });
 
@@ -74,7 +81,7 @@ test('portable records reject paths, endpoints, invalid cost inputs, and content
   const event = usage();
   const doc = JSON.parse(encodeExport([event], {}));
   const invalid = [{ model: 'C:/Users/client' }, { serviceTier: 'client/private' }, { cacheWrite1h: 501 },
-    { cacheWrite12h: -1 }, { apiUsd: -1 }, { gratitudeId: hash('removed field') }];
+    { cacheWrite12h: -1 }, { apiUsd: -1 }];
   for (const fields of invalid) assert.throws(() => decodeCollection({ ...doc, events: [{ ...event, ...fields }] }));
   const activity = { id: hash('permission'), sessionId: event.sessionId, machineId, agent: event.agent,
     timestamp: time, kind: 'permission', mode: 'autopilot' };

@@ -32,7 +32,7 @@ const swear = worded([
 const bareThanks = /^ty[\s.!🙏❤️♥]*$/iu;
 const EDGE = 500;
 const said = (text, words) => text.matchAll(words).some(match => match.index < EDGE || text.length - match.index - match[0].length < EDGE);
-export const COURTESIES = ['gratitude', 'please'];
+const COURTESIES = ['gratitude', 'please'];
 export const MANNERS = [...COURTESIES, 'swear'];
 
 // What a message shows of its writer's manners: 'gratitude' for a thank-you,

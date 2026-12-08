@@ -111,15 +111,6 @@ test('CLI wires custom Copilot SQLite index paths and keeps stdout valid JSON', 
   assert.ok(!output.stdout.includes('internal-model'));
 });
 
-test('stdout export is valid JSON, with diagnostics kept on stderr', async t => {
-  const { claudeDir, run, flags } = await workspace(t);
-  await writeFile(join(claudeDir, 'one.jsonl'), `${JSON.stringify(claude())}\n{unfinished`);
-  const output = run('export', '--no-models', ...flags);
-  assert.equal(output.status, 0, output.stderr);
-  assert.equal(JSON.parse(output.stdout).events[0].model, 'a secret model');
-  assert.match(output.stderr, /malformed/);
-});
-
 test('config privacy, empty scans, help, and input errors work', async t => {
   const { root, claudeDir, run, flags } = await workspace(t);
   assert.equal(run('--help').status, 0);

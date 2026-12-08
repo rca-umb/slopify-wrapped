@@ -7,11 +7,8 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { scanExtraAgents } from '../src/extra-agents/index.js';
-import { antigravityModel } from '../src/extra-agents/antigravity.js';
-import { grokModel, grokTokens } from '../src/extra-agents/grok.js';
 import { hash, mergeEvents, summarize, TOKEN_KEYS } from '../src/core.js';
 import { estimateUsd, summarizePricing } from '../src/pricing.js';
-import { agentLabel } from '../src/story.js';
 
 const privateText = 'PRIVATE_MARKER_DO_NOT_EXPORT';
 const second = Date.parse('2026-09-20T10:01:02.000Z') / 1000;
@@ -120,7 +117,6 @@ test('Antigravity reads token buckets, model labels and times from conversation 
   assert.deepEqual([toolEvents, activityEvents], [[], []]);
   assert.equal(diagnostics.invalidRecords, 0);
   assert.ok(estimateUsd(events[1]) > 0);
-  assert.equal(agentLabel('antigravity'), 'Antigravity');
 });
 
 test('Antigravity counts a response once across its step, its generation, retries and copied folders', async t => {
@@ -150,16 +146,19 @@ test('Antigravity counts a response once across its step, its generation, retrie
   assert.equal(events.at(-1).tokens.cacheRead, 500_131);
 });
 
-test('Antigravity model labels resolve to one name per model, and unknown ones stay unknown', () => {
-  for (const [label, model] of [['Gemini 3.8 Flash (High)', 'gemini-3.8-flash'], ['Gemini 3.6 Flash (Low)', 'gemini-3.6-flash'],
+test('Antigravity model labels resolve to one name per model, and unknown ones stay unknown', async t => {
+  const root = await tree(t);
+  const labels = [['Gemini 3.8 Flash (High)', 'gemini-3.8-flash'], ['Gemini 3.6 Flash (Low)', 'gemini-3.6-flash'],
     ['MODEL_PLACEHOLDER_M318', 'gemini-3.8-flash'], ['model_placeholder_m402', 'claude-opus-5-5'],
     ['Gemini 3 Pro', 'gemini-3-pro-preview'], ['gemini-3.1-pro-high', 'gemini-3.1-pro-preview'],
     ['gemini-pro-agent', 'gemini-3.1-pro-preview'], ['Gemini 2.5 Flash Thinking', 'gemini-2.5-flash'],
     ['Claude Sonnet 4.5 (Thinking)', 'claude-sonnet-4-5'], ['Claude 3.7 Sonnet', 'claude-3-7-sonnet'],
     ['gemini-4-argon-medium', 'gemini-4-argon'], ['GPT-OSS 120B (Medium)', 'gpt-oss-120b'],
-    ['MODEL_PLACEHOLDER_M9999', null], ['', null], ['/Users/someone/model', null], [`gemini ${privateText} and more words`, null]]) {
-    assert.equal(antigravityModel(label), model, label);
-  }
+    ['MODEL_PLACEHOLDER_M9999', 'unknown'], ['/Users/someone/model', 'unknown'], [`gemini ${privateText} and more words`, 'unknown']];
+  await conversation(join(root, 'conversations', 'labels.db'), { generations: labels.map(([label], index) =>
+    [index + 1, { label, time: second + index, row: { input: index + 1, output: 1, response: `r${index}` } }]) });
+  const { events } = await scan({ antigravityDirs: [root] });
+  assert.deepEqual(events.toSorted((a, b) => a.tokens.input - b.tokens.input).map(event => event.model), labels.map(([, model]) => model));
 });
 
 test('Antigravity dates undated rows by their neighbours or the conversation start, counts step-only databases, and skips what it cannot read', async t => {
@@ -287,7 +286,6 @@ test('Grok Build splits a turn by model, takes cache out of the prompt count and
   assert.deepEqual(activityEvents.map(event => [event.kind, event.agent, event.sessionId]), [['gratitude', 'grok', hash('grok', 's1')]]);
   assert.deepEqual(toolEvents, []);
   assert.equal(diagnostics.invalidRecords, 1);
-  assert.equal(agentLabel('grok'), 'Grok Build');
 });
 
 test('Grok Build counts a copied turn once, leaves subagent sessions to their parent and floors partial costs', async t => {
@@ -424,13 +422,16 @@ test('Grok Build rows keep their ids as a session grows, a copy of it appears an
   for (let cut = 1; cut < lines.length; cut++) grows(await scanOf(cut, false), full);
 });
 
-test('Grok Build names and prompt counts are normalized', () => {
-  assert.deepEqual(['grok-4.5-build', 'grok-4.7-build-fast', 'grok-build-0.1', 'grok-4.5', 'claude-fable-5-2', undefined].map(grokModel),
-    ['grok-4.5', 'grok-4.7-fast', 'grok-build-0.1', 'grok-4.5', 'claude-fable-5-2', undefined]);
-  // Cache counts larger than the prompt they would sit inside are buckets of their own.
-  assert.deepEqual(grokTokens({ inputTokens: 100, outputTokens: 7, cachedReadTokens: 90, cacheCreationTokens: 40 }),
-    { input: 100, cacheRead: 90, cacheWrite: 40, output: 7 });
-  assert.throws(() => grokTokens({ inputTokens: 1.5 }));
+test('Grok Build names and prompt counts are normalized', async t => {
+  const root = await tree(t);
+  // Only Grok Build's own aliases are renamed; caches larger than the prompt they would sit inside are buckets of their own.
+  await session(root, 's1', [turn({ event: 'e1', usage: { modelUsage: {
+    'grok-build-0.1': { inputTokens: 100, outputTokens: 7, cachedReadTokens: 90, cacheCreationTokens: 40 },
+    'claude-fable-5-2': { inputTokens: 10, outputTokens: 1 } } } })]);
+  const { events } = await scan({ grokDirs: [root] });
+  assert.deepEqual(events.map(event => [event.model, event.tokens]).sort(), [
+    ['claude-fable-5-2', { input: 10, cacheRead: 0, cacheWrite: 0, output: 1 }],
+    ['grok-build-0.1', { input: 100, cacheRead: 90, cacheWrite: 40, output: 7 }]]);
 });
 
 test('CLI finds both agents under the home directory and carries them through an export', async t => {

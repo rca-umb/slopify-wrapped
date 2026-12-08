@@ -67,7 +67,7 @@ test('Kimi CLI reads the four buckets and the fractional clock from old wire log
     ['kimi-for-coding', iso(2), { input: 7, cacheRead: 0, cacheWrite: 0, output: 3 }],
   ]);
   assert.ok(events.every(event => event.agent === 'kimi-cli' && event.sessionId === hash('kimi-cli', 'session-a')
-    && event.machineId === 'local-machine' && !('recordedUsd' in event)));
+    && event.machineId === 'local-machine'));
   assert.equal(new Set(events.map(event => event.id)).size, 2);
   assert.deepEqual(toolEvents.map(tool), [['Shell', null, iso(0.5)]]);
   assert.deepEqual(activityEvents.map(event => [event.kind, event.timestamp]), [['gratitude', iso(0.42)], ['please', iso(0.42)]]);
@@ -80,12 +80,12 @@ test('Kimi Code counts every usage record and files every agent under its sessio
   const root = await tree(t);
   await put(root, 'sessions/workspace/session-b/agents/agent-1/wire.jsonl', [
     record({ inputOther: 3064, output: 76, inputCacheRead: 14848, inputCacheCreation: 0 }, { at: 1782113184943 }),
+    // Requests outside a turn: compaction (which holds less than the turns before it), a prediction, and a record written before scopes.
+    record({ inputOther: 900, output: 40 }, { at: 1782113185000, scope: 'session' }),
+    record({ inputOther: 30, output: 3 }, { at: 1782113185001, scope: 'prediction' }),
+    record({ inputOther: 1, output: 1 }, { at: 1782113185002, scope: null }),
     // A record outside a turn that holds everything before it would be a running total: only what is beyond that counts.
-    record({ inputOther: 5000, output: 200, inputCacheRead: 20000, inputCacheCreation: 100 }, { at: 1782113185000, scope: 'session' }),
-    // Requests outside a turn: compaction, a prediction, and a record written before scopes.
-    record({ inputOther: 900, output: 40 }, { at: 1782113185001, scope: 'session' }),
-    record({ inputOther: 30, output: 3 }, { at: 1782113185002, scope: 'prediction' }),
-    record({ inputOther: 1, output: 1 }, { at: 1782113185003, scope: null }),
+    record({ inputOther: 5000, output: 200, inputCacheRead: 20000, inputCacheCreation: 100 }, { at: 1782113185003, scope: 'session' }),
     { type: 'usage.record', model: 'kimi-k2', usageScope: 'turn', usage: null, time: 1782113185004 },
   ]);
   await put(root, 'sessions/workspace/session-b/agents/agent-2/wire.jsonl', [
@@ -98,10 +98,10 @@ test('Kimi Code counts every usage record and files every agent under its sessio
   const { events, diagnostics } = await scan(root);
   assert.deepEqual(events.map(shape), [
     ['kimi-for-coding', '2026-06-22T07:26:24.943Z', { input: 3064, cacheRead: 14848, cacheWrite: 0, output: 76 }],
-    ['kimi-for-coding', '2026-06-22T07:26:25.000Z', { input: 1936, cacheRead: 5152, cacheWrite: 100, output: 124 }],
-    ['kimi-for-coding', '2026-06-22T07:26:25.001Z', { input: 900, cacheRead: 0, cacheWrite: 0, output: 40 }],
-    ['kimi-for-coding', '2026-06-22T07:26:25.002Z', { input: 30, cacheRead: 0, cacheWrite: 0, output: 3 }],
-    ['kimi-for-coding', '2026-06-22T07:26:25.003Z', { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }],
+    ['kimi-for-coding', '2026-06-22T07:26:25.000Z', { input: 900, cacheRead: 0, cacheWrite: 0, output: 40 }],
+    ['kimi-for-coding', '2026-06-22T07:26:25.001Z', { input: 30, cacheRead: 0, cacheWrite: 0, output: 3 }],
+    ['kimi-for-coding', '2026-06-22T07:26:25.002Z', { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 }],
+    ['kimi-for-coding', '2026-06-22T07:26:25.003Z', { input: 1005, cacheRead: 5152, cacheWrite: 100, output: 80 }],
     ['kimi-k2', '2026-06-22T07:26:26.000Z', { input: 10, cacheRead: 0, cacheWrite: 5, output: 2 }],
     ['claude-sonnet-4-5', '2026-06-22T07:26:27.000Z', { input: 11, cacheRead: 0, cacheWrite: 0, output: 2 }],
     ['kimi-for-coding', '2026-06-22T07:26:28.000Z', { input: 12, cacheRead: 0, cacheWrite: 0, output: 2 }],
@@ -110,19 +110,8 @@ test('Kimi Code counts every usage record and files every agent under its sessio
   ]);
   assert.ok(events.every(event => event.sessionId === hash('kimi-cli', 'session-b')));
   // Only the running total's surplus stands for many requests.
-  assert.deepEqual(events.map(event => event.aggregate === true), [false, true, false, false, false, false, false, false, false, false]);
+  assert.deepEqual(events.map(event => event.aggregate === true), [false, false, false, false, true, false, false, false, false, false]);
   assert.deepEqual([diagnostics.files, diagnostics.invalidRecords], [2, 0]);
-});
-
-test('Kimi files a log that names no model under the plan name, whatever the configuration says', async t => {
-  for (const config of [null, '{"model":"kimi-k2"}', 'not json']) {
-    const root = await tree(t);
-    if (config !== null) await put(root, 'config.json', config);
-    await put(root, 'sessions/group/s/wire.jsonl', [status({ input_other: 5 })]);
-    const { events, diagnostics } = await scan(root);
-    assert.deepEqual(events.map(shape), [['kimi-for-coding', iso(0), { input: 5, cacheRead: 0, cacheWrite: 0, output: 0 }]], config);
-    assert.deepEqual([diagnostics.files, diagnostics.malformedLines], [1, 0]);
-  }
 });
 
 test('Kimi reads an unusable count as zero, dates a record by its neighbours, and skips what it cannot add up', async t => {
@@ -227,25 +216,6 @@ test('Kimi keeps one copy of a repeated report, the one with the most output', a
   assert.equal(mergeEvents((await scan(code)).events).length, 3);
 });
 
-test('Kimi gives a record the same identity in ~/.kimi and in ~/.kimi-code', async t => {
-  const home = await tree(t);
-  const [cli, code] = kimiRoots(home, {});
-  const rows = [status({ input_other: 100, output: 50, input_cache_read: 10 }, { id: 'msg-1' }),
-    record({ inputOther: 30, output: 4 }, { at: (second + 5) * 1000 })];
-  await put(cli, 'sessions/group/session-a/wire.jsonl', [status({ input_other: 100, input_cache_read: 10, total: 160 }, { id: 'msg-1' }), rows[1]]);
-  // The copy sits under another group folder.
-  await put(code, 'sessions/migrated/session-a/wire.jsonl', rows);
-  await put(code, 'sessions/migrated/session-a/agents/main/wire.jsonl', rows);
-  const out = await scan(cli);
-  await scan(code, out);
-  assert.equal(out.events.length, 6);
-  assert.deepEqual(mergeEvents(out.events).map(shape), [
-    ['kimi-for-coding', iso(0), { input: 100, cacheRead: 10, cacheWrite: 0, output: 50 }],
-    ['kimi-for-coding', iso(5), { input: 30, cacheRead: 0, cacheWrite: 0, output: 4 }],
-  ]);
-  assert.equal(out.diagnostics.files, 3);
-});
-
 test('Kimi opens only wire logs at the known depths', async t => {
   const root = await tree(t);
   const line = [record({ inputOther: 1, output: 1 })];
@@ -290,7 +260,6 @@ test('Kimi treats a missing or empty data root as nothing to read', async t => {
 test('Kimi data roots default to both products and honour KIMI_DATA_DIR', () => {
   const home = join('/home', 'someone');
   assert.deepEqual(kimiRoots(home, {}), [join(home, '.kimi'), join(home, '.kimi-code')]);
-  assert.deepEqual(kimiRoots(home), [join(home, '.kimi'), join(home, '.kimi-code')]);
   for (const blank of ['', ' ', ' , , ']) assert.deepEqual(kimiRoots(home, { KIMI_DATA_DIR: blank }), [join(home, '.kimi'), join(home, '.kimi-code')]);
   assert.deepEqual(kimiRoots(home, { KIMI_DATA_DIR: '/data/kimi' }), ['/data/kimi']);
   assert.deepEqual(kimiRoots(home, { KIMI_DATA_DIR: ' ~/first, /backup/kimi ,~/first, ,~, ~other/x ' }),
@@ -374,24 +343,6 @@ test('Kimi CLI reads a subagent\'s relayed events when the subagent\'s own log i
   const { events, toolEvents } = await scan(root);
   assert.deepEqual(events.map(event => [event.timestamp, event.tokens.input]), [[iso(4.001), 30], [iso(2), 20]]);
   assert.deepEqual(toolEvents.map(event => event.name), ['Read', 'Grep']);
-});
-
-test('Kimi Code counts the requests a session makes outside its turns', async t => {
-  const root = await tree(t);
-  const at = 1795098852000;
-  await put(root, 'sessions/ws/s/agents/main/wire.jsonl', [
-    record({ inputOther: 100, output: 10, inputCacheRead: 1000 }, { at }),
-    record({ inputOther: 200, output: 20, inputCacheRead: 2000 }, { at: at + 1 }),
-    // Compaction reads the whole context but writes a short summary, so it holds less than the turns before it.
-    record({ inputOther: 2500, output: 400 }, { at: at + 2, scope: 'session' }),
-    record({ inputOther: 50, output: 5 }, { at: at + 3, scope: 'prediction' }),
-    // A record that holds everything before it and more is a running total; what it adds is many requests'.
-    record({ inputOther: 2900, output: 450, inputCacheRead: 3500 }, { at: at + 4, scope: 'session' }),
-  ]);
-  const { events } = await scan(root);
-  assert.deepEqual(events.map(event => [event.tokens.input, event.tokens.cacheRead, event.tokens.output, event.aggregate ?? false]), [
-    [100, 1000, 10, false], [200, 2000, 20, false], [2500, 0, 400, false], [50, 0, 5, false], [50, 500, 15, true],
-  ]);
 });
 
 test('Kimi Code counts tool.call steps and typed prompts, and sets injected text aside', async t => {

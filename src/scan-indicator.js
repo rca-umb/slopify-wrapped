@@ -47,8 +47,8 @@ const OPEN = [
 ];
 // The right eye winks by closing to a bar.
 const WINK = OPEN.map((row, y) => y === 11 || y === 13 ? row.slice(0, 14) + 'ooo' + row.slice(17) : row);
-export const BADGE_COLUMNS = OPEN[0].length, BADGE_ROWS = OPEN.length / 2;
-export const badgePixels = winking => winking ? WINK : OPEN;
+const BADGE_COLUMNS = OPEN[0].length, BADGE_ROWS = OPEN.length / 2;
+const badgePixels = winking => winking ? WINK : OPEN;
 const INK = { truecolor: { '#': '2;205;236;116', o: '2;31;31;31' }, 256: { '#': '5;192', o: '5;234' } };
 
 // One line per two rows of pixels. colors is 'truecolor', '256' or null.
@@ -80,7 +80,7 @@ function badgeLines(winking, colors) {
 }
 
 const cache = new Map();
-export function badge(winking, colors) {
+function badge(winking, colors) {
   const key = `${winking} ${colors}`;
   if (!cache.has(key)) cache.set(key, badgeLines(winking, colors));
   return cache.get(key);

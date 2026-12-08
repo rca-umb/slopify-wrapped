@@ -11,7 +11,7 @@ const messageKey = value => Number.isSafeInteger(value) ? String(value) : text(v
 const LAST_TIME = Date.parse('9999-12-31T23:59:59.999Z');
 
 // AMP_DATA_DIR may list several folders, separated by commas.
-export function ampRoots(home, env = {}) {
+export function ampRoots(home, env) {
   const listed = (env.AMP_DATA_DIR ?? '').split(',').map(entry => entry.trim()).filter(Boolean);
   const roots = listed.length
     ? listed.map(entry => entry === '~' ? home : entry.startsWith('~/') ? home && join(home, entry.slice(2)) : entry)
