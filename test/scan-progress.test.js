@@ -14,6 +14,12 @@ import { claude } from './helpers.js';
 
 const visible = line => line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 const busy = ms => { const end = Date.now() + ms; while (Date.now() < end); };
+const frames = text => text.split('\x1b[K\x1b[J').length - 1;
+// Holds the thread, as a scan does, until the terminal shows what the test waits for. However long
+// the worker takes to start, the test sees the same thing; the limit only ends a run where it never draws.
+function hold(written, shown, each = () => {}) {
+  for (const end = Date.now() + 20_000; !shown(written()) && Date.now() < end; busy(20)) each();
+}
 
 // A stand-in terminal: a file the worker writes to, as it would to stderr.
 async function terminal(t, { isTTY = true, columns = 100, rows = 30 } = {}) {
@@ -130,20 +136,19 @@ test('the worker keeps drawing while the scan holds the main thread, then the te
   const { output, written } = await terminal(t);
   const before = listeners();
   const diagnostics = { files: 0 };
+  let read = 0;
   const result = await withScanProgress(async onProgress => {
     assert.deepEqual(listeners(), before.map(count => count + 1));
     onProgress({ agent: 'claude-code', diagnostics });
     // Never yield to the event loop: only another thread can draw now.
-    const end = Date.now() + 700;
-    while (Date.now() < end) { diagnostics.files++; busy(20); }
+    hold(written, text => frames(text) >= 5 && new Set(text.match(/[\d,]+ files read/g)).size >= 3, () => { diagnostics.files++; read++; });
     onProgress({ agent: null, diagnostics });
-    busy(250);
+    hold(written, text => text.includes('Adding it all up'));
     return 'done';
   }, { output, env: { COLORTERM: 'truecolor' } });
   assert.equal(result, 'done');
   const text = written();
-  const frames = text.split('\x1b[K\x1b[J').length - 1;
-  assert.ok(frames >= 5, `${frames} frames`);
+  assert.ok(frames(text) >= 5, `${frames(text)} frames`);
   assert.ok(text.startsWith('\x1b[?25l'), 'the cursor is hidden while drawing');
   assert.match(text, /38;2;205;236;116/);
   assert.match(text, /Checking Claude Code/);
@@ -151,17 +156,20 @@ test('the worker keeps drawing while the scan holds the main thread, then the te
   assert.ok(new Set(text.match(/[\d,]+ files read/g)).size >= 3, 'the file count moves');
   assert.ok(text.endsWith(`\x1b[${BADGE_ROWS - 1}A\r\x1b[J\x1b[?25h`), 'the indicator is erased and the cursor shown');
   assert.deepEqual(listeners(), before);
-  assert.ok(diagnostics.files > 10);
+  assert.ok(read >= 3);
+  assert.equal(diagnostics.files, read, 'the scan keeps its own count');
   await wait(250);
   assert.equal(written(), text, 'nothing is drawn after the end');
 });
 
 test('NO_COLOR frames move the cursor but carry no colour', async t => {
   const { output, written } = await terminal(t);
-  await withScanProgress(async onProgress => { onProgress({ agent: 'codex', diagnostics: { files: 1 } }); busy(350); },
-    { output, env: { NO_COLOR: '1', COLORTERM: 'truecolor' } });
+  await withScanProgress(async onProgress => {
+    onProgress({ agent: 'codex', diagnostics: { files: 1 } });
+    hold(written, text => frames(text) >= 2);
+  }, { output, env: { NO_COLOR: '1', COLORTERM: 'truecolor' } });
   const text = written();
-  assert.ok(text.split('\x1b[K\x1b[J').length > 2);
+  assert.ok(frames(text) >= 2);
   assert.ok(!/\x1b\[[0-9;]*m/.test(text));
   assert.ok(text.includes(badge(false, null)[5]));
 });
@@ -171,7 +179,7 @@ test('a scan that throws still erases the indicator and shows the cursor', async
   const before = listeners();
   await assert.rejects(withScanProgress(async onProgress => {
     onProgress({ agent: 'copilot-cli', diagnostics: { files: 2 } });
-    busy(350);
+    hold(written, text => frames(text) >= 1);
     throw new Error('scan failed');
   }, { output, env: {} }), /scan failed/);
   const text = written();
