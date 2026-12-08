@@ -47,6 +47,39 @@ test('fork replay comparisons work in child-first order, including a restamped p
   assert.equal(diagnostics.unresolvedForks,0);
 });
 
+test('a fork\'s first call that repeats a parent call is counted as its own unless its time or response id shows a replay', async t => {
+  // Each child forks at minute 10. Only its first call repeats a parent call (tokens 2); the second is new.
+  const parent = [meta('p',0),legacy(1,1),modern(2,2,'resp-p','p'),legacy(99,25)];
+  const { events, diagnostics } = await scanCodex(t, {
+    // Made after the fork, at a time of its own: the scan keeps it and says the fork's history is uncertain.
+    'a-later': [meta('later',10,'p'),legacy(2,11),legacy(7,12)],
+    // Stamped with the parent call's time, the fork instant, or carrying its response id: a replay.
+    'b-same-time': [meta('same-time',10,'p'),legacy(2,2),legacy(7,12)],
+    'c-fork-instant': [meta('fork-instant',10,'p'),legacy(2,10),legacy(7,12)],
+    'd-same-response': [meta('same-response',10,'p'),modern(2,11,'resp-p'),legacy(7,12)],
+    'e-parent': parent });
+  assert.equal(tokensOf(events,'later'),11);
+  assert.equal(tokensOf(events,'same-time'),8);
+  assert.equal(tokensOf(events,'fork-instant'),8);
+  assert.equal(tokensOf(events,'same-response'),8);
+  assert.equal(tokensOf(events,'p'),105);
+  assert.equal(diagnostics.unresolvedForks,1);
+});
+
+test('a fork\'s calls after its own first record are counted even when they repeat the parent\'s', async t => {
+  const settings = (thread,minute) => ({type:'event_msg',timestamp:when(minute),payload:{type:'thread_settings_applied',thread_id:thread}});
+  const { events, diagnostics } = await scanCodex(t, {
+    // The child's own settings, then two calls with the same counts as the parent's two.
+    'a-settings': [meta('by-settings',10,'p'),settings('by-settings',10),legacy(1,11),legacy(2,12)],
+    // The child's own usage record, then a call like the parent's second.
+    'b-record': [meta('by-record',10,'p'),modern(1,11,'resp-own','by-record'),legacy(2,12)],
+    'c-parent': [meta('p',0),legacy(1,1),legacy(2,2)] });
+  assert.equal(tokensOf(events,'by-settings'),5);
+  assert.equal(tokensOf(events,'by-record'),5);
+  assert.equal(tokensOf(events,'p'),5);
+  assert.equal(diagnostics.unresolvedForks,0);
+});
+
 test('missing parent unmarked legacy usage retained, explicit foreign usage/mirrors not charged to the child', async t => {
   const { events, diagnostics } = await scanCodex(t, { child: [meta('c',5,'absent'),legacy(10,5),modern(12,6,'old','absent'),legacy(12,6),
     modern(8,7,'new','c'),legacy(8,7)] });

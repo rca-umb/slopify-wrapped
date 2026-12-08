@@ -189,12 +189,15 @@ test('Qwen identifies a response by its record UUID', async t => {
     // A record written in pieces keeps its UUID; the fuller counts are the response.
     assistant({ promptTokenCount: 30 }, { uuid: 'pieces', time: '2026-03-01T10:01:00.000Z' }),
     assistant({ promptTokenCount: 30, candidatesTokenCount: 9 }, { uuid: 'pieces', time: '2026-03-01T10:01:01.000Z' }),
+    // Whichever piece is read last.
+    assistant({ promptTokenCount: 40, candidatesTokenCount: 12 }, { uuid: 'fuller-first', time: '2026-03-01T10:02:00.000Z' }),
+    assistant({ promptTokenCount: 40 }, { uuid: 'fuller-first', time: '2026-03-01T10:02:01.000Z' }),
   ]);
   await chat(root, 'chats/archive/session-one.jsonl', twins);
 
   const { events } = await scan(root);
-  assert.equal(events.length, 3);
-  assert.deepEqual(mergeEvents(events).map(event => [event.tokens.input, event.tokens.output].join(' ')).sort(), ['100 50', '100 50', '30 9']);
+  assert.equal(events.length, 4);
+  assert.deepEqual(mergeEvents(events).map(event => [event.tokens.input, event.tokens.output].join(' ')).sort(), ['100 50', '100 50', '30 9', '40 12']);
 });
 
 test('Qwen counts each call a model response made, once', async t => {

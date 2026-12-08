@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [0.2.0] - 2026-12-8
 
 ### Added
 
@@ -36,6 +36,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reduce stutter on the Wrapped page and website stemming from the blur behind each card being worked out over an area far larger than the card or window.
 - The website's background animation no longer runs when out of view.
 
-## 0.1.0 - 2026-12-04
+## [0.1.0] - 2026-12-4
 
 Initial release.

@@ -113,9 +113,11 @@ test('Claude mode-change records without a timestamp are dated by their neighbou
   assert.deepEqual(parse(mode('PRIVATE_MODE')),[]);
 });
 
-test('Claude compaction summaries, metadata and tool results cannot create gratitude', () => {
+test('Claude compaction summaries, metadata, prompts to sub-agents and tool results cannot create gratitude', () => {
   const parse = createActivityParser('claude-code',source);
   assert.deepEqual(parse(human('summary','The user said: great, thanks',{isCompactSummary:true})),[]);
+  // What a sub-agent is asked was written by the model, not typed by a person.
+  assert.deepEqual(parse(human('delegated','thanks',{isSidechain:true})),[]);
   assert.deepEqual(parse(human('internal','thanks',{isMeta:true,permissionMode:'PRIVATE'})),[]);
   assert.deepEqual(parse(human('result',[{type:'tool_result',content:'thanks'}])),[]);
 });
@@ -123,6 +125,18 @@ test('Claude compaction summaries, metadata and tool results cannot create grati
 test('Claude assistant prose cannot create gratitude', () => {
   const parse = createActivityParser('claude-code',source);
   assert.deepEqual(parse({type:'assistant',message:{content:'thank you'}},true),[]);
+});
+
+test('a Codex message typed after the model answered is a new message, not a mirror of the one before', () => {
+  const typed = { type: 'response_item', timestamp: time, payload: { type: 'message', role: 'user', id: 'message-1', content: [{ type: 'input_text', text: 'thanks' }] } };
+  const shown = { type: 'event_msg', timestamp: '2026-04-15T15:02:00.000Z', payload: { type: 'user_message', message: 'thanks' } };
+  const usage = { type: 'event_msg', timestamp: '2026-04-15T15:01:00.000Z', payload: { type: 'token_count' } };
+  const mirrored = createActivityParser('codex', source);
+  assert.equal([...mirrored(typed), ...mirrored(shown)].length, 1);
+  // The second argument says the record carried usage: the model answered in between.
+  const answered = createActivityParser('codex', source);
+  assert.deepEqual([...answered(typed), ...answered(usage, true), ...answered(shown)].map(event => [event.kind, event.timestamp]),
+    [['gratitude', time], ['gratitude', '2026-04-15T15:02:00.000Z']]);
 });
 
 test('Codex turn settings record their approval and sandbox modes', () => {
@@ -143,4 +157,16 @@ test('Copilot uses recorded permissions, excludes auto-authored messages, dedupl
   assert.equal(result.gratitudeTurns,1);
   assert.deepEqual(result.permissionModes,[{mode:'allow-all',sessions:1}]);
   assert.ok(!JSON.stringify(events).includes('raw-message'));
+});
+
+test('a Copilot record forwarded later is dated when it happened, and a checkpoint copy adds nothing', () => {
+  const parse = createActivityParser('copilot-cli', source);
+  const forwarded = '2026-04-16T09:00:00.000Z';
+  const message = (messageId, extra) => ({ type: 'user.message', timestamp: forwarded, data: { messageId, content: 'thanks' }, ...extra });
+  assert.deepEqual(parse(message('typed-yesterday', { occurredAt: time })).map(event => [event.kind, event.timestamp]), [['gratitude', time]]);
+  assert.deepEqual(parse({ type: 'session.permissions_changed', timestamp: forwarded, occurredAt: time, data: { mode: 'allow-all' } })
+    .map(event => [event.mode, event.timestamp]), [['allow-all', time]]);
+  // A checkpoint repeats records of the session it was taken from.
+  assert.deepEqual(parse(message('in-a-checkpoint', { checkpoint: true })), []);
+  assert.deepEqual(parse({ type: 'session.permissions_changed', timestamp: forwarded, checkpoint: true, data: { mode: 'autopilot' } }), []);
 });
