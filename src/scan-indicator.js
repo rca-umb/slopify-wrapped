@@ -1,4 +1,5 @@
 import { writeSync } from 'node:fs';
+import { WriteStream } from 'node:tty';
 
 // The scan indicator's drawing, shared by the CLI and the worker thread that
 // animates it. Nothing here reads logs or knows about agents.
@@ -86,7 +87,9 @@ function badge(winking, colors) {
   return cache.get(key);
 }
 
-const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+// plain is for a terminal with no fallback font, where braille and the face's
+// characters come out as empty boxes: Windows' older console window.
+const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏', PLAIN_SPINNER = '|/-\\';
 // The robot winks for the last 5 of every 25 frames: 2 s open, then 0.5 s shut.
 const BLINK = 25, SHUT = 5;
 const fit = (text, width) => text.length > width ? text.slice(0, Math.max(0, width - 1)) + (width > 0 ? '…' : '') : text;
@@ -95,13 +98,14 @@ const files = count => `${count.toLocaleString('en-US')} ${count === 1 ? 'file' 
 // One frame: the badge with three lines of status beside it, or one line when
 // the terminal is too narrow or short. No line reaches the last column.
 // step is an agent's name, null while results are combined, or undefined before the first agent.
-export function scanFrame({ tick = 0, step, count = 0, columns = 80, rows = 24, colors = null }) {
+export function scanFrame({ tick = 0, step, count = 0, columns = 80, rows = 24, colors = null, plain = false }) {
   const winking = tick % BLINK >= BLINK - SHUT;
   const paint = (code, text) => colors && text ? `\x1b[${code}m${text}\x1b[0m` : text;
-  const doing = `${SPINNER[tick % SPINNER.length]} ${step ? `Checking ${step}` : step === null ? 'Adding it all up' : 'Looking for agent logs'}`;
+  const spinner = plain ? PLAIN_SPINNER : SPINNER;
+  const doing = `${spinner[tick % spinner.length]} ${step ? `Checking ${step}` : step === null ? 'Adding it all up' : 'Looking for agent logs'}`;
   const width = columns - 1;
   if (width < BADGE_COLUMNS + 3 + 24 || rows < BADGE_ROWS + 2) {
-    const face = `[●‿${winking ? '━' : '●'}]`;
+    const face = plain ? `[o_${winking ? '-' : 'o'}]` : `[●‿${winking ? '━' : '●'}]`;
     return [paint(`38;${INK[colors]?.['#']}`, fit(face, width))
       + fit(` ${doing} · ${files(count)}`, width - face.length)];
   }
@@ -128,4 +132,21 @@ export function writeAll(fd, text, { skip = false } = {}) {
     }
   }
   return true;
+}
+
+// Returns the function that draws a frame on a terminal's file descriptor; it
+// answers false for a frame it skipped. Bytes written to a Windows console's
+// descriptor are read in the console's own code page, not as UTF-8, so every
+// block character comes out as some other glyph. A tty stream goes through the
+// console's Unicode call instead, and like every terminal write in Node it has
+// written the text when it returns.
+export function frameWriter(fd, { platform = process.platform, Stream = WriteStream } = {}) {
+  if (platform === 'win32') {
+    try {
+      const stream = new Stream(fd);
+      stream.on('error', () => {});
+      return text => { stream.write(text); return true; };
+    } catch { /* Not a console after all: its bytes are read as they are. */ }
+  }
+  return text => writeAll(fd, text, { skip: true });
 }
