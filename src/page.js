@@ -136,7 +136,9 @@ function client() {
     });
     run(download, save);
     run(share, async file => {
-      if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file] });
+      // The words go with the image where the share sheet takes both.
+      const post = [{ files: [file], text: document.body.dataset.share }, { files: [file] }].find(post => navigator.canShare?.(post));
+      if (post) await navigator.share(post);
       else save(file);
     });
     slide.querySelector('.card').addEventListener('click', () => go(slides.indexOf(slide) + 1));
@@ -154,6 +156,8 @@ export function renderPage(summary, { demo = false } = {}) {
   const year = Number(summary.year);
   const story = buildStory(summary);
   const note = demo ? 'demo · synthetic data, not real usage' : undefined;
+  // What Share posts beside the image. The tag is how shared cards can be found again.
+  const words = `${demo ? 'A demo of Slopify Wrapped: your AI coding year, wrapped.' : 'My AI coding year, wrapped.'} Make yours: slopifywrapped.dev #SlopifyWrapped`;
   const slides = story.map(slide => `<section class="slide" data-id="${escapeHtml(slide.id)}" style="--accent:${slideAccent(slide)}">
 <div class="card">${renderSlide(slide, { year, ...(note ? { note } : {}) })}</div>
 <div class="actions"><button type="button">Share</button><button type="button" class="quiet">Save image</button></div>
@@ -167,7 +171,7 @@ export function renderPage(summary, { demo = false } = {}) {
 <title>Slopify Wrapped ${year}</title>
 <style>${STYLE}</style>
 </head>
-<body data-year="${year}">
+<body data-year="${year}" data-share="${escapeHtml(words)}">
 <nav id="progress" aria-hidden="true">${story.map(() => '<i></i>').join('')}</nav>
 ${demo ? '<div id="badge">DEMO · SYNTHETIC DATA</div>' : ''}
 <main id="deck" tabindex="-1">
