@@ -17,16 +17,18 @@ async function workspace(t) {
   const codexDir = join(root, 'codex');
   await mkdir(claudeDir);
   await mkdir(codexDir);
-  const run = (...args) => {
+  // answer types these lines on standard input; run types nothing and closes it.
+  const answer = (input, ...args) => {
     const result = spawnSync(process.execPath, [cli, ...args], {
-      encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, APPDATA: root, XDG_CONFIG_HOME: root, XDG_DATA_HOME: join(root, 'data') },
+      input, encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, APPDATA: root, XDG_CONFIG_HOME: root, XDG_DATA_HOME: join(root, 'data') },
       cwd: root,
     });
     if (result.error) throw result.error;
     return result;
   };
+  const run = (...args) => answer('', ...args);
   const flags = ['--year', '2026', '--timezone', 'UTC', '--claude-dir', claudeDir, '--codex-dir', codexDir];
-  return { root, claudeDir, codexDir, run, flags };
+  return { root, claudeDir, codexDir, run, answer, flags };
 }
 
 test('scan → privacy export → import twice → rescan preserves exact totals', async t => {
@@ -135,6 +137,42 @@ test('overlapping log roots scan each file once; invalid usage is skipped', asyn
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).events.length, 1);
   assert.match(result.stderr, /1 invalid usage/);
+});
+
+test('a file in the way is asked about before the scan, and saved over only on a yes', async t => {
+  const { root, claudeDir, answer, flags } = await workspace(t);
+  // A scan warns about this record, so no warning means nothing was scanned.
+  await writeFile(join(claudeDir, 'one.jsonl'), JSON.stringify(claude({ id: 'bad', input_tokens: -5 })));
+  await writeFile(join(root, 'work.json'), 'mine');
+  await writeFile(join(root, 'card.svg'), 'mine');
+  const question = name => `replace ${name}? [y]es, [n]o, [r]ename: \n`;
+  // No, and nobody there to answer, both stop the run before any work.
+  for (const args of [['export', 'work.json', ...flags], ['--share', 'card.svg', '--terminal', ...flags], ['demo', '--share', 'card.svg']]) {
+    for (const typed of ['n\n', '']) {
+      const result = answer(typed, ...args);
+      assert.equal(result.status, 1, args[0]);
+      assert.equal(result.stderr, `${question(args.includes('card.svg') ? 'card.svg' : 'work.json')}slopify-wrapped: Nothing was saved.\n`);
+      assert.equal(result.stdout, '');
+    }
+  }
+  assert.equal(await readFile(join(root, 'work.json'), 'utf8'), 'mine');
+  assert.equal(await readFile(join(root, 'card.svg'), 'utf8'), 'mine');
+
+  // Rename takes the name offered on an empty line, or another one; a card must stay an .svg.
+  const beside = answer('what\nr\n\n', 'export', 'work.json', ...flags);
+  assert.equal(beside.status, 0, beside.stderr);
+  assert.ok(beside.stderr.startsWith(`${question('work.json')}${question('work.json')}new name: \n`), beside.stderr);
+  assert.match(beside.stderr, /1 invalid usage/);
+  assert.equal(JSON.parse(await readFile(join(root, 'work_2.json'), 'utf8')).events.length, 0);
+  const card = answer('r\nnotes.txt\ncard.svg\nr\nmine.svg\n', 'demo', '--share', 'card.svg', '--terminal', '--no-animation');
+  assert.equal(card.status, 0, card.stderr);
+  assert.equal(card.stderr, `${question('card.svg')}new name: \nChoose a .svg filename for the share card. new name: \n${question('card.svg')}new name: \n`);
+  assert.match(await readFile(join(root, 'mine.svg'), 'utf8'), /^<svg/);
+  assert.equal(await readFile(join(root, 'card.svg'), 'utf8'), 'mine');
+
+  const over = answer('y\n', 'export', 'work.json', ...flags);
+  assert.equal(over.status, 0, over.stderr);
+  assert.equal(JSON.parse(await readFile(join(root, 'work.json'), 'utf8')).events.length, 0);
 });
 
 test('import rejects content-bearing documents and does not store them', async t => {

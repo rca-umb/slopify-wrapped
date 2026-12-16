@@ -31,6 +31,8 @@ slopify-wrapped --share cost.svg --card cost
 
 In the browser, scroll or use the arrow keys to move between cards. Each card has **Share** and **Save image** buttons. Press Ctrl+C in the terminal when you are done.
 
+If the file you name for a card or an export is already there, Slopify asks before it scans anything, the way `unzip` does: `replace card.svg? [y]es, [n]o, [r]ename`. Rename offers a free name such as `card_2.svg`, which you can edit or take with Enter. It never replaces a file without a yes.
+
 Run `slopify-wrapped --help` for every option.
 
 ## Supported agents
