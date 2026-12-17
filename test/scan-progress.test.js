@@ -214,7 +214,8 @@ test('a scan that throws still erases the indicator and shows the cursor', async
     onProgress({ agent: 'copilot-cli', diagnostics: { files: 2 } });
     hold(written, text => frames(text) >= 1);
     throw new Error('scan failed');
-  }, { output, env: {} }), /scan failed/);
+    // WT_SESSION is needed so that we only have to check for one set of characters on Windows.
+  }, { output, env: {WT_SESSION: 'test'}}), /scan failed/);
   const text = written();
   assert.ok(text.includes('[●‿●]'), 'a narrow terminal gets the one-line form');
   assert.ok(text.endsWith('\r\x1b[J\x1b[?25h'));

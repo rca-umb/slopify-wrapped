@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { renderSite } from '../scripts/build.js';
 
-test('the published site is current, offers the install line and loads nothing', async () => {
+test('the published site is current, offers the generation command and loads nothing', async () => {
   const page = await renderSite();
   // The page embeds real posters, so a change to the cards means running node site/build.js again.
   const stored = (await readFile(new URL('../site/index.html', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
   // Two long pages that differ are unreadable as a diff, so say where they part.
   const at = Array.from({ length: Math.max(page.length, stored.length) }).findIndex((_, index) => page[index] !== stored[index]);
   assert.equal(at, -1, `site/index.html is out of date at character ${at}: built ${JSON.stringify(page.slice(Math.max(0, at - 60), at + 60))}, stored ${JSON.stringify(stored.slice(Math.max(0, at - 60), at + 60))}`);
-  assert.match(page, /<code id="command">npm install -g slopify-wrapped<\/code>/);
+  assert.match(page, /<code id="command">npx slopify-wrapped<\/code>/);
   assert.match(page, /demo · synthetic data, not real usage/);
   assert.doesNotMatch(page, /<img|<iframe|<object|<embed|\ssrc=|@import|url\((?!#)|fetch\(|import\(|XMLHttpRequest|WebSocket|sendBeacon/i);
   assert.deepEqual([...page.matchAll(/<link[^>]+>/g)].map(match => /href="([a-z]+):/.exec(match[0])[1]), ['data']);
