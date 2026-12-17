@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { scan } from '../src/scan.js';
 import { agentLabel } from '../src/story.js';
-import { scanFrame } from '../src/scan-indicator.js';
+import { frameWriter, scanFrame } from '../src/scan-indicator.js';
 import { AGENTS } from '../src/storage.js';
 import { withScanProgress } from '../src/terminal.js';
 import { claude } from './helpers.js';
@@ -117,6 +117,39 @@ test('frames carry the status beside the badge, wink on schedule, and never reac
     }
   }
   assert.equal(scanFrame({ tick: 22, step: 'Codex', columns: 60, rows: 4 })[0], '[●‿━] ⠹ Checking Codex · 0 files read');
+  // A terminal with no fallback font gets a spinner and a face it can draw.
+  assert.equal(scanFrame({ tick: 22, step: 'Codex', columns: 60, rows: 4, plain: true })[0], '[o_-] - Checking Codex · 0 files read');
+  assert.doesNotMatch(scanFrame({ tick: 3, step: 'Codex', plain: true }).join(''), /[\u2800-\u28ff]/);
+});
+
+test('a Windows console is drawn on through a tty stream, as text; anything else gets the bytes', async t => {
+  const { output, written } = await terminal(t);
+  const streamed = [];
+  class Console { constructor(fd) { this.fd = fd; } on() {} write(text) { streamed.push([this.fd, text]); } }
+  assert.equal(frameWriter(output.fd, { platform: 'win32', Stream: Console })('▄ ⠋'), true);
+  assert.deepEqual(streamed, [[output.fd, '▄ ⠋']]);
+  assert.equal(written(), '');
+  // Not a console after all, like this stand-in file: the bytes are written as they are.
+  class Refuses { constructor() { throw new Error('not a console'); } }
+  assert.equal(frameWriter(output.fd, { platform: 'win32', Stream: Refuses })('a'), true);
+  assert.equal(frameWriter(output.fd, { platform: 'linux', Stream: Console })('▄'), true);
+  assert.equal(written(), 'a▄');
+  assert.equal(streamed.length, 1);
+});
+
+test('the console window Windows had before Windows Terminal gets a spinner made of ASCII', async t => {
+  const spinners = async env => {
+    const { output, written } = await terminal(t);
+    await withScanProgress(async onProgress => {
+      onProgress({ agent: 'codex', diagnostics: { files: 1 } });
+      hold(written, text => frames(text) >= 2);
+    }, { output, env: { NO_COLOR: '1', ...env }, platform: 'win32' });
+    return new Set(written().match(/. (?=Checking Codex)/g).map(match => match[0]));
+  };
+  assert.ok([...await spinners({})].every(spinner => '|/-\\'.includes(spinner)));
+  for (const env of [{ WT_SESSION: 'a-session-id' }, { TERM_PROGRAM: 'vscode' }, { TERM: 'xterm-256color' }]) {
+    assert.ok([...await spinners(env)].every(spinner => /[\u2800-\u28ff]/.test(spinner)), JSON.stringify(env));
+  }
 });
 
 test('nothing is drawn when the stream is not an interactive terminal', async t => {
@@ -181,7 +214,8 @@ test('a scan that throws still erases the indicator and shows the cursor', async
     onProgress({ agent: 'copilot-cli', diagnostics: { files: 2 } });
     hold(written, text => frames(text) >= 1);
     throw new Error('scan failed');
-  }, { output, env: {} }), /scan failed/);
+    // WT_SESSION is needed so that we only have to check for one set of characters on Windows.
+  }, { output, env: {WT_SESSION: 'test'}}), /scan failed/);
   const text = written();
   assert.ok(text.includes('[●‿●]'), 'a narrow terminal gets the one-line form');
   assert.ok(text.endsWith('\r\x1b[J\x1b[?25h'));

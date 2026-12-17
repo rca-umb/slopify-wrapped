@@ -81,7 +81,7 @@ export async function writePrivate(path, content, { overwrite = true } = {}) {
     if (overwrite) await rename(temporary, path);
     else await link(temporary, path);
   } catch (error) {
-    if (!overwrite && error.code === 'EEXIST') throw new Error('Output file already exists. Choose a new filename.');
+    if (!overwrite && error.code === 'EEXIST') throw Object.assign(new Error('Output file already exists. Choose a new filename.'), { code: 'EEXIST' });
     throw new Error('Unable to save output file.');
   } finally { await unlink(temporary).catch(() => {}); }
 }

@@ -8,6 +8,7 @@ import { dateParts } from './core.js';
 import { buildRecap, combine, selectYear } from './recap.js';
 import { mcpSecret, resetImports, withCollectionLock } from './collection.js';
 import { identifyLocalServers } from './mcp-servers.js';
+import { outputFile } from './output-file.js';
 import { CARD_KINDS, renderShareCard } from './share-card.js';
 import { scan } from './scan.js';
 import { encodeExport, machineIdentity, readCollection, writePrivate } from './storage.js';
@@ -156,11 +157,17 @@ async function main() {
   if ((values.year !== undefined && !/^\d{4}$/.test(values.year))
     || !Number.isInteger(year) || year < 2000 || year > 9999) throw new Error('Invalid year: use four digits, 2000–9999.');
 
+  // The file this run saves, if any. A name that is taken is settled now, before the scan and not after it.
+  const saving = values.share ?? (command === 'export' ? file : undefined);
+  const output = saving === undefined ? undefined : outputFile(saving, {
+    valid: name => values.share && !name.toLowerCase().endsWith('.svg') ? 'Choose a .svg filename for the share card.' : undefined });
+  await output?.settle();
+
   async function show(collection, recapYear, demo = false) {
     const summary = buildRecap(collection, { year: recapYear, timezone, privacy });
     if (values.share) {
       const note = demo ? { note: 'demo · synthetic data, not real usage' } : {};
-      await writePrivate(resolve(values.share), renderShareCard(summary, values.card ?? 'summary', note), { overwrite: false });
+      await output.save(renderShareCard(summary, values.card ?? 'summary', note));
       console.log('Saved your share card.');
     }
     // The page needs a person at the keyboard. Pipes, CI and --terminal get text.
@@ -225,7 +232,7 @@ async function main() {
     const { events, toolEvents, activityEvents } = selectYear(collection, year, timezone);
     const content = encodeExport(events, privacy, toolEvents, activityEvents);
     if (file) {
-      await writePrivate(resolve(file), content, { overwrite: false });
+      await output.save(content);
       console.log(`Exported ${events.length} usage records, ${toolEvents.length} tool calls and ${activityEvents.length} activity records.`);
     } else process.stdout.write(content);
   } else await show(collection, year);

@@ -41,6 +41,10 @@ test('the page is one self-contained document with a screen, a share and a save 
   assert.deepEqual([...new Set(page.match(/https?:\/\/[^"'\s<)]+/g))], ['http://www.w3.org/2000/svg']);
   assert.doesNotMatch(page, /DEMO/);
   assert.match(renderPage(recap, { demo: true }), /DEMO · SYNTHETIC DATA[\s\S]*demo · synthetic data, not real usage/);
+  // Share posts a line with the image: where to make one, and a tag to find it by. A demo does not pass as someone's year.
+  assert.match(page, /<body data-year="2026" data-share="My AI coding year, wrapped\. Make yours: slopifywrapped\.dev #SlopifyWrapped">/);
+  assert.match(renderPage(recap, { demo: true }), /data-share="A demo of Slopify Wrapped: [^"]*Make yours: slopifywrapped\.dev #SlopifyWrapped"/);
+  assert.match(page, /text: document\.body\.dataset\.share/);
 });
 
 test('the page shows hidden names as hidden and never carries markup from a label', () => {

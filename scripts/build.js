@@ -9,7 +9,7 @@ import { buildStory } from '../src/story.js';
 
 const REPO = 'https://github.com/rca-umb/slopify-wrapped';
 const PACKAGE = 'https://www.npmjs.com/package/slopify-wrapped';
-const INSTALL = 'npm install -g slopify-wrapped';
+const RUN = 'npx slopify-wrapped';
 const ASK = 'Read https://slopifywrapped.dev/agents.txt and make my Slopify Wrapped.';
 const SHOWN = ['intro', 'tokens', 'agents', 'cost', 'weekend', 'summary'];
 const { accent } = THEMES.lime;
@@ -155,8 +155,8 @@ export async function renderSite() {
 <p class="lede wide">Your AI coding year, wrapped.</p>
 <p class="sub wide">Slopify reads the logs your coding agents already keep and turns the year into cards you can share.</p>
 <div class="how" role="radiogroup" aria-label="Who installs it"><input type="radio" name="how" id="by-hand" checked><label for="by-hand">Terminal</label><input type="radio" name="how" id="by-agent"><label for="by-agent">Agent</label></div>
-<div class="install"><code id="command">${INSTALL}</code><span class="ask" id="ask" data-copy="${ASK}">Read slopifywrapped.dev/agents.txt<br>and make my Wrapped</span><button type="button" id="copy">Copy</button></div>
-<p class="fine hand">Then run <code>slopify-wrapped</code>. Needs Node.js 22.13 or later.<br>Just looking? <code>npx slopify-wrapped demo</code> plays a made-up year.</p>
+<div class="install"><code id="command">${RUN}</code><span class="ask" id="ask" data-copy="${ASK}">Read slopifywrapped.dev/agents.txt<br>and make my Wrapped</span><button type="button" id="copy">Copy</button></div>
+<p class="fine hand">Needs Node.js 22.13 or later.<br>Just looking? <code>npx slopify-wrapped demo</code> plays a made-up year.</p>
 <p class="fine agent">Paste this into your coding agent and it will do the rest.<br>It follows <a href="/agents.txt">agents.txt</a>, which you can read too.</p>
 <dl class="stats">
 <div><dt>Coding agents</dt><dd class="wide">17</dd></div>

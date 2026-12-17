@@ -94,7 +94,7 @@ export async function reveal(summary, { animate = true, output = process.stdout 
 // always leaves the terminal as it found it. A worker thread draws the frames,
 // so the animation keeps time however long the scan holds this thread. Anything
 // that is not an interactive terminal (a pipe, a file, CI, TERM=dumb) gets nothing.
-export async function withScanProgress(task, { output = process.stderr, env = process.env } = {}) {
+export async function withScanProgress(task, { output = process.stderr, env = process.env, platform = process.platform } = {}) {
   if (!output.isTTY || env.TERM === 'dumb' || env.CI) return task(() => {});
   const slots = new Int32Array(new SharedArrayBuffer(SLOTS * 4));
   const resize = () => {
@@ -104,10 +104,13 @@ export async function withScanProgress(task, { output = process.stderr, env = pr
   resize();
   slots[SLOT.step] = LOOKING;
   const colors = env.NO_COLOR !== undefined ? null : /^(?:truecolor|24bit)$/i.test(env.COLORTERM ?? '') ? 'truecolor' : '256';
+  // Windows Terminal, VS Code and anything that names itself in TERM can draw every
+  // character of the indicator; the console window Windows had before them cannot.
+  const plain = platform === 'win32' && !env.WT_SESSION && env.TERM_PROGRAM !== 'vscode' && !env.TERM;
   let worker;
   try {
     worker = new Worker(new URL('./scan-indicator-worker.js', import.meta.url),
-      { workerData: { shared: slots.buffer, fd: output.fd, colors, labels: AGENTS.map(agentLabel) } });
+      { workerData: { shared: slots.buffer, fd: output.fd, colors, plain, labels: AGENTS.map(agentLabel) } });
   } catch { return task(() => {}); }
   // A worker that fails to load draws nothing, and the scan carries on without it.
   worker.on('error', () => {});

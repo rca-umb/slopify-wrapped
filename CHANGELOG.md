@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-16
+
+### Changed
+
+- Exporting or generating a share card with a file name that already exists will prompt to overwrite, rename, or cancel instead of cancelling after scanning is complete.
+- Sharing Wrapped images now contains a line of text, when supported.
+
+### Fixed
+
+- Scanning progress indicator in PowerShell and Command Prompt on Windows is drawn properly.
+
 ## [0.2.0] - 2026-12-8
 
 ### Added

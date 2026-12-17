@@ -78,17 +78,21 @@ asked for:
 
    The default card is `summary`. The others are: tokens, agents, models,
    cost, weekend, late-night, polite, rude, early-adopter, legacy-model, tools,
-   mcp, permissions, intro. It will not overwrite a file, so pick a name that
-   does not exist yet. The command also prints the text recap.
+   mcp, permissions, intro. Pick a name that does not exist yet. If the file
+   is already there the command stops and asks `replace wrapped.svg? [y]es,
+   [n]o, [r]ename:` on standard error, and waits for a line on standard input;
+   with no answer to read it saves nothing. The command also prints the text
+   recap.
 
 4. They want the raw numbers. Write them as JSON:
 
        slopify-wrapped export
 
    This prints one JSON document to standard output; `slopify-wrapped export
-   stats.json` writes it to a new file instead. It holds usage records (agent,
-   model, time, token counts), tool-call records and activity records. It
-   holds no conversation text.
+   stats.json` writes it to a new file instead, with the same rule about a
+   name that is taken. It holds usage records (agent, model, time, token
+   counts), tool-call records and activity records. It holds no conversation
+   text.
 
 Scanning years of logs can take a minute or more. Let it finish.
 
